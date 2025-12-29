@@ -8,25 +8,10 @@ import (
 	"time"
 
 	pkgipinfo "example.com/rbmq-demo/pkg/ipinfo"
-	pkgmyprom "example.com/rbmq-demo/pkg/myprom"
-	pkgutils "example.com/rbmq-demo/pkg/utils"
-	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
-	"golang.org/x/sys/unix"
 )
-
-const ipv4HeaderLen int = 20
-const ipv6HeaderLen int = 40
-const headerSizeICMP int = 8
-const protocolNumberICMPv4 int = 1
-const protocolNumberICMPv6 int = 58
-
-type GeneralICMPTransceiver interface {
-	GetSender() chan<- ICMPSendRequest
-	GetReceiver() chan<- chan ICMPReceiveReply
-}
 
 type ICMP4TransceiverConfig struct {
 	// ICMP ID to use
@@ -152,48 +137,6 @@ func NewICMP4Transceiver(config ICMP4TransceiverConfig) (*ICMP4Transceiver, erro
 	}
 
 	return tracer, nil
-}
-
-func getMaximumMTU() int {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		panic(err)
-	}
-	maximumMTU := -1
-	for _, iface := range ifaces {
-		if iface.MTU > maximumMTU {
-			maximumMTU = iface.MTU
-		}
-	}
-	if maximumMTU == -1 {
-		panic("can't determine maximum MTU")
-	}
-	return maximumMTU
-}
-
-// setDFBit sets the Don't Fragment (DF) bit on the IPv4 packet connection
-// by setting the IP_MTU_DISCOVER socket option to IP_PMTUDISC_DO.
-// This ensures that routers will send ICMP errors instead of fragmenting packets.
-func setDFBit(conn net.PacketConn) error {
-	// Get the underlying syscall.RawConn
-	rawConn, err := conn.(*net.IPConn).SyscallConn()
-	if err != nil {
-		return fmt.Errorf("failed to get raw connection: %v", err)
-	}
-
-	var setErr error
-	err = rawConn.Control(func(fd uintptr) {
-		// Set IP_MTU_DISCOVER to IP_PMTUDISC_DO to enable DF bit
-		// IP_PMTUDISC_DO = 2 means "Always set DF"
-		setErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_DO)
-	})
-	if err != nil {
-		return fmt.Errorf("failed to control raw connection: %v", err)
-	}
-	if setErr != nil {
-		return fmt.Errorf("failed to set DF bit: %v", setErr)
-	}
-	return nil
 }
 
 func (icmp4tr *ICMP4Transceiver) Run(ctx context.Context) error {
@@ -674,29 +617,4 @@ func (icmp6tr *ICMP6Transceiver) GetSender() chan<- ICMPSendRequest {
 
 func (icmp6tr *ICMP6Transceiver) GetReceiver() chan<- chan ICMPReceiveReply {
 	return icmp6tr.ReceiveC
-}
-
-func markAsSentBytes(ctx context.Context, n int) {
-	commonLabels := ctx.Value(pkgutils.CtxKeyPromCommonLabels).(prometheus.Labels)
-	if commonLabels == nil {
-		panic("commonLabels is nil")
-	}
-
-	counterStore := ctx.Value(pkgutils.CtxKeyPrometheusCounterStore).(*pkgmyprom.CounterStore)
-	if counterStore == nil {
-		panic("counterStore is nil")
-	}
-	counterStore.NumBytesSent.With(commonLabels).Add(float64(n))
-}
-
-func markAsReceivedBytes(ctx context.Context, n int) {
-	commonLabels := ctx.Value(pkgutils.CtxKeyPromCommonLabels).(prometheus.Labels)
-	if commonLabels == nil {
-		panic("commonLabels is nil")
-	}
-	counterStore := ctx.Value(pkgutils.CtxKeyPrometheusCounterStore).(*pkgmyprom.CounterStore)
-	if counterStore == nil {
-		panic("counterStore is nil")
-	}
-	counterStore.NumBytesReceived.With(commonLabels).Add(float64(n))
 }
