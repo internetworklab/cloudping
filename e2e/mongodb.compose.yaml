@@ -1,0 +1,26 @@
+name: cloudping-e2e-mongodb
+
+services:
+  mongodb:
+    image: mongo:8.0
+    restart: "no"
+    command:
+      - --replSet
+      - rs0
+      - --bind_ip_all
+      - --port
+      - "27017"
+      - --oplogMinRetentionHours
+      - "1"
+    ports:
+      - "127.0.0.1:${MONGODB_PORT:-27018}:27017"
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand({ping: 1}).ok"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    volumes:
+      - mongodb-data:/data/db
+
+volumes:
+  mongodb-data:

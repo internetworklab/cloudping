@@ -17,10 +17,13 @@ import (
 	"github.com/gorilla/websocket"
 	pkgauth "github.com/internetworklab/cloudping/pkg/auth"
 	pkghandler "github.com/internetworklab/cloudping/pkg/handler"
+	"github.com/internetworklab/cloudping/pkg/hubconfigmongo"
 	pkgipinfo "github.com/internetworklab/cloudping/pkg/ipinfo"
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
 	pkgproxy "github.com/internetworklab/cloudping/pkg/proxy"
 	pkgsafemap "github.com/internetworklab/cloudping/pkg/safemap"
+	"github.com/internetworklab/cloudping/pkg/taskapi"
+	"github.com/internetworklab/cloudping/pkg/taskmongo"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 	quicGo "github.com/quic-go/quic-go"
 )
@@ -84,6 +87,9 @@ type HubCmd struct {
 
 	// General GeoIP/IPInfoLike setting
 	GeneralIPInfoCacheValidity time.Duration `name:"ipinfo-cache-validity-secs" help:"The validity of the IPInfo cache in seconds" default:"600s"`
+
+	MongoDBURIFromEnv string `name:"mongodb-uri-from-env" help:"Name of the environment variable containing the MongoDB URI; enables persistent Task and WebRTC APIs when set" default:"CLOUDPING_MONGODB_URI"`
+	MongoDBDatabase   string `name:"mongodb-database" help:"MongoDB database used by persistent Task APIs" default:"cloudping"`
 }
 
 func (hubCmd *HubCmd) getJWTSecret() ([]byte, error) {
@@ -328,6 +334,39 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	muxerPublic.Handle("/version", pkghandler.NewVersionHandler(sharedCtx))
 	muxerPublic.Handle("/count", pkghandler.NewCountHandler(0))
 	muxerPublic.Handle("/profile", &pkghandler.ProfileHandler{})
+
+	if hubCmd.MongoDBURIFromEnv != "" && os.Getenv(hubCmd.MongoDBURIFromEnv) != "" {
+		mongoCtx, cancelMongo := context.WithTimeout(context.Background(), 20*time.Second)
+		store, err := taskmongo.Open(mongoCtx, os.Getenv(hubCmd.MongoDBURIFromEnv), hubCmd.MongoDBDatabase)
+		if err != nil {
+			cancelMongo()
+			return fmt.Errorf("initialize persistent Task MongoDB store: %w", err)
+		}
+		if err := store.EnsureIndexes(mongoCtx); err != nil {
+			cancelMongo()
+			_ = store.Close(context.Background())
+			return fmt.Errorf("ensure persistent Task indexes: %w", err)
+		}
+		iceDocument, err := hubconfigmongo.NewStore(store.Client(), hubCmd.MongoDBDatabase).Load(mongoCtx)
+		if err != nil {
+			cancelMongo()
+			_ = store.Close(context.Background())
+			return fmt.Errorf("load ICE server configuration: %w", err)
+		}
+		cancelMongo()
+		taskHub := taskapi.New(store, taskapi.Config{
+			ICEServers: taskapi.ToPionICEServers(iceDocument.Server), ClientICEServers: iceDocument.Client,
+		})
+		muxerPublic.Handle("/v1/", taskHub)
+		defer func() {
+			_ = taskHub.Close()
+			closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelClose()
+			_ = store.Close(closeCtx)
+		}()
+		log.Printf("Registered persistent Task, NDJSON and WebRTC APIs using database %s", hubCmd.MongoDBDatabase)
+		log.Printf("Loaded ICE server configuration revision %d: server=%d client=%d", iceDocument.Revision, len(iceDocument.Server), len(iceDocument.Client))
+	}
 
 	ctx := context.Background()
 	ctx, cancel := context.WithCancel(ctx)
