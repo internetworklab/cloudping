@@ -15,7 +15,7 @@ CloudPing is a web-based ping and traceroute tool that provides an easy-to-use i
 - DN42 Dual Stack support, Internet support
 - Displaying IP information of many aspects, like ASN, Org name, City, Country, and probably Lat Lon
 - QUIC for hub-agent communication support and NAT-traversal
-- JWT authentication with multi-provider SSO login (GitHub, Google, Microsoft Entra ID, Generic OIDC, and guest/visitor)
+- JWT authentication with multi-provider SSO login (GitHub, Google, Microsoft Entra ID, iEdon/Kioubit OIDC, and guest/visitor)
 - Telegram Bot (Currently supporting: `/ping`, `/traceroute`, and `/probe`)
 - Email Interface (Interact via Email)
 - MCP Server (StreamableHTTP + JWT)
@@ -25,47 +25,27 @@ CloudPing is a web-based ping and traceroute tool that provides an easy-to-use i
 
 ## Architecture
 
-CloudPing is designed with a three-layer architecture that separates user-facing interfaces, control logic, and actual probe execution.
+CloudPing separates access adapters, the hub, remote agents, and independent data services:
 
-```
-┌───────────────────────────────────────────────────────────────────────────────┐
-│                           Access Layer                                        │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌───────────────────┐  │
-│  │  Web Client  │  │ Telegram Bot │  │ Email Client │  │    MCP Server     │  │
-│  │  (Next.js)   │  │   (@bot)     │  │ (SMTP/IMAP)  │  │ (Streamable HTTP) │  │
-│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘  └──────┬────────────┘  │
-└─────────┼─────────────────┼─────────────────┼─────────────────┼───────────────┘
-          │                 │                 │                 │
-          │                 │                 ▼                 │
-          │                 │      ┌────────────────────┐       │
-          │                 │      │   Email Gateway    │       │
-          │                 │      │(Cloudflare Email)  │       │
-          │                 │      └─────────┬──────────┘       │
-          ▼                 ▼                ▼                  ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           Control Layer                                     │
-│  ┌─────────────────────────────────────────────────────────────────────┐    │
-│  │                              Hub                                    │    │
-│  │   (HTTP API, WebSocket/QUIC for agents, JWT Auth, Request Routing)  │    │
-│  └─────────────────────────────────────────────────────────────────────┘    │
-└─────────────────────────────────────────────────────────────────────────────┘
-          │
-          │  QUIC / mTLS / WebSocket / HTTP(s)
-          ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         Execution Layer                                     │
-│  ┌─────────┐  ┌─────────┐  ┌─────────┐  ┌─────────┐  ┌──────────────┐       │
-│  │ Agent 1 │  │ Agent 2 │  │   ...   │  │ Agent N │  │ MRT Query    │       │
-│  │(at-vie1)│  │(us-nyc1)│  │         │  │(jp-tyo1)│  │ Service      │       │
-│  └─────────┘  └─────────┘  └─────────┘  └─────────┘  └──────────────┘       │
-│      Ping, Traceroute, DNS Probe, HTTP Probe, TCP Ping, BGP Route Lookup    │
-└─────────────────────────────────────────────────────────────────────────────┘
+```text
+Browser → Caddy → Web auth gateway → embedded Next.js static assets
+                  └→ /api/* → hub (HTTP NDJSON, unbuffered)
+
+Telegram → bot ────────────────┐
+curl / MCP client → MCP ───────┤
+HTTP CLI client → TUI /cli ────┼→ hub → JWT/mTLS QUIC or mTLS WebSocket → agents
+Email Routing → Email Worker ──┤         (Ping, Traceroute, TCP, DNS, HTTP)
+                     ↓         │
+                  TUI /mail ───┘
+
+hub → optional /proxy/mrt → independent MRT HTTP service → PostgreSQL + ingest
+hub / agents → configured IPInfo providers or local MaxMind City/ASN MMDB
 ```
 
-- **Access Layer**: End-user interfaces including the web UI, Telegram bot, email interface, and MCP server.
-- **Email Gateway**: Sits between the Email Client and the Hub. Currently, the only supported email gateway is **Cloudflare Email Service**.
-- **Control Layer**: The Hub acts as the central coordinator — it exposes the public API, authenticates requests, and routes probe tasks to the appropriate agents.
-- **Execution Layer**: Distributed agents at various geographical locations performing network measurements (ping, traceroute, DNS, HTTP probes), plus the **MRT Query Service** for BGP route lookup.
+- The **hub** maintains the agent registry, authenticates API requests, and routes measurements. Agent registration supports JWT-over-QUIC, mTLS-over-QUIC, and a compatibility mTLS WebSocket path.
+- The **Web gateway** is distinct from the hub: it handles GitHub/other configured SSO and visitor sessions, while the hub independently validates the resulting JWT. Browser probe results use HTTP NDJSON streams, not WebSocket.
+- **TUI** provides `/cli` and `/mail`. CloudPing does not run an SMTP/IMAP server; the optional email chain is Cloudflare Email Routing → `workers/email` → TUI `/mail` → hub.
+- **MRT Route Query** is not an agent-side probe. It requires a separately operated MRT service, PostgreSQL, and ingestion; the hub only provides an optional authenticated proxy. Its Web entry remains hidden by default until that service is restored.
 
 ## Try
 
@@ -75,53 +55,169 @@ Telegram Bot service is available via [@as4242421771_bot](http://t.me/as42424217
 
 ## Build
 
-Make sure golang of newer version is already installed, if not, go visit [go.dev/doc/install](https://go.dev/doc/install) to download and un-tar a tarball, and make sure that $GOPATH/bin, and /usr/local/go/bin are in the $PATH.
+Install the Go version declared by [`go.mod`](go.mod), plus OpenSSL, curl, and jq for the debug session below. Then build the binary:
 
 ```shell
 git clone https://github.com/internetworklab/cloudping
 cd cloudping
-./buildversion.sh # to generate version metadata dependence
+./buildversion.sh # generate the version metadata required by go:embed
 go build -o bin/globalping ./cmd/globalping
 ```
 
-Now the binary `bin/globalping` can serve as an agent or a hub depending on the CLI arguments provided.
-
-Optionally, to embed the web frontend assets into the binary (so that `globalping web` can serve the web UI without an external static file server such as nginx), build the frontend static export first:
+The same `bin/globalping` binary runs the hub, agent, Web gateway, and access adapters. To embed a usable Web frontend in `globalping web`, build the Next.js static export before compiling Go:
 
 ```shell
+./buildversion.sh
 cd web
-npm ci && npm run build # generates web/out
-cd -
+npm ci
+npm run build
+cd ..
 go build -o bin/globalping ./cmd/globalping
 ```
 
-## Debugging
+Compiling with only `web/out/.gitkeep` is possible, but does not produce a usable embedded Web UI.
 
-For how to generate self-signed certs (and CA) for testing, see [Notes.md](./Notes.md).
+## Debugging: one hub, one agent, and curl
 
-After the binary is built, to see how it goes, try launch a testing purpose localhost agent:
+This walkthrough uses **JWT-over-QUIC**: the agent verifies the hub's server TLS certificate and presents a JWT registration token. It does not use mutual TLS. The hub rejects unauthenticated requests but accepts valid visitor JWTs when they are issued by a Web gateway.
 
-Open a terminal window, launch the testing hub in foreground:
+The agent needs raw-socket privileges for ICMP/TCP probing. On platforms that return `EPERM`, run the agent with an appropriate, deliberately scoped privilege; do not expose its plaintext debug HTTP listener.
 
-```shell
-scripts/launch_example_clustered_hub.sh
-```
+### 1. Prepare MMDB files, throwaway TLS material, and tokens
 
-Then open one or more terminal winodws, launch the testing agent(s) in foreground:
+Download **GeoLite2-City.mmdb** and **GeoLite2-ASN.mmdb** from the [official MaxMind GeoLite2 page](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/) (account/license terms apply). Put both in `.debug/mmdb/`. The following commands create a private CA, a server-auth-only certificate, a random signing secret, and separate 24-hour agent/API tokens:
 
 ```shell
-scripts/launch_example_clustered_agent_1.sh # ls scripts/*.sh to see all
+umask 077
+export DEBUG_DIR="$PWD/.debug"
+mkdir -p "$DEBUG_DIR/certs" "$DEBUG_DIR/mmdb"
+
+# After downloading the two databases, verify that both are present.
+ls "$DEBUG_DIR/mmdb/GeoLite2-City.mmdb" "$DEBUG_DIR/mmdb/GeoLite2-ASN.mmdb"
+
+openssl rand -hex 32 > "$DEBUG_DIR/jwt-secret"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+  -out "$DEBUG_DIR/certs/ca-key.pem"
+openssl req -x509 -new -sha256 -days 30 \
+  -key "$DEBUG_DIR/certs/ca-key.pem" \
+  -subj '/CN=cloudping-debug-ca' \
+  -addext 'basicConstraints=critical,CA:TRUE' \
+  -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+  -out "$DEBUG_DIR/certs/ca.pem"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+  -out "$DEBUG_DIR/certs/peer-key.pem"
+openssl req -new -sha256 \
+  -key "$DEBUG_DIR/certs/peer-key.pem" \
+  -subj '/CN=cloudping-hub.internal' \
+  -out "$DEBUG_DIR/certs/peer.csr"
+cat > "$DEBUG_DIR/certs/peer-ext.cnf" <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:cloudping-hub.internal,DNS:localhost,IP:127.0.0.1
+EOF
+openssl x509 -req -sha256 -days 30 \
+  -in "$DEBUG_DIR/certs/peer.csr" \
+  -CA "$DEBUG_DIR/certs/ca.pem" \
+  -CAkey "$DEBUG_DIR/certs/ca-key.pem" \
+  -CAcreateserial \
+  -extfile "$DEBUG_DIR/certs/peer-ext.cnf" \
+  -out "$DEBUG_DIR/certs/peer.pem"
+
+JWT_SECRET="$(cat "$DEBUG_DIR/jwt-secret")" ./bin/globalping jwt sign \
+  --subject=agent:demo-agent-1 --jwt-valid-ttl=24h \
+  > "$DEBUG_DIR/agent.jwt"
+JWT_SECRET="$(cat "$DEBUG_DIR/jwt-secret")" ./bin/globalping jwt sign \
+  --subject=api:debug-client --jwt-valid-ttl=24h \
+  > "$DEBUG_DIR/api.jwt"
 ```
 
-It binds on 127.0.0.1:8084, listens for plaintext HTTP requests, you can call the API with whaever HTTP client you like, for example:
+`.debug/` is gitignored and contains secrets; delete it when the session is finished. Reissue the two tokens with the last two commands if they expire.
+
+### 2. Start the hub
+
+Run this in the first terminal and leave it in the foreground:
 
 ```shell
-curl --url-query targets=1.1.1.1 --url-query count=3 localhost:8084/simpleping
+export DEBUG_DIR="$PWD/.debug"
+JWT_SECRET="$(cat "$DEBUG_DIR/jwt-secret")" ./bin/globalping hub \
+  --public-http-listen-address=127.0.0.1:8084 \
+  --jwt-quic-listen-address=127.0.0.1:18448 \
+  --server-cert="$DEBUG_DIR/certs/peer.pem" \
+  --server-cert-key="$DEBUG_DIR/certs/peer-key.pem" \
+  --jwt-auth-secret-from-env=JWT_SECRET \
+  --allow-anonymous=false \
+  --reject-visitor=false \
+  --min-pkt-interval=30ms \
+  --max-pkt-timeout=3000ms \
+  --maxmind-city-mmdb="$DEBUG_DIR/mmdb/GeoLite2-City.mmdb" \
+  --maxmind-asn-mmdb="$DEBUG_DIR/mmdb/GeoLite2-ASN.mmdb" \
+  --upstream-ip2loc-api-endpoint= \
+  --upstream-ipregistry-apiendpoint= \
+  --dn42-ip2location-api-endpoint=
 ```
 
-Doing so cause it send out 3 icmp echo request packets to the destination specified, 1.1.1.1, and the response will be stream to stdout in realtime in JSON line format.
+### 3. Start one agent
 
-It's better to use the web UI directly, since it has much richer feature set as well as easier to use UI.
+Run this in a second terminal. No client certificate is needed for JWT-over-QUIC. External IPInfo endpoints are cleared so the registration token cannot be forwarded to their defaults; only local MaxMind is enabled.
+
+```shell
+export DEBUG_DIR="$PWD/.debug"
+JWT_TOKEN="$(cat "$DEBUG_DIR/agent.jwt")" ./bin/globalping agent \
+  --quic-server-address=127.0.0.1:18448 \
+  --server-name=cloudping-hub.internal \
+  --peer-ca="$DEBUG_DIR/certs/ca.pem" \
+  --node-name=demo-agent-1 \
+  --country-code=US --city-name=Debug --asn=AS65001 --isp=Debug \
+  --http-listen-address=127.0.0.1:8085 \
+  --maxmind-city-mmdb="$DEBUG_DIR/mmdb/GeoLite2-City.mmdb" \
+  --maxmind-asn-mmdb="$DEBUG_DIR/mmdb/GeoLite2-ASN.mmdb" \
+  --ipinfo-provider-search-order=maxmind \
+  --ipregistry-api-endpoint= \
+  --ip2location-api-endpoint= \
+  --ipinfo-lite-api-endpoint= \
+  --dn42-ip2location-api-endpoint=
+```
+
+### 4. Verify registration and stream a Ping through the hub
+
+Use a third terminal. `from` must match the agent's `--node-name`; `targets` is comma-separated for multiple targets. The response is incrementally flushed NDJSON, not WebSocket.
+
+```shell
+export DEBUG_DIR="$PWD/.debug"
+export API_JWT="$(cat "$DEBUG_DIR/api.jwt")"
+
+curl -fsS -H "Authorization: Bearer $API_JWT" \
+  http://127.0.0.1:8084/version
+curl -fsS -H "Authorization: Bearer $API_JWT" \
+  http://127.0.0.1:8084/conns | jq .
+
+# Wait until demo-agent-1 appears with "authentication": "jwt".
+curl -sS -N -G \
+  -H "Authorization: Bearer $API_JWT" \
+  http://127.0.0.1:8084/ping \
+  --data-urlencode 'from=demo-agent-1' \
+  --data-urlencode 'targets=127.0.0.1' \
+  --data-urlencode 'l4PacketType=icmp' \
+  --data-urlencode 'count=3' \
+  --data-urlencode 'intervalMs=100' \
+  --data-urlencode 'pktTimeoutMs=1500' \
+  --data-urlencode 'ipInfoProviderName=maxmind'
+
+# Exercise both local MMDB databases through the hub proxy.
+curl -fsS -H "Authorization: Bearer $API_JWT" \
+  'http://127.0.0.1:8084/proxy/maxmind?ip=1.1.1.1' | jq .
+```
+
+For a direct agent-only check, use the agent's unauthenticated loopback debug listener and `/simpleping` (the hub does not expose that route):
+
+```shell
+curl -sS -N -G http://127.0.0.1:8085/simpleping \
+  --data-urlencode 'targets=127.0.0.1' \
+  --data-urlencode 'count=1'
+```
+
+The existing [`scripts/integration/run_integration_demo.sh`](scripts/integration/run_integration_demo.sh) provides a broader automated hub/agent integration test. It has separate `jq`/`python3` prerequisites and expects both MMDB files at the repository root rather than under `.debug/mmdb/`.
 
 ## Screenshots
 
@@ -149,7 +245,7 @@ It's better to use the web UI directly, since it has much richer feature set as 
 
 | Component | Endpoint      | Method | Target Parameter | Targets Supported          |
 | --------- | ------------- | ------ | ---------------- | -------------------------- |
-| Agent     | `/simpleping` | GET    | `destination`    | Single target              |
+| Agent     | `/simpleping` | GET    | `targets`        | Multiple (comma-separated) |
 | Hub       | `/ping`       | GET    | `targets`        | Multiple (comma-separated) |
 
 Port numbers are configured via command-line arguments.
@@ -163,14 +259,18 @@ Parameters are encoded as URL search params. For available parameters and their 
 
 **Example (curl):**
 
-Bring up the testing hub and agent(s) as described in the [Debugging](##Debugging) section
+Bring up the debug hub and agent as described in [Debugging](#debugging-one-hub-one-agent-and-curl). The hub example uses the generated API token; the agent's plaintext listener is loopback-only and intended only for debugging.
 
 ```shell
-# Agent
-curl --url-query targets=1.1.1.1 --url-query count=3 localhost:8085/simpleping
+# Agent (loopback debug listener)
+curl -sS -N -G http://127.0.0.1:8085/simpleping \
+  --data-urlencode targets=127.0.0.1 --data-urlencode count=1
 
-# Hub
-curl --url-query from=us-lax1 --url-query targets=1.1.1.1 --url-query count=3 localhost:8084/ping
+# Hub (requires from=<registered node-name> and authentication)
+curl -sS -N -G -H "Authorization: Bearer $API_JWT" \
+  http://127.0.0.1:8084/ping \
+  --data-urlencode from=demo-agent-1 \
+  --data-urlencode targets=127.0.0.1 --data-urlencode count=1
 ```
 
 > Note: `--url-query` is curl syntax sugar for encoding URL search params.
@@ -210,7 +310,7 @@ Currently, only Telegram Bot is supported.
 | `/list`       | List all available probe nodes with their network (ASN/ISP) and location information.                                     | `/list`                           |
 | `/version`    | Show build version information as a JSON payload.                                                                         | `/version`                        |
 
-For how to deploy your own bot, see the `docker-compose.yaml` file in [example1](./docker/example1/docker-compose.yaml) or the dev scripts in [scripts/](./scripts).
+For a self-hosted bot with separate Web, bot, and MCP public domains, see [`docker/profile-2/`](docker/profile-2/).
 
 ## Email Interface
 
@@ -251,27 +351,35 @@ And the MCP client have to be able to use StreamableHTTP as transport.
 
 The Web UI is built with Next.js and supports the following build-time environment variables:
 
-| Variable                       | Description                                                  | Default (Example)                                                         |
-| ------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------------------- |
-| `NEXT_PUBLIC_API_ENDPOINT`     | API endpoint to use (prefix prepended to every request path) | `/api`                                                                    |
-| `NEXT_PUBLIC_GITHUB_REPO`      | Link to the repository website                               | [internetworklab/cloudping](https://github.com/internetworklab/cloudping) |
-| `NEXT_PUBLIC_REPO_OWNER`       | For display count of stargazers of the repo in the page      | `internetworklab`                                                         |
-| `NEXT_PUBLIC_REPO_NAME`        | For display count of stargazers of the repo in the page      | `cloudping`                                                               |
-| `NEXT_PUBLIC_SITE_NAME`        | WebUI title for self-hosted deployments                      | `CloudPing`                                                               |
-| `NEXT_PUBLIC_DEFAULT_RESOLVER` | Resolver to specify in every probe request send to backend   | `127.0.0.11:53`                                                           |
-| `NEXT_PUBLIC_<NAME>_LOGIN_URL` | URL of <NAME> oauth login page                               | `/login/as/<name>/start`                                                  |
+| Variable                         | Description                                                  | Default (Example)                                                         |
+| -------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| `NEXT_PUBLIC_API_ENDPOINT`       | API endpoint to use (prefix prepended to every request path) | `/api`                                                                    |
+| `NEXT_PUBLIC_GITHUB_REPO`        | Link to the repository website                               | [internetworklab/cloudping](https://github.com/internetworklab/cloudping) |
+| `NEXT_PUBLIC_REPO_OWNER`         | For display count of stargazers of the repo in the page      | `internetworklab`                                                         |
+| `NEXT_PUBLIC_REPO_NAME`          | For display count of stargazers of the repo in the page      | `cloudping`                                                               |
+| `NEXT_PUBLIC_SITE_NAME`          | WebUI title for self-hosted deployments                      | `CloudPing`                                                               |
+| `NEXT_PUBLIC_DEFAULT_RESOLVER`   | Resolver to specify in every probe request send to backend   | `127.0.0.11:53`                                                           |
+| `NEXT_PUBLIC_ENABLE_ROUTE_QUERY` | Show the Route Query task entry only when set to `true`      | `false`                                                                   |
+| `NEXT_PUBLIC_<NAME>_LOGIN_URL`   | URL of <NAME> oauth login page                               | `/login/as/<name>/start`                                                  |
 
-These variables are evaluated at build time and embedded into the frontend bundle.
+These variables are evaluated at build time and embedded into the frontend bundle. Each nonempty `NEXT_PUBLIC_<NAME>_LOGIN_URL` enables the corresponding login button; an explicitly empty value hides it. Available variables include `NEXT_PUBLIC_GITHUB_LOGIN_URL`, `NEXT_PUBLIC_GOOGLE_LOGIN_URL`, `NEXT_PUBLIC_ENTRA_LOGIN_URL`, `NEXT_PUBLIC_IEDON_LOGIN_URL`, `NEXT_PUBLIC_KIOUBIT_LOGIN_URL`, and `NEXT_PUBLIC_VISITOR_LOGIN_URL`.
 
-For 3rd-parth OAuth2 Login, currently we supports: Github, Google, Microsoft Entra ID, iEdon, Kioubit, Visitor, available env variables are: `NEXT_PUBLIC_GITHUB_LOGIN_URL`, `NEXT_PUBLIC_GOOGLE_LOGIN_URL`, `NEXT_PUBLIC_ENTRA_LOGIN_URL`, `NEXT_PUBLIC_IEDON_LOGIN_URL`, `NEXT_PUBLIC_KIOUBIT_LOGIN_URL`, `NEXT_PUBLIC_VISITOR_LOGIN_URL`.
+Profiles 1 and 2 enable GitHub as the only public third-party OAuth provider and set `NEXT_PUBLIC_VISITOR_LOGIN_URL=/login/as/visitor` to retain the visitor fallback. This does not allow unauthenticated requests: hub, gateway, and MCP still require a valid session/token. The root and Web Dockerfiles expose these values as build ARGs; when an ARG is not supplied, the existing `.env.prod` value is preserved.
 
-### Full Deployment (Docker Compose)
+### Docker Compose deployment profiles
 
-A complete self-hosted deployment example is available under [`docker/example1/`](docker/example1/). It includes a [`docker-compose.yaml`](docker/example1/docker-compose.yaml) that brings up all components — web frontend (Caddy), hub, Telegram bot, probe agents, and a Cloudflare Tunnel (`cloudflared`) for public ingress — along with setup scripts for provisioning tunnels, DNS records, and self-signed mTLS certificates for securing hub-to-agent's bidirectional communication.
+The old monolithic deployment example has been replaced by four independent profiles. Every profile builds its CloudPing and Web application images from the local source tree with `docker compose up --build`; none pulls a prebuilt CloudPing image from GHCR. Base images and package dependencies may still need network access during the first build.
 
-> **Note:** This is intended as a hands-on demonstration, not a production-ready setup, for a production setup, the agents should be deployed at where they actually are.
+| Profile                          | Components                                                                   | Required user inputs                                                    | Status                |
+| -------------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------- | --------------------- |
+| [`profile-0`](docker/profile-0/) | 1 hub + 1 agent on one host; curl client; MaxMind City/ASN MMDB              | MMDB files from MaxMind                                                 | Available             |
+| [`profile-1`](docker/profile-1/) | profile-0 + embedded-Web auth gateway + Caddy HTTPS                          | Public Web domain and GitHub OAuth App credentials                      | Available             |
+| [`profile-2`](docker/profile-2/) | profile-1 + 1 TUI + 1 MCP + 1 Telegram bot                                   | Web, bot, and MCP domains; GitHub OAuth credentials; Telegram bot token | Available             |
+| [`profile-3`](docker/profile-3/) | profile-2 + Route Query + Cloudflare Email Routing/Worker integration points | External MRT and Cloudflare resources are not supplied                  | **Unavailable draft** |
 
-For step-by-step instructions, see [`docker/example1/README.md`](docker/example1/README.md).
+Profiles 1 and 2 use GitHub as the only public third-party OAuth provider and retain `/login/as/visitor` as an authenticated visitor fallback. Unauthenticated requests remain disabled. Profile-2 does **not** require Cloudflare Email Routing, a Worker, or any other email-gateway configuration; its loopback TUI `/cli` and `/mail` endpoints remain available for local command-line/HTTP debugging.
+
+All profiles use JWT-over-QUIC rather than mTLS for their local agent. Follow the selected profile's README to prepare MMDB files, generate throwaway TLS material and 30-day tokens, build local images, and run smoke tests. These are single-host starting points, not production security baselines: review target ranges, authorization, rate limits, secret rotation, and public ingress before exposing them. Production agents should run at the networks and locations they are meant to measure.
 
 ## Join Agent
 

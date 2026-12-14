@@ -1,0 +1,6 @@
+profile-*/.env
+profile-*/.env.*
+!profile-*/.env.example
+profile-*/certs/
+profile-*/mmdb/
+profile-*/.visitor.cookies

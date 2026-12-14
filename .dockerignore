@@ -13,6 +13,12 @@ node_modules/*
 **/cfd_tunnel.json
 **/cfd_credentials.json
 
+# Local deployment secrets and downloaded databases must never enter builds.
+docker/profile-*/.env
+docker/profile-*/.env.*
+docker/profile-*/certs/
+docker/profile-*/mmdb/
+
 # Frontend dev/build artifacts (the Go image builds web/out in a dedicated stage)
 web/.env
 web/node_modules

@@ -84,7 +84,9 @@ function TaskTypeSelector(props: {
         />
         <FormControlLabel value="dns" control={<Radio />} label="DNS" />
         <FormControlLabel value="http" control={<Radio />} label="HTTP" />
-        <FormControlLabel value="route" control={<Radio />} label="Route" />
+        {process.env["NEXT_PUBLIC_ENABLE_ROUTE_QUERY"] === "true" && (
+          <FormControlLabel value="route" control={<Radio />} label="Route" />
+        )}
         <FormControlLabel value="ip-query" control={<Radio />} label="IP" />
       </RadioGroup>
     </FormControl>

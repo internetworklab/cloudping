@@ -1,0 +1,182 @@
+# CloudPing profile-2: Web, TUI, MCP and Telegram bot
+
+This single-host profile runs one hub, one local agent, the embedded-Web auth gateway, TUI, MCP, Telegram bot, and a Caddy edge. Every CloudPing image is built locally; no GHCR image is used.
+
+## Architecture and trust boundaries
+
+```text
+DOMAIN      → Caddy → /api/* (strip /api, unbuffered) → hub:8082
+                    → everything else                 → gateway:8092 (embedded Web)
+BOT_DOMAIN  → Caddy → bot:8083
+MCP_DOMAIN  → Caddy → mcp:8090/mcp
+localhost   → TUI :8088 (authentication=none; loopback only)
+agent       → JWT-over-QUIC → hub:18448
+```
+
+- `cloudping-profile-2:local` is built from the repository root only by the `hub` Compose service. Agent, gateway, TUI, MCP, and bot reuse that image.
+- `cloudping-web-profile-2:local` is built from `web/Dockerfile` target `prod-caddy` and is used only as the public Caddy edge. Its static files are not in the request path.
+- The gateway serves its embedded frontend and has no `--default-backend`; there is no internal static listener or proxy loop.
+- Both frontend builds enable GitHub as the only third-party OAuth button and retain the visitor fallback at `/login/as/visitor`; Route Query remains disabled.
+- Hub and gateway share `JWT_SECRET`. Agent receives only `AGENT_JWT_TOKEN` and the server CA, never a signing key or server private key.
+- MCP inbound authentication and bot `/token` share the independent `MCP_JWT_SECRET`. Bot never receives `JWT_SECRET`.
+- TUI, MCP, and bot use separate upstream tokens signed by the hub key. `API_JWT_TOKEN` is reserved for smoke tests and `MCP_CLIENT_JWT_TOKEN` for an MCP client.
+
+The Compose file uses the repository's root and Web Dockerfiles directly. Their shared build script applies all six login URL ARGs, including explicit empty values for the disabled third-party providers.
+
+## 1. Prepare DNS and credentials
+
+Create three distinct public DNS names pointing to this host:
+
+- `DOMAIN`: Web and `/api`;
+- `BOT_DOMAIN`: Telegram webhook;
+- `MCP_DOMAIN`: MCP Streamable HTTP endpoint.
+
+Public TCP 80 and 443 must reach Caddy for ACME and HTTPS. UDP 443 is optional HTTP/3 support. Do not expose ports 8082, 8090, 8092, or 8083 publicly.
+
+Create a GitHub OAuth App with:
+
+```text
+Homepage URL:                  https://YOUR_DOMAIN/
+Authorization callback URL:    https://YOUR_DOMAIN/login/as/github/auth
+```
+
+Use BotFather to create a Telegram bot and obtain its token. The bot container sets the webhook itself at startup; a separate manual `setWebhook` call is not needed.
+
+Download **GeoLite2-City.mmdb** and **GeoLite2-ASN.mmdb** from the [official MaxMind GeoLite2 page](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/). A MaxMind account/license and adherence to its terms are required. Place them at `mmdb/GeoLite2-City.mmdb` and `mmdb/GeoLite2-ASN.mmdb`; both hub and agent mount that directory read-only.
+
+Then prepare the environment:
+
+```bash
+cd docker/profile-2
+cp .env.example .env
+chmod 600 .env
+```
+
+Fill at least `DOMAIN`, `BOT_DOMAIN`, `MCP_DOMAIN`, both GitHub OAuth values, and `TG_BOT_TOKEN`. Leave generated secrets and tokens empty for the first setup.
+
+## 2. Initialize and start
+
+Prerequisites: Bash, Docker with the Compose plugin, OpenSSL, `curl`, `jq`, and standard Unix tools.
+
+```bash
+./setup.sh
+docker compose up -d --build
+docker compose ps
+```
+
+`setup.sh` requires an existing `.env` and:
+
+1. Preserves existing `JWT_SECRET`, `MCP_JWT_SECRET`, and `TG_WS_SECRET`, generating any that are empty.
+2. Creates and reuses a server-auth TLS certificate for `cloudping-hub.internal`, `hub`, `localhost`, and `127.0.0.1`. This is **not mTLS**, and the CA private key is temporary.
+3. Runs `docker compose build hub`, then uses that local root image to sign all six tokens for 30 days (`720h`). The Dockerfiles provide local version metadata when CI-generated files are absent.
+4. Updates `.env` atomically with mode 0600 and never prints secret values.
+
+The subsequent `up --build` builds the local web/Caddy image and starts the profile. It may take time because both frontends are compiled locally.
+
+### Smoke tests
+
+Load values into the current shell without printing them:
+
+```bash
+set -a
+. ./.env
+set +a
+
+curl -fsS \
+  -H "Authorization: Bearer ${API_JWT_TOKEN}" \
+  "https://${DOMAIN}/api/conns"
+
+curl -N \
+  -H "Authorization: Bearer ${API_JWT_TOKEN}" \
+  --url-query "from=${NODE_NAME}" \
+  --url-query "targets=1.1.1.1" \
+  --url-query "count=2" \
+  "https://${DOMAIN}/api/ping"
+```
+
+Open `https://DOMAIN/login` and complete GitHub login or the visitor fallback. The API route and Web gateway enforce separate JWT validation boundaries: unauthenticated requests are rejected, but valid visitor sessions are accepted.
+
+## 3. Local TUI curl debugging
+
+TUI uses `--authentication=none` and is published only to `127.0.0.1`. Do not change the host binding to `0.0.0.0` without adding an authentication layer.
+
+```bash
+curl -sS -X POST \
+  --data 'list' \
+  "http://127.0.0.1:${TUI_HTTP_PORT:-8088}/cli"
+
+curl -sS -X POST \
+  --data "ping --from=${NODE_NAME} 1.1.1.1" \
+  "http://127.0.0.1:${TUI_HTTP_PORT:-8088}/cli"
+```
+
+`/mail` accepts a raw MIME message and is available only for local protocol debugging:
+
+```bash
+curl -sS -X POST \
+  -H 'Content-Type: message/rfc822' \
+  --data-binary $'From: debug@example.invalid\r\nTo: local@example.invalid\r\nSubject: debug\r\nContent-Type: text/plain\r\n\r\nlist\n' \
+  "http://127.0.0.1:${TUI_HTTP_PORT:-8088}/mail"
+```
+
+**This profile does not include or configure Cloudflare Email Routing, an Email Worker, Cloudflare Access, or any Cloudflare Worker environment.** The local `/mail` endpoint does not turn the profile into an email deployment.
+
+## 4. MCP client
+
+The endpoint is:
+
+```text
+https://YOUR_MCP_DOMAIN/mcp
+Authorization: Bearer MCP_CLIENT_JWT_TOKEN
+```
+
+For a client that supports remote Streamable HTTP servers and static headers, the generic configuration shape is:
+
+```json
+{
+  "mcpServers": {
+    "cloudping": {
+      "url": "https://YOUR_MCP_DOMAIN/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_MCP_CLIENT_JWT_TOKEN"
+      }
+    }
+  }
+}
+```
+
+Use the generated `MCP_CLIENT_JWT_TOKEN` from `.env`; do not commit it or place it in a shared client configuration. Consult the specific MCP client's documentation for remote-server configuration.
+
+## 5. Telegram operation
+
+Once DNS, Caddy, and `TG_BOT_TOKEN` are correct, starting the bot registers:
+
+```text
+https://YOUR_BOT_DOMAIN/
+```
+
+The webhook secret is the generated `TG_WS_SECRET`. Use the bot in a private Telegram chat. `/ping`, `/trace`, `/list`, and `/version` use only `BOT_UPSTREAM_JWT_TOKEN` to call the hub.
+
+`/token` issues an MCP client token signed with `MCP_JWT_SECRET`. **Security warning:** the current handler checks only that the command arrives in a private chat; it does not restrict the Telegram user ID. Any Telegram user who can private-chat this public bot can obtain a token, and bot-issued tokens currently have no expiration. That user can then call the public MCP endpoint. Do not describe this as an owner-only flow. If that policy is not acceptable, do not expose this profile until an explicit Telegram subject allowlist has been added. Rotate `MCP_JWT_SECRET` to revoke all bot-issued and setup-issued MCP client tokens.
+
+## 6. Renew tokens and certificates
+
+All setup-generated tokens expire after 30 days. Renew them, then recreate containers. Existing complete certificates are reused until you deliberately replace them:
+
+```bash
+./setup.sh
+docker compose up -d --build --force-recreate
+```
+
+Update MCP clients with the new `MCP_CLIENT_JWT_TOKEN`. Existing Web sessions may remain valid until their own expiry if `JWT_SECRET` was preserved.
+
+To rotate a signing or webhook secret, empty the corresponding `JWT_SECRET`, `MCP_JWT_SECRET`, or `TG_WS_SECRET` line in `.env`, rerun setup, and recreate services. Rotating `JWT_SECRET` invalidates hub/gateway sessions and all hub-signed tokens; rotating `MCP_JWT_SECRET` invalidates MCP client tokens, including bot `/token` output.
+
+## Security notes
+
+- `.env` and `certs/peer-key.pem` are sensitive. Never commit or copy them to agent nodes. The CA private key exists only in a temporary setup directory.
+- Agent receives only its token and `ca.pem`; hub never receives `MCP_JWT_SECRET`, and bot never receives `JWT_SECRET`.
+- Agent and MCP default external IPInfo endpoints that could receive bearer tokens are explicitly disabled. Hub and agent use the local MaxMind MMDB files.
+- The example agent has no restrictive `--respond-range` or `--domain-respond-range`; add target policy appropriate to your network before exposing the service to untrusted users.
+- Keep Caddy's `/data` and `/config` volumes to retain ACME certificates and state.
+- This is a functional single-host profile, not a production security baseline. Add firewall policy, backups, monitoring, image/digest lifecycle management, and a secret rotation process appropriate to your deployment.

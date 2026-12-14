@@ -13,8 +13,18 @@ COPY . .
 
 # explicitly choose .env.prod
 COPY .env.prod .env
+RUN if [ ! -s .version.txt ]; then \
+      printf 'HEAD: local\ntags:\nbranch: local\nbuildDate: unknown\n' > .version.txt; \
+    fi
 ARG NEXT_PUBLIC_DEFAULT_RESOLVER=127.0.0.11:53
-RUN npm run build
+ARG NEXT_PUBLIC_ENABLE_ROUTE_QUERY=false
+ARG NEXT_PUBLIC_GITHUB_LOGIN_URL=__CLOUDPING_KEEP_DOTENV__
+ARG NEXT_PUBLIC_GOOGLE_LOGIN_URL=__CLOUDPING_KEEP_DOTENV__
+ARG NEXT_PUBLIC_ENTRA_LOGIN_URL=__CLOUDPING_KEEP_DOTENV__
+ARG NEXT_PUBLIC_IEDON_LOGIN_URL=__CLOUDPING_KEEP_DOTENV__
+ARG NEXT_PUBLIC_KIOUBIT_LOGIN_URL=__CLOUDPING_KEEP_DOTENV__
+ARG NEXT_PUBLIC_VISITOR_LOGIN_URL=__CLOUDPING_KEEP_DOTENV__
+RUN sh scripts/build-with-login-overrides.sh
 
 FROM docker.io/library/caddy:latest AS prod-caddy
 

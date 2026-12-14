@@ -1,0 +1,213 @@
+name: cloudping-profile-3
+
+x-next-build-args: &next-build-args
+  NEXT_PUBLIC_DEFAULT_RESOLVER: "127.0.0.11:53"
+  NEXT_PUBLIC_ENABLE_ROUTE_QUERY: "false"
+  NEXT_PUBLIC_GITHUB_LOGIN_URL: "/login/as/github/start"
+  NEXT_PUBLIC_GOOGLE_LOGIN_URL: ""
+  NEXT_PUBLIC_ENTRA_LOGIN_URL: ""
+  NEXT_PUBLIC_IEDON_LOGIN_URL: ""
+  NEXT_PUBLIC_KIOUBIT_LOGIN_URL: ""
+  NEXT_PUBLIC_VISITOR_LOGIN_URL: "/login/as/visitor"
+
+services:
+  hub:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args: *next-build-args
+    image: cloudping-profile-3:local
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      JWT_SECRET: "${JWT_SECRET:-}"
+      MRT_QUERY_SVC_JWT: "${MRT_QUERY_SVC_JWT:-}"
+    volumes:
+      - "./certs/peer.pem:/certs/peer.pem:ro"
+      - "./certs/peer-key.pem:/certs/peer-key.pem:ro"
+      - "./mmdb:/mmdb:ro"
+    command:
+      - /usr/local/bin/globalping
+      - hub
+      - --public-http-listen-address=:8082
+      - --jwt-quic-listen-address=:18448
+      - --server-cert=/certs/peer.pem
+      - --server-cert-key=/certs/peer-key.pem
+      - --jwt-auth-secret-from-env=JWT_SECRET
+      - --allow-anonymous=false
+      - --reject-visitor=false
+      - --resolver-address=127.0.0.11:53
+      - --maxmind-city-mmdb=/mmdb/GeoLite2-City.mmdb
+      - --maxmind-asn-mmdb=/mmdb/GeoLite2-ASN.mmdb
+      - --upstream-ip2loc-api-endpoint=
+      - --upstream-ipregistry-apiendpoint=
+      - --dn42-ip2location-api-endpoint=
+      # Draft integration point only; no MRT service is provided here.
+      - --mrt-query-service-backend-url=${MRT_QUERY_SERVICE_BACKEND_URL:-}
+      - --mrt-query-service-bearer-token=MRT_QUERY_SVC_JWT
+
+  agent:
+    image: cloudping-profile-3:local
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      - hub
+    cap_add:
+      - NET_RAW
+    environment:
+      JWT_TOKEN: "${AGENT_JWT_TOKEN:-}"
+    volumes:
+      - "./certs/ca.pem:/certs/ca.pem:ro"
+      - "./mmdb:/mmdb:ro"
+    command:
+      - /usr/local/bin/globalping
+      - agent
+      - --quic-server-address=hub:18448
+      - --server-name=cloudping-hub.internal
+      - --peer-ca=/certs/ca.pem
+      - --node-name=${NODE_NAME:-demo-agent-1}
+      - --exact-location-lat-lon=${EXACT_LOCATION_LAT_LON:-34.0200392,-118.7413874}
+      - --country-code=${COUNTRY_CODE:-US}
+      - --city-name=${CITY_NAME:-Los Angeles}
+      - --asn=${ASN:-AS12345}
+      - --isp=${ISP:-Example LLC}
+      - --dn42-asn=${DN42_ASN:-AS4242421234}
+      - --dn42-isp=${DN42_ISP:-Example DN42}
+      - --maxmind-city-mmdb=/mmdb/GeoLite2-City.mmdb
+      - --maxmind-asn-mmdb=/mmdb/GeoLite2-ASN.mmdb
+      - --ipinfo-provider-search-order=maxmind
+      - --ipregistry-api-endpoint=
+      - --ip2location-api-endpoint=
+      - --ipinfo-lite-api-endpoint=
+      - --dn42-ip2location-api-endpoint=
+
+  gateway:
+    image: cloudping-profile-3:local
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      - hub
+    environment:
+      JWT_SECRET: "${JWT_SECRET:-}"
+      GITHUB_OAUTH_CLIENT_ID: "${GITHUB_OAUTH_CLIENT_ID:-}"
+      GITHUB_OAUTH_APP_SECRET: "${GITHUB_OAUTH_APP_SECRET:-}"
+    command:
+      - /usr/local/bin/globalping
+      - web
+      - --listen-address=:8092
+      - --jwt-auth-secret-from-env=JWT_SECRET
+      - --redirect-if-no-auth=/login
+      - --reject-visitor=false
+      - --add-white-list-path=/login
+      - --add-white-list-path=/login/
+      - --add-white-list-path=/login/as/
+      - --add-white-list-path=/_next/
+      - --github-oauth-client-id-from-env=GITHUB_OAUTH_CLIENT_ID
+      - --github-oauth-app-secret-from-env=GITHUB_OAUTH_APP_SECRET
+      - --github-oauth-redir-url=https://${DOMAIN:-cloudping.example.com}/login/as/github/auth
+
+  tui:
+    image: cloudping-profile-3:local
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      - hub
+    environment:
+      TUI_UPSTREAM_JWT_TOKEN: "${TUI_UPSTREAM_JWT_TOKEN:-}"
+      CF_TUI_SVC_AUD: "${CF_TUI_SVC_AUD:-}"
+    ports:
+      - "127.0.0.1:${TUI_HTTP_PORT:-8088}:8088"
+    command:
+      - /usr/local/bin/globalping
+      - tui
+      - --listen-address=:8088
+      - --authentication=cloudflare
+      - --cloudflare-team-name=${CF_TEAM_NAME:-}
+      - --cloudflare-aud-env=CF_TUI_SVC_AUD
+      - --ping-resolver=127.0.0.11:53
+      - --upstream-jwt-sec-env=TUI_UPSTREAM_JWT_TOKEN
+      - --upstream-api-prefix=http://hub:8082
+
+  mcp:
+    image: cloudping-profile-3:local
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      - hub
+    environment:
+      MCP_JWT_SECRET: "${MCP_JWT_SECRET:-}"
+      MCP_UPSTREAM_JWT_TOKEN: "${MCP_UPSTREAM_JWT_TOKEN:-}"
+    command:
+      - /usr/local/bin/globalping
+      - mcp
+      - --listen-address=:8090
+      - --authentication=jwt
+      - --reject-visitor=false
+      - --jwt-auth-secret-from-env=MCP_JWT_SECRET
+      - --ping-resolver=127.0.0.11:53
+      - --upstream-jwt-sec-env=MCP_UPSTREAM_JWT_TOKEN
+      - --upstream-api-prefix=http://hub:8082
+      - --ipregistry-api-endpoint=
+      - --dn42-ip2location-api-endpoint=
+
+  bot:
+    image: cloudping-profile-3:local
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      - hub
+    environment:
+      TG_BOT_TOKEN: "${TG_BOT_TOKEN:-}"
+      TG_WS_SECRET: "${TG_WS_SECRET:-}"
+      MCP_JWT_SECRET: "${MCP_JWT_SECRET:-}"
+      BOT_UPSTREAM_JWT_TOKEN: "${BOT_UPSTREAM_JWT_TOKEN:-}"
+    command:
+      - /usr/local/bin/globalping
+      - bot
+      - --listen-address=:8083
+      - --public-endpoint=https://${BOT_DOMAIN:-bot.cloudping.example.com}/
+      - --jwt-auth-secret-from-env=MCP_JWT_SECRET
+      - --jwt-issuer-name=cloudping-profile-3
+      - --tg-webhook-secret-env=TG_WS_SECRET
+      - --tg-bot-secret-env=TG_BOT_TOKEN
+      - --ping-resolver=127.0.0.11:53
+      - --upstream-jwt-sec-env=BOT_UPSTREAM_JWT_TOKEN
+      - --upstream-api-prefix=http://hub:8082
+
+  caddy:
+    build:
+      context: ../../web
+      dockerfile: Dockerfile
+      target: prod-caddy
+      args: *next-build-args
+    image: cloudping-web-profile-3:local
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      - hub
+      - gateway
+      - bot
+      - mcp
+      - tui
+    environment:
+      DOMAIN: "${DOMAIN:-cloudping.example.com}"
+      BOT_DOMAIN: "${BOT_DOMAIN:-bot.cloudping.example.com}"
+      MCP_DOMAIN: "${MCP_DOMAIN:-mcp.cloudping.example.com}"
+      TUI_DOMAIN: "${TUI_DOMAIN:-tui.cloudping.example.com}"
+    volumes:
+      - "./Caddyfile:/etc/caddy/Caddyfile:ro"
+      - "caddy_data:/data"
+      - "caddy_config:/config"
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "443:443/udp"
+    command:
+      - caddy
+      - run
+      - --config=/etc/caddy/Caddyfile
+      - --adapter=caddyfile
+
+volumes:
+  caddy_data:
+  caddy_config:

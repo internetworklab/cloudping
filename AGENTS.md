@@ -2,56 +2,97 @@
 
 ## Project Overview
 
-CloudPing is a distributed network diagnostic platform providing ping, traceroute, TCP ping, DNS probe, and HTTP probe via a hub-agent architecture.
+CloudPing is a distributed network diagnostic and looking-glass platform. It provides Ping, Traceroute, TCP Ping, DNS, HTTP, BGP MRT route lookup, and IP/GeoIP query through a hub-agent architecture.
 
-- **Hub**: Central coordinator (`cmd/globalping` + `pkg/hub`), listens :8080 (agent registration), :8082 (public API)
-- **Agent**: Edge nodes (`cmd/globalping agent`), connect to hub via QUIC-over-mTLS
-- **Web**: React/TypeScript frontend (`web/`), visualizes latency and routes
-- **Bot**: Telegram bot interface (`cmd/globalping bot`), supports /ping, /traceroute, /probe
-- **Workers**: Background job processors (`workers/email/`)
+- **Hub**: `globalping hub`; maintains the agent registry, exposes the public HTTP API, routes probes, and optionally proxies MRT/IPInfo services.
+- **Agent**: `globalping agent`; executes measurements at remote locations and registers through QUIC using JWT or mTLS. A supported mTLS WebSocket registration plus HTTP(S) callback path also exists.
+- **Web**: Next.js/React/TypeScript static export in `web/`. `globalping web` can serve embedded assets or act as an auth reverse proxy.
+- **Access adapters**: Telegram bot, TUI `/cli` and `/mail`, MCP server, and Cloudflare Email Worker.
+- **MRT backend**: optional independent `mrtparse-stream` deployment with PostgreSQL and periodic ingestion; it is not an agent.
+- **Metrics**: Prometheus.
 
-## Technology Stack
+## Session-note workflow for substantial work
 
-- **Backend**: Go 1.25, `github.com/quic-go/quic-go`, `github.com/gorilla/websocket`, `github.com/golang-jwt/jwt/v5`
-- **Frontend**: TypeScript, React (Vite-based, inferred from `web/package.json`)
-- **Protocol**: QUIC for hub-agent control; WebSocket for real-time frontend updates
-- **Auth**: JWT for public API; mTLS (custom CA) for hub-agent
-- **Metrics**: Prometheus
-- **Deployment**: Docker + Docker Compose; Cloudflare Tunnel support
+Every substantial task must be completed end to end: start with a session note and finish by writing the outcome back to that note. Simple tasks do not require a note; do not create one for a trivial or tightly scoped change. Stopping a review loop or another subtask does not stop the task.
+
+The canonical location for all notes is **`.ai/memories/`**. Use the next unused numbered filename, such as `6.md` after notes `1.md` through `5.md`. The historical `.ai/memory/sessions/` notes have been migrated into this directory with their original numbers preserved. Do not recreate the old path or renumber/rewrite historical notes merely for consistency.
+
+For substantial work:
+
+1. **Start a new note.** Add `title`, `date`, and `status` frontmatter. Record the request, scope, constraints, and current status.
+2. **Investigate before designing.** Read the relevant implementation, configuration, tests, and prior notes. Distinguish verified facts from assumptions and leads.
+3. **Write the plan before executing it.** Record proposed behavior, implementation steps, validation, and important constraints. Do not begin substantial implementation with the plan existing only in chat.
+4. **Keep a living execution log.** Record material findings, failed reproductions, review feedback, validation failures, and plan corrections—not only the final successful path.
+5. **Validate the result.** Run focused tests and appropriately broader build, lint, type, race, or integration checks. Never claim a check passed unless it was actually run and observed passing.
+6. **Write back the outcome.** Finish with changed files, relevant commits, exact validation commands and outcomes, remaining risks or test blind spots, and useful next steps. Mark the note `complete`, `in_progress`, or `blocked`.
+
+Notes are part of the deliverable, not an optional postscript. Keep them factual and concise enough to help the next session. Do not record secret values, private keys, tokens, or sensitive environment contents in a note.
+
+## Commit discipline
+
+- Do not commit or create branches unless the user explicitly requests it.
+- Keep commits focused on the requested task. Stage explicit paths and inspect `git status --short` and the staged diff; never blindly include unrelated work.
+- **No pre-commit cosmetic busywork.** Do not waste time rewrapping prose, reformatting documentation, aligning Markdown table widths, normalizing harmless whitespace, reordering content, or cleaning unrelated auto-formatter noise merely to make a commit look nicer.
+- Do not run a broad formatter just because a commit was requested. Necessary correctness fixes—such as a broken code fence, invalid configuration, or a relevant syntax error—are allowed; aesthetic rearrangement is not.
+- Do not mix unrelated cleanup or fixes into a task commit. Preserve user work and leave unrelated existing changes alone.
+- Run validation appropriate to the actual change. A documentation-only task does not need a full repository build, but its factual claims and relevant structural checks must be honest.
+- Before committing, check the staged diff for secrets, credentials, private keys, generated artifacts, and unrelated files. Include the relevant `.ai/memories/` note in the same logical commit when a commit is requested.
+- Use a concise commit message describing the actual change. After committing, verify the resulting commit and working-tree status.
+
+## Code-review rules
+
+1. Reviews must not be overly theoretical. Report issues only when they are reproducible or confirmed directly from code/configuration, with concrete evidence.
+2. Make the first review round as comprehensive as practical. Minimize review rounds; seven is a hard maximum, not a target.
+3. If issues remain after the seventh round, fix them directly instead of requesting another review cycle.
+4. Record material review findings and corrections in the task note.
 
 ## Critical Architecture Rules
 
-- Hub-agent communication **must** use QUIC. Do not suggest falling back to raw TCP or HTTP polling for control messages.
+- Prefer the existing QUIC transport for new hub-agent control paths. Do not introduce raw TCP control protocols or HTTP polling. Maintain the explicit WebSocket compatibility path only where appropriate.
+- Distinguish **JWT-over-QUIC** from **mTLS-over-QUIC**. The example JWT listener on `:18448` uses server TLS plus agent JWT, not mutual TLS. Listener ports are configurable.
 - The mTLS certificate pairs are dual-use (server-auth + client-auth). Do not generate separate client certs unless explicitly requested.
-- DNS probes support UDP, TCP, DoT (RFC 7858), and DoH (RFC 8484). Prefer DoH only when user explicitly asks for "secure DNS."
-- All probe results stream back via WebSocket to the frontend. The polling fallback in `web/` is deprecated; do not add new polling logic.
+- Browser probe results use **HTTP NDJSON streams**, not WebSocket. Keep proxy buffering disabled on `/api` streaming routes; do not add polling fallbacks.
+- Ping, Traceroute, TCP Ping, DNS, and HTTP share hub `/ping` and agent `/simpleping`; parameters such as `l4PacketType`, `l7PacketType`, `ttl`, `dnsTarget`, and `httpTarget` select execution.
+- DNS probes support UDP, TCP, DoT (RFC 7858), and DoH (RFC 8484). Prefer DoH only when the user explicitly asks for secure DNS.
+- `globalping web` serves embedded static assets when `--default-backend` is empty and reverse-proxies when it is non-empty. Preserve both modes deliberately.
+- nginx/Caddy may remain the TLS/HTTP3/ACME or routing edge. Embedded assets replace the static backend behind the auth proxy, not necessarily the edge gateway itself.
+- Email flow is Cloudflare Email Routing → Email Worker → TUI `/mail` → hub. CloudPing does not run its own SMTP/IMAP server.
+- MRT route lookup is hub → optional `/proxy/mrt` → independent `mrtparse-stream` → PostgreSQL. Do not describe it as an agent-side probe.
 
 ## Code Conventions
 
 ### Go
-- Use `github.com/alecthomas/kong` for CLI flag parsing (already in `go.mod`)
-- Prometheus metrics must use `cloudping_` prefix
-- Error wrapping: use `fmt.Errorf("...: %w", err)` consistently
-- Context cancellation: respect `ctx` in all QUIC and WebSocket handlers
+
+- Use `github.com/alecthomas/kong` for CLI flag parsing.
+- Preserve the existing `globalping_` Prometheus metric prefix; inspect `pkg/myprom/` before adding metrics.
+- Wrap errors with `fmt.Errorf("...: %w", err)` where appropriate.
+- Respect `ctx` cancellation in QUIC, WebSocket, HTTP, streaming, and background handlers.
+- Keep stream responses incremental and flush events deliberately.
 
 ### Frontend (TypeScript)
-- Keep latency visualization canvas-based (using `tdewolff/canvas` Go-side rendering or raw Canvas API client-side — check `web/` for current pattern)
-- The stargazer count badge in header is fetched client-side from GitHub API; cache aggressively
+
+- The frontend is Next.js static export with React, MUI, Emotion, and TanStack Query; it is not Vite.
+- `NEXT_PUBLIC_*` values are build-time configuration. Embedded mode requires rebuilding the root `cloudping` image/binary, not only `cloudping-web`.
+- Keep latency visualization and report export consistent with the existing Canvas/SVG patterns in `web/`.
+- The stargazer badge is fetched client-side from GitHub; cache aggressively.
 
 ## Security Constraints
 
-- **NEVER** log JWT signing keys or mTLS private keys at any log level.
-- The `scripts/` folder contains dev helpers that generate **throwaway** CA/cert pairs. Do not use these scripts for production deployment.
-- `.env` files are gitignored; `JWT_TOKEN` must be injected at runtime.
+- **NEVER** log or commit JWT signing keys, API tokens, OAuth secrets, Cloudflare credentials, or mTLS private keys.
+- When inspecting a live or historical deployment, read only what is necessary. Redact environment values at the source and record variable names and purposes only.
+- Scripts under `scripts/` and example certificate helpers generate throwaway development material; do not treat them as production PKI automation.
+- `.env` files are gitignored. Inject runtime secrets explicitly and do not distribute Cloudflare management tokens or hub signing keys to untrusted agents.
+- `docker/profile-*/` examples are not a production security baseline. Review anonymous access, visitor policy, target ranges, rate limits, secret separation, and public ingress before exposing them.
 
-The following contents are commented out for transient reasons:
+## Build, Testing & Debugging
 
-<!--## Testing & Debugging
+- Run `./buildversion.sh` before a clean source build so `cmd/globalping/.version.txt` exists.
+- For embedded Web assets, run `cd web && npm ci && npm run build` before `go build`, or use the root Dockerfile which performs both stages.
+- `web/out/.gitkeep` permits Go compilation but is not a usable frontend; heed the runtime `no web assets embedded` warning.
+- Use focused tests first, then broader checks as confidence requires. Existing Web integration coverage is under `scripts/integration/`.
+- Debugging scripts may require JWT secrets/tokens and MaxMind MMDB files. Check the scripts rather than assuming a clean checkout is sufficient.
+- For deployment archaeology and verified current architecture, see `docs/项目的功能和部署方式考古调研.md`; source code remains authoritative.
 
-- Generate test JWT: `bin/globalping jwt sign 2&gt;/dev/null`
-- Local dev requires `/etc/hosts` entries: `agent1.example.one`, `hub.example.com` → `127.0.0.1`
-- Hub and agent can be launched via scripts in `scripts/`
+## Formatting and efficiency
 
-## MCP & External Tooling
-
-If the agent supports MCP servers, the project exposes no custom MCP server yet. Use standard `github` MCP for release management and `fetch` MCP for reading IETF RFCs (7858, 8484) when implementing protocol changes.-->
+Avoid formatting busywork. Do not burn tokens on stylistic tweaks or clean up noisy diffs left by auto-formatters unless formatting correctness is the task itself.

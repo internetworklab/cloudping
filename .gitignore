@@ -1,4 +1,5 @@
 bin/
+.debug/
 
 # Node.js dependencies - NEVER commit these!
 node_modules/

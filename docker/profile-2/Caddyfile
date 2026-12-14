@@ -1,0 +1,20 @@
+{$DOMAIN} {
+	handle /api/* {
+		uri strip_prefix /api
+		reverse_proxy hub:8082 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy gateway:8092
+	}
+}
+
+{$BOT_DOMAIN} {
+	reverse_proxy bot:8083
+}
+
+{$MCP_DOMAIN} {
+	reverse_proxy mcp:8090
+}
