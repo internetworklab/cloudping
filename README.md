@@ -60,9 +60,33 @@ Install the Go version declared by [`go.mod`](go.mod), plus OpenSSL, curl, and j
 ```shell
 git clone https://github.com/internetworklab/cloudping
 cd cloudping
-./buildversion.sh # generate the version metadata required by go:embed
+./buildversion.sh # generate version metadata when .git is available (optional)
 go build -o bin/globalping ./cmd/globalping
 ```
+
+Build metadata can also be injected without `.git` or a pre-generated `.version.txt`. Non-empty `-ldflags -X` values override the embedded metadata; empty values leave it unchanged:
+
+```shell
+go build -ldflags "\
+-X 'github.com/internetworklab/cloudping/pkg/utils.BuildHEAD=0123456789abcdef' \
+-X 'github.com/internetworklab/cloudping/pkg/utils.BuildTags=v0.5.0' \
+-X 'github.com/internetworklab/cloudping/pkg/utils.BuildBranch=main' \
+-X 'github.com/internetworklab/cloudping/pkg/utils.BuildDate=2026-12-15T14:00:00Z'" \
+  -o bin/globalping ./cmd/globalping
+```
+
+The root Dockerfile passes the same values through build args. This works with source archives that contain neither `.git` nor `.version.txt`:
+
+```shell
+docker build \
+  --build-arg BUILD_HEAD=0123456789abcdef \
+  --build-arg BUILD_TAGS=v0.5.0 \
+  --build-arg BUILD_BRANCH=main \
+  --build-arg BUILD_DATE=2026-12-15T14:00:00Z \
+  -t cloudping:local .
+```
+
+`BuildTags` / `BUILD_TAGS` accepts space-separated tags; the CLI displays only the first valid `vX.Y.Z` semver tag, or `Welcome to CloudPing!` when none exists.
 
 The same `bin/globalping` binary runs the hub, agent, Web gateway, and access adapters. To embed a usable Web frontend in `globalping web`, build the Next.js static export before compiling Go:
 

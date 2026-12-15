@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	_ "embed"
+	"embed"
 
 	"github.com/alecthomas/kong"
 	pkgcli "github.com/internetworklab/cloudping/pkg/cli"
@@ -15,8 +15,16 @@ import (
 	"github.com/joho/godotenv"
 )
 
-//go:embed .version.txt
-var buildVersionText []byte
+//go:embed all:*
+var buildVersionFiles embed.FS
+
+func embeddedBuildVersionText() []byte {
+	raw, err := buildVersionFiles.ReadFile(".version.txt")
+	if err != nil {
+		return nil
+	}
+	return raw
+}
 
 var CLI struct {
 	Agent  pkgcli.AgentCmd        `cmd:"agent"`
@@ -38,7 +46,7 @@ func main() {
 		envErr = godotenv.Load()
 	}
 
-	buildVersion, err := pkgutils.NewBuildVersion(buildVersionText)
+	buildVersion, err := pkgutils.NewBuildVersion(embeddedBuildVersionText())
 	if err != nil && buildVersion == nil {
 		log.Fatalf("failed to parse build version: %v", err)
 	}

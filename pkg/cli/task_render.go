@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -114,15 +115,23 @@ type pingRenderer struct {
 	renderBase
 	multiSource bool
 	stats       map[string]*pingStats
+	startOnce   sync.Once
 }
 
 func newPingRenderer(out io.Writer, created task.Task) *pingRenderer {
 	r := &pingRenderer{renderBase: renderBase{created: created, out: out}, multiSource: len(created.Plan.Sources) > 1, stats: make(map[string]*pingStats)}
 	for _, source := range created.Plan.Sources {
 		r.stats[source.SourceID] = &pingStats{}
-		r.printf("PING %s from %s\n", created.Plan.Targets[0].Input, source.SourceID)
 	}
 	return r
+}
+
+func (r *pingRenderer) Start() {
+	r.startOnce.Do(func() {
+		for _, source := range r.created.Plan.Sources {
+			r.printf("PING %s from %s\n", r.created.Plan.Targets[0].Input, source.SourceID)
+		}
+	})
 }
 
 func (r *pingRenderer) prefix(sourceID string) string {
@@ -133,6 +142,7 @@ func (r *pingRenderer) prefix(sourceID string) string {
 }
 
 func (r *pingRenderer) Handle(message task.StreamMessage) error {
+	r.Start()
 	if message.Event == nil {
 		return fmt.Errorf("renderer received no event")
 	}
@@ -222,17 +232,22 @@ type traceRenderer struct {
 	renderBase
 	multiSource bool
 	lastSamples map[string]int64
+	startOnce   sync.Once
 }
 
 func newTraceRenderer(out io.Writer, created task.Task) *traceRenderer {
-	r := &traceRenderer{renderBase: renderBase{created: created, out: out}, multiSource: len(created.Plan.Sources) > 1, lastSamples: make(map[string]int64)}
-	for sourceIndex, source := range created.Plan.Sources {
-		if sourceIndex > 0 {
-			r.printf("\n")
+	return &traceRenderer{renderBase: renderBase{created: created, out: out}, multiSource: len(created.Plan.Sources) > 1, lastSamples: make(map[string]int64)}
+}
+
+func (r *traceRenderer) Start() {
+	r.startOnce.Do(func() {
+		for sourceIndex, source := range r.created.Plan.Sources {
+			if sourceIndex > 0 {
+				r.printf("\n")
+			}
+			r.printf("traceroute to %s from %s, %d hops max\n", r.created.Plan.Targets[0].Input, source.SourceID, r.created.Plan.Effective.MaxHops)
 		}
-		r.printf("traceroute to %s from %s, %d hops max\n", created.Plan.Targets[0].Input, source.SourceID, created.Plan.Effective.MaxHops)
-	}
-	return r
+	})
 }
 
 func routeRecordFromEvent(event task.TaskEvent) (routeRecord, error) {
@@ -282,6 +297,7 @@ func (r *traceRenderer) printRecord(record routeRecord) {
 }
 
 func (r *traceRenderer) Handle(message task.StreamMessage) error {
+	r.Start()
 	if message.Event == nil {
 		return fmt.Errorf("renderer received no event")
 	}

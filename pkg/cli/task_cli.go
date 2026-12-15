@@ -330,7 +330,14 @@ func runMeasurementWithUI(ctx context.Context, client TaskAPIClient, kind task.K
 	progress := taskclient.SubscribeProgress{}
 	if ui != nil {
 		progress.OnStart = ui.transportStart
-		progress.OnReady = ui.transportReady
+	}
+	progress.OnReady = func(transport taskclient.Transport) {
+		if ui != nil {
+			ui.transportReady(transport)
+		}
+		if starter, ok := renderer.(interface{ Start() }); ok {
+			starter.Start()
+		}
 	}
 	_, subscribeErr := client.SubscribeWithProgress(ctx, created.TaskID, transport, renderer.Handle, progress)
 	if ui != nil && ui.active {

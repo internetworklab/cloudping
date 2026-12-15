@@ -49,9 +49,10 @@ func TestMeasurementUIReadyPrecedesFirstResult(t *testing.T) {
 	}
 	text := output.String()
 	ready := strings.Index(text, "Opening data channel... ok")
+	title := strings.Index(text, "PING 192.0.2.1 from S1")
 	result := strings.Index(text, "64 bytes from")
-	if ready < 0 || result < 0 || ready > result {
-		t.Fatalf("ready progress does not precede first result:\n%s", text)
+	if ready < 0 || title < 0 || result < 0 || ready > title || title > result {
+		t.Fatalf("output is not ordered ready -> title -> result:\n%s", text)
 	}
 }
 

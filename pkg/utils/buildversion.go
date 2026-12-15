@@ -13,6 +13,15 @@ const KeyTags = "tags"
 const KeyBranch = "branch"
 const KeyBuildDate = "buildDate"
 
+// Optional build-time overrides. Set them with -ldflags -X when Git metadata
+// or a pre-generated .version.txt is unavailable.
+var (
+	BuildHEAD   string
+	BuildTags   string
+	BuildBranch string
+	BuildDate   string
+)
+
 type BuildVersion struct {
 	raw       []byte              `json:"-"`
 	data      map[string][]string `json:"-"`
@@ -22,8 +31,8 @@ type BuildVersion struct {
 	BuildDate *time.Time          `json:"buildDate,omitempty"`
 }
 
-// Raw returns a copy of the raw version metadata text, as embedded at build
-// time (the contents of .version.txt).
+// Raw returns a copy of the effective build metadata, including any
+// -ldflags -X overrides applied by NewBuildVersion.
 func (bv *BuildVersion) Raw() []byte {
 	if bv == nil {
 		return nil
@@ -59,6 +68,22 @@ func NewBuildVersion(rawText []byte) (*BuildVersion, error) {
 		}
 	}
 
+	injected := false
+	for _, override := range []struct {
+		key   string
+		value string
+	}{
+		{key: KeyHEAD, value: BuildHEAD},
+		{key: KeyTags, value: BuildTags},
+		{key: KeyBranch, value: BuildBranch},
+		{key: KeyBuildDate, value: BuildDate},
+	} {
+		if value := strings.TrimSpace(override.value); value != "" {
+			bv.data[override.key] = strings.Fields(value)
+			injected = true
+		}
+	}
+
 	if headStrs, ok := bv.data[KeyHEAD]; ok && len(headStrs) > 0 {
 		headStr := strings.TrimSpace(headStrs[0])
 		bv.HEAD = &headStr
@@ -90,6 +115,24 @@ func NewBuildVersion(rawText []byte) (*BuildVersion, error) {
 		log.Printf("failed to scan build version: %v", err)
 		return nil, err
 	}
+	if injected {
+		bv.raw = marshalBuildVersionData(bv.data)
+	}
 
 	return bv, nil
+}
+
+func marshalBuildVersionData(data map[string][]string) []byte {
+	var raw strings.Builder
+	for _, key := range []string{KeyHEAD, KeyTags, KeyBranch, KeyBuildDate} {
+		values, ok := data[key]
+		if !ok {
+			continue
+		}
+		raw.WriteString(key)
+		raw.WriteString(": ")
+		raw.WriteString(strings.Join(values, " "))
+		raw.WriteString("\n")
+	}
+	return []byte(raw.String())
 }

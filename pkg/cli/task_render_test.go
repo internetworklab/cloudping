@@ -51,6 +51,9 @@ func TestPingRendererHumanOutputAndStatistics(t *testing.T) {
 	created := rendererTask(t, task.KindPing, 2)
 	var output bytes.Buffer
 	renderer := newPingRenderer(&output, created)
+	if output.String() != "" {
+		t.Fatalf("Ping title escaped before the ready phase: %s", output.String())
+	}
 	if err := renderer.Handle(rendererProbe(t, created, "probe.icmp.result.v1", 1, 1, 0, "ok", 1250000)); err != nil {
 		t.Fatal(err)
 	}
@@ -72,11 +75,14 @@ func TestTraceRendererStreamsHopsImmediatelyAndMTRAggregatesWithoutANSI(t *testi
 	created := rendererTask(t, task.KindTraceroute, 3)
 	var traceOutput bytes.Buffer
 	trace := newTraceRenderer(&traceOutput, created)
-	if !strings.Contains(traceOutput.String(), "traceroute to 192.0.2.1 from S1") {
-		t.Fatalf("traceroute title was not printed immediately: %s", traceOutput.String())
+	if traceOutput.String() != "" {
+		t.Fatalf("traceroute title escaped before the ready phase: %s", traceOutput.String())
 	}
 	if err := trace.Handle(rendererProbe(t, created, "probe.traceroute.hop.v1", 2, 1, 2, "timeout", 0)); err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(traceOutput.String(), "traceroute to 192.0.2.1 from S1") {
+		t.Fatalf("traceroute title missing before first hop: %s", traceOutput.String())
 	}
 	if !strings.Contains(traceOutput.String(), " 2  *") {
 		t.Fatalf("first hop was buffered instead of streamed: %s", traceOutput.String())
