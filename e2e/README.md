@@ -1,5 +1,7 @@
 # Hub + mock WebRTC UA 端到端测试
 
+真实 Linux NET_RAW agent＋JWT-over-QUIC 的独立部署验收（含环境、启动命令、地址类型、完整 CLI 输出和 Mongo 结果）见 `../docs/真实QUIC-Agent验收记录.md`；本文件以下主要描述可重复的自动化 E2E。
+
 本目录验证持久化 Task 的最小垂直切片，不启动 Web，不运行真实 probe agent，也不依赖公网 STUN/TURN。被测服务端是 `taskapi.Hub` 的真实 HTTP 与 Pion WebRTC 路由；同一 handler 可由 `globalping hub` 在配置 `CLOUDPING_MONGODB_URI` 后挂载。mock executor 直接调用与生产 hub 相同的 Store 接口，因此测试重点是持久化事件、订阅协议、CLI 和恢复语义，而不是 agent 探测本身。
 
 除 Pion mock UA 外，`task_cli_test.go` 还运行真实 `globalping cli` 命令实现：默认/强制 WebRTC DataChannel 优先，NDJSON 使用同一 Task 和游标回退。CLI 作为主动 offerer，client-side ICE servers 为空；hub answer 使用自身 server-side ICE 配置。测试不会把文档地址上的 mock 结果描述为真实网络测量。
