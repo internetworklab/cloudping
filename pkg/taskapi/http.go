@@ -284,6 +284,32 @@ func (h *Hub) getTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, created)
 }
 
+const cancelTransitionAttempts = 5
+
+// Cancellation is idempotent: a concurrent event append or state change may
+// conflict without making the requested cancellation invalid.
+func transitionTaskForCancellation(ctx context.Context, store task.Store, taskID string, to task.Status) (task.Task, error) {
+	var lastErr error
+	for attempt := 0; attempt < cancelTransitionAttempts; attempt++ {
+		updated, err := task.TransitionTask(ctx, store, taskID, to, nil)
+		if err == nil {
+			return updated, nil
+		}
+		if !errors.Is(err, task.ErrConflict) {
+			return task.Task{}, err
+		}
+		lastErr = err
+		current, getErr := store.GetTaskForIngestion(ctx, taskID)
+		if getErr != nil {
+			return task.Task{}, getErr
+		}
+		if current.Status == to || current.Status.Terminal() {
+			return current, nil
+		}
+	}
+	return task.Task{}, lastErr
+}
+
 func (h *Hub) cancelTask(w http.ResponseWriter, r *http.Request) {
 	created, ok := h.ownedTask(w, r)
 	if !ok {
@@ -293,9 +319,14 @@ func (h *Hub) cancelTask(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, created)
 		return
 	}
-	updated, err := task.TransitionTask(r.Context(), h.store, created.TaskID, task.StatusCancelling, nil)
+	updated, err := transitionTaskForCancellation(r.Context(), h.store, created.TaskID, task.StatusCancelling)
 	if err != nil {
 		writeProblem(w, r, err)
+		return
+	}
+	if updated.Status.Terminal() {
+		w.Header().Set("ETag", taskETag(updated))
+		writeJSON(w, http.StatusOK, updated)
 		return
 	}
 	h.executorMu.Lock()
@@ -304,7 +335,7 @@ func (h *Hub) cancelTask(w http.ResponseWriter, r *http.Request) {
 	if cancel != nil {
 		cancel()
 	} else {
-		updated, err = task.TransitionTask(r.Context(), h.store, created.TaskID, task.StatusCancelled, nil)
+		updated, err = transitionTaskForCancellation(r.Context(), h.store, created.TaskID, task.StatusCancelled)
 		if err != nil {
 			writeProblem(w, r, err)
 			return

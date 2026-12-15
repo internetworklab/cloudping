@@ -127,6 +127,127 @@ func TestHTTPCancelTaskStopsExecutor(t *testing.T) {
 	}
 }
 
+type transientCancelConflictStore struct {
+	task.Store
+	injected atomic.Bool
+}
+
+func (s *transientCancelConflictStore) AppendEvent(ctx context.Context, event task.TaskEvent) (task.TaskEvent, error) {
+	if event.Type == "task.state_changed.v1" {
+		var change task.StateChangePayload
+		if json.Unmarshal(event.Payload, &change) == nil && change.ToState == task.StatusCancelling && s.injected.CompareAndSwap(false, true) {
+			return task.TaskEvent{}, task.ErrConflict
+		}
+	}
+	return s.Store.AppendEvent(ctx, event)
+}
+
+type completeOnReadStore struct {
+	task.Store
+	taskID   string
+	complete atomic.Bool
+}
+
+func (s *completeOnReadStore) GetTask(ctx context.Context, taskID, ownerID string) (task.Task, error) {
+	current, err := s.Store.GetTask(ctx, taskID, ownerID)
+	if err != nil || current.TaskID != s.taskID || !s.complete.CompareAndSwap(false, true) {
+		return current, err
+	}
+	if _, err := task.TransitionTask(ctx, s.Store, current.TaskID, task.StatusCompleted, nil); err != nil {
+		return task.Task{}, err
+	}
+	return current, nil
+}
+
+func doCancelHTTP(t *testing.T, serverURL, taskID string) *http.Response {
+	t.Helper()
+	request, _ := http.NewRequest(http.MethodPost, serverURL+"/v1/tasks/"+taskID+"/cancel", nil)
+	request.Header.Set("X-Test-Subject", "owner")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+
+func TestHTTPCancelTaskRetriesTransientConflict(t *testing.T) {
+	base := task.NewMemoryStore()
+	store := &transientCancelConflictStore{Store: base}
+	executor := &blockingExecutor{started: make(chan struct{}), release: make(chan struct{})}
+	server, _ := testHTTPHubWithStore(t, store, Config{Executor: executor})
+	response, created := doCreateHTTP(t, server, "owner", "cancel-retry", createHTTPRequestBody())
+	response.Body.Close()
+	select {
+	case <-executor.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("executor did not start")
+	}
+
+	response = doCancelHTTP(t, server.URL, created.TaskID)
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("cancel after transient conflict = %d, want %d", response.StatusCode, http.StatusOK)
+	}
+	if !store.injected.Load() {
+		t.Fatal("transient conflict was not injected")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		stored, err := base.GetTaskForIngestion(context.Background(), created.TaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.Status == task.StatusCancelled {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cancelled task status = %s", stored.Status)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestHTTPCancelTaskSucceedsWhenTaskCompletesConcurrently(t *testing.T) {
+	base := task.NewMemoryStore()
+	store := &completeOnReadStore{Store: base}
+	server, _ := testHTTPHubWithStore(t, store, Config{})
+	response, created := doCreateHTTP(t, server, "owner", "cancel-complete", createHTTPRequestBody())
+	response.Body.Close()
+	if _, err := task.TransitionTask(context.Background(), base, created.TaskID, task.StatusRunning, nil); err != nil {
+		t.Fatal(err)
+	}
+	store.taskID = created.TaskID
+
+	response = doCancelHTTP(t, server.URL, created.TaskID)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("cancel racing completion = %d, want %d", response.StatusCode, http.StatusOK)
+	}
+	var current task.Task
+	if err := json.NewDecoder(response.Body).Decode(&current); err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != task.StatusCompleted {
+		t.Fatalf("cancel racing completion returned status %s", current.Status)
+	}
+}
+
+func TestHTTPCancelTaskPreservesPersistentStateConflict(t *testing.T) {
+	server, store := testHTTPHub(t)
+	response, created := doCreateHTTP(t, server, "owner", "cancel-paused", createHTTPRequestBody())
+	response.Body.Close()
+	for _, status := range []task.Status{task.StatusRunning, task.StatusPausing, task.StatusPaused} {
+		if _, err := task.TransitionTask(context.Background(), store, created.TaskID, status, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	response = doCancelHTTP(t, server.URL, created.TaskID)
+	response.Body.Close()
+	if response.StatusCode != http.StatusConflict {
+		t.Fatalf("cancel from persistently incompatible state = %d, want %d", response.StatusCode, http.StatusConflict)
+	}
+}
+
 func TestHTTPFollowStreamEndsForAlreadyTerminalTask(t *testing.T) {
 	server, store := testHTTPHub(t)
 	_, created := doCreateHTTP(t, server, "owner", "terminal", createHTTPRequestBody())

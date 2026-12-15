@@ -24,7 +24,11 @@ func testHTTPHub(t *testing.T) (*httptest.Server, task.Store) {
 
 func testHTTPHubWithConfig(t *testing.T, config Config) (*httptest.Server, task.Store) {
 	t.Helper()
-	store := task.NewMemoryStore()
+	return testHTTPHubWithStore(t, task.NewMemoryStore(), config)
+}
+
+func testHTTPHubWithStore(t *testing.T, store task.Store, config Config) (*httptest.Server, task.Store) {
+	t.Helper()
 	hub := New(store, config)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if subject := r.Header.Get("X-Test-Subject"); subject != "" {
