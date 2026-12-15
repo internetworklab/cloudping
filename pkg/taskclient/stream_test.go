@@ -1,0 +1,182 @@
+package taskclient
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/internetworklab/cloudping/pkg/source"
+	"github.com/internetworklab/cloudping/pkg/task"
+	"github.com/internetworklab/cloudping/pkg/taskapi"
+	"github.com/internetworklab/cloudping/pkg/taskmock"
+	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
+	"github.com/pion/ice/v4"
+	"github.com/pion/webrtc/v4"
+)
+
+func loopbackAPI() *webrtc.API {
+	settings := webrtc.SettingEngine{}
+	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	settings.SetIncludeLoopbackCandidate(true)
+	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	return webrtc.NewAPI(webrtc.WithSettingEngine(settings))
+}
+
+type clientTestEnvironment struct {
+	store       *task.MemoryStore
+	client      *Client
+	iceRequests atomic.Int32
+	rtcRequests atomic.Int32
+}
+
+func newClientTestEnvironment(t *testing.T, failRTC bool) *clientTestEnvironment {
+	t.Helper()
+	store := task.NewMemoryStore()
+	hub := taskapi.New(store, taskapi.Config{
+		Sources:  source.StaticProvider{{SourceID: "mock-source", NodeName: "mock-source", Capabilities: []string{"ping"}}},
+		Executor: &taskmock.Executor{Store: store}, WebRTCAPI: loopbackAPI(), HeartbeatInterval: time.Hour,
+	})
+	environment := &clientTestEnvironment{store: store}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/rtc/ice-servers" {
+			environment.iceRequests.Add(1)
+		}
+		if strings.HasSuffix(r.URL.Path, "/rtc-sessions") {
+			environment.rtcRequests.Add(1)
+			if failRTC {
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]any{"title": "Unavailable", "status": 503, "detail": "test RTC failure", "code": "test_rtc_failure"})
+				return
+			}
+		}
+		if r.Header.Get("Authorization") == "Bearer test-token" {
+			r = r.WithContext(context.WithValue(r.Context(), pkgutils.CtxKeySubjectId, "owner"))
+		}
+		hub.ServeHTTP(w, r)
+	}))
+	client, err := New(server.URL, "test-token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.WebRTCAPI = loopbackAPI()
+	client.SignalingTimeout = 5 * time.Second
+	environment.client = client
+	t.Cleanup(func() { hub.Close(); server.Close() })
+	return environment
+}
+
+func testSpec() task.Spec {
+	return task.Spec{Sources: []task.SourceSpec{{NodeName: "mock-source"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "192.0.2.1"}}, Count: 2, IntervalMS: 1, PacketTimeoutMS: 100, L4PacketType: "icmp"}
+}
+
+func collectMessages(messages *[]task.StreamMessage) func(task.StreamMessage) error {
+	return func(message task.StreamMessage) error {
+		*messages = append(*messages, message)
+		return nil
+	}
+}
+
+func TestWebRTCSubscriptionUsesNoClientICEServers(t *testing.T) {
+	environment := newClientTestEnvironment(t, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	created, err := environment.client.CreateTask(ctx, task.KindPing, testSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var messages []task.StreamMessage
+	report, err := environment.client.Subscribe(ctx, created.TaskID, TransportWebRTC, collectMessages(&messages))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.UsedTransports) != 1 || report.UsedTransports[0] != TransportWebRTC || report.LastStreamSeq == 0 {
+		t.Fatalf("WebRTC report = %+v", report)
+	}
+	probes := 0
+	completed := false
+	for _, message := range messages {
+		if message.Event.Type == "probe.icmp.result.v1" {
+			probes++
+		}
+		if message.Event.Type == "task.state_changed.v1" {
+			var change task.StateChangePayload
+			_ = json.Unmarshal(message.Event.Payload, &change)
+			completed = completed || change.ToState == task.StatusCompleted
+		}
+	}
+	if probes != 2 || !completed {
+		t.Fatalf("WebRTC messages probes=%d completed=%v", probes, completed)
+	}
+	if environment.iceRequests.Load() != 0 || environment.rtcRequests.Load() != 1 {
+		t.Fatalf("client ICE GETs=%d RTC posts=%d", environment.iceRequests.Load(), environment.rtcRequests.Load())
+	}
+}
+
+func TestAutoFallbackResumesSameTaskWithoutDuplicateEvents(t *testing.T) {
+	environment := newClientTestEnvironment(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	created, err := environment.client.CreateTask(ctx, task.KindPing, testSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var messages []task.StreamMessage
+	report, err := environment.client.Subscribe(ctx, created.TaskID, TransportAuto, collectMessages(&messages))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.UsedTransports) != 2 || report.UsedTransports[0] != TransportWebRTC || report.UsedTransports[1] != TransportNDJSON {
+		t.Fatalf("fallback report = %+v", report)
+	}
+	probes := 0
+	for _, message := range messages {
+		if message.Event.Type == "probe.icmp.result.v1" {
+			probes++
+		}
+	}
+	if probes != 2 {
+		t.Fatalf("fallback rendered %d probes, want exactly 2", probes)
+	}
+	page, err := environment.store.ListTasks(ctx, task.TaskQuery{OwnerID: "subject:owner"})
+	if err != nil || len(page.Items) != 1 || page.Items[0].TaskID != created.TaskID || page.Items[0].Status != task.StatusCompleted {
+		t.Fatalf("fallback task list = %+v, %v", page, err)
+	}
+}
+
+func TestStreamConsumerDeduplicatesAndRejectsGap(t *testing.T) {
+	consumer := newStreamConsumer("task", 0, func(task.StreamMessage) error { return nil })
+	if _, _, err := consumer.accept(task.StreamMessage{MessageType: "stream.ready.v1", TaskID: "task", NextStreamSeq: int64PointerForTest(1)}); err != nil {
+		t.Fatal(err)
+	}
+	event := task.StreamMessage{MessageType: "event.v1", TaskID: "task", Event: &task.TaskEvent{TaskID: "task", StreamSeq: 1}}
+	if _, _, err := consumer.accept(event); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := consumer.accept(event); err != nil {
+		t.Fatalf("duplicate committed event was not idempotent: %v", err)
+	}
+	gap := task.StreamMessage{MessageType: "event.v1", TaskID: "task", Event: &task.TaskEvent{TaskID: "task", StreamSeq: 3}}
+	if _, _, err := consumer.accept(gap); err == nil {
+		t.Fatal("stream gap was silently accepted")
+	}
+}
+
+func int64PointerForTest(value int64) *int64 { return &value }
+
+func TestHandlerFailureIsNotRetriedAsTransportFailure(t *testing.T) {
+	sentinel := errors.New("bad payload")
+	consumer := newStreamConsumer("task", 0, func(task.StreamMessage) error { return sentinel })
+	_, _, err := consumer.accept(task.StreamMessage{MessageType: "event.v1", TaskID: "task", Event: &task.TaskEvent{TaskID: "task", StreamSeq: 1}})
+	var handlerErr *HandlerError
+	if !errors.As(err, &handlerErr) || !errors.Is(err, sentinel) {
+		t.Fatalf("handler error = %v", err)
+	}
+}

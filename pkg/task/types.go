@@ -85,6 +85,8 @@ type Spec struct {
 	Count           int          `json:"count,omitempty" bson:"count,omitempty"`
 	IntervalMS      int          `json:"interval_ms,omitempty" bson:"interval_ms,omitempty"`
 	PacketTimeoutMS int          `json:"pkt_timeout_ms,omitempty" bson:"pkt_timeout_ms,omitempty"`
+	FirstTTL        int          `json:"first_ttl,omitempty" bson:"first_ttl,omitempty"`
+	MaxHops         int          `json:"max_hops,omitempty" bson:"max_hops,omitempty"`
 	PreferV4        bool         `json:"prefer_v4,omitempty" bson:"prefer_v4,omitempty"`
 	PreferV6        bool         `json:"prefer_v6,omitempty" bson:"prefer_v6,omitempty"`
 }
@@ -113,6 +115,8 @@ type Effective struct {
 	Count           int    `json:"count" bson:"count"`
 	IntervalMS      int    `json:"interval_ms" bson:"interval_ms"`
 	PacketTimeoutMS int    `json:"pkt_timeout_ms" bson:"pkt_timeout_ms"`
+	FirstTTL        int    `json:"first_ttl,omitempty" bson:"first_ttl,omitempty"`
+	MaxHops         int    `json:"max_hops,omitempty" bson:"max_hops,omitempty"`
 }
 
 type Plan struct {
@@ -227,7 +231,23 @@ func NewTask(id string, owner Owner, kind Kind, spec Spec, client *Client, now t
 		}
 	}
 
-	effective := Effective{L4PacketType: spec.L4PacketType, Count: spec.Count, IntervalMS: spec.IntervalMS, PacketTimeoutMS: spec.PacketTimeoutMS}
+	effective := Effective{L4PacketType: spec.L4PacketType, Count: spec.Count, IntervalMS: spec.IntervalMS, PacketTimeoutMS: spec.PacketTimeoutMS, FirstTTL: spec.FirstTTL, MaxHops: spec.MaxHops}
+	if kind == KindTraceroute {
+		if effective.FirstTTL == 0 {
+			effective.FirstTTL = 1
+		}
+		if effective.MaxHops == 0 {
+			effective.MaxHops = 30
+		}
+		if effective.FirstTTL < 1 || effective.FirstTTL > 255 {
+			return Task{}, invalid("spec.first_ttl", "must be between 1 and 255")
+		}
+		if effective.MaxHops < 1 || effective.MaxHops > 255 || effective.MaxHops < effective.FirstTTL {
+			return Task{}, invalid("spec.max_hops", "must be between first_ttl and 255")
+		}
+	} else if effective.FirstTTL != 0 || effective.MaxHops != 0 {
+		return Task{}, invalid("spec", "first_ttl and max_hops are only valid for traceroute tasks")
+	}
 	if effective.Count == 0 {
 		effective.Count = 1
 	}

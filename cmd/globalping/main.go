@@ -20,6 +20,7 @@ var CLI struct {
 	Agent  pkgcli.AgentCmd        `cmd:"agent"`
 	Hub    pkgcli.HubCmd          `cmd:"hub"`
 	Config pkgcli.ConfigCmd       `cmd:"config" help:"Manage MongoDB-backed hub configuration"`
+	CLI    pkgcli.TaskCLICmd      `cmd:"cli" help:"Run familiar network tools backed by persistent CloudPing tasks"`
 	Bot    pkgcli.BotCmd          `cmd:"bot" help:"Serve as a Telegram bot to respond user's requests"`
 	Jwt    pkgcli.JWTCommand      `cmd:"jwt" help:"Manage JWT tokens"`
 	Tui    pkgcli.TUICmd          `cmd:"tui" help:"Text-based UI HTTP Handler"`
@@ -47,6 +48,6 @@ func main() {
 	sharedCtx := &pkgutils.GlobalSharedContext{
 		BuildVersion: buildVersion,
 	}
-	err = ctx.Run(sharedCtx)
+	err = ctx.Run(sharedCtx, &CLI.CLI)
 	ctx.FatalIfErrorf(err)
 }

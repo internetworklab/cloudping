@@ -60,6 +60,10 @@ type EventPage struct {
 	Page   EventPageInfo `json:"page"`
 }
 
+type Executor interface {
+	Execute(ctx context.Context, created Task) error
+}
+
 type Store interface {
 	CreateTask(ctx context.Context, task Task, idempotencyKey, requestHash string) (CreateResult, error)
 	GetTask(ctx context.Context, taskID, ownerID string) (Task, error)

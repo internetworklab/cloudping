@@ -16,8 +16,10 @@ import (
 
 	"github.com/internetworklab/cloudping/pkg/hubconfig"
 	"github.com/internetworklab/cloudping/pkg/hubconfigmongo"
+	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
 	"github.com/internetworklab/cloudping/pkg/taskapi"
+	"github.com/internetworklab/cloudping/pkg/taskmock"
 	"github.com/internetworklab/cloudping/pkg/taskmongo"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 	"github.com/pion/ice/v4"
@@ -48,6 +50,7 @@ type testEnvironmentOptions struct {
 	iceConfig *hubconfig.ICEConfig
 	relayOnly bool
 	turnIP    net.IP
+	mockTasks bool
 }
 
 func newTestEnvironment(t *testing.T) *testEnvironment {
@@ -89,9 +92,13 @@ func newTestEnvironmentWithOptions(t *testing.T, environmentOptions testEnvironm
 	if environmentOptions.relayOnly {
 		hubConfig.ICETransportPolicy = webrtc.ICETransportPolicyRelay
 	}
+	if environmentOptions.mockTasks {
+		hubConfig.Sources = source.StaticProvider{{SourceID: "mock-source", NodeName: "mock-source", CountryCode: "US", City: "Test City", Capabilities: []string{"ping", "udp"}}}
+		hubConfig.Executor = &taskmock.Executor{Store: store}
+	}
 	hub := taskapi.New(store, hubConfig)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Test-Subject") == "owner" {
+		if r.Header.Get("X-Test-Subject") == "owner" || r.Header.Get("Authorization") == "Bearer test-token" {
 			r = r.WithContext(context.WithValue(r.Context(), pkgutils.CtxKeySubjectId, "owner"))
 		}
 		hub.ServeHTTP(w, r)

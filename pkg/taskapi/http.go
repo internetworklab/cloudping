@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/internetworklab/cloudping/pkg/hubconfig"
+	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 	"github.com/pion/webrtc/v4"
@@ -30,16 +31,23 @@ type Config struct {
 	BufferedAmountHighWatermark uint64
 	BufferedAmountLowWatermark  uint64
 	WebRTCAPI                   *webrtc.API
+	Sources                     source.Provider
+	Executor                    task.Executor
 }
 
 type Hub struct {
-	store     task.Store
-	config    Config
-	webrtcAPI *webrtc.API
-	mux       *http.ServeMux
-	sessions  map[string]*rtcSession
-	sessionMu sync.Mutex
-	closeOnce sync.Once
+	store           task.Store
+	config          Config
+	webrtcAPI       *webrtc.API
+	mux             *http.ServeMux
+	sessions        map[string]*rtcSession
+	sessionMu       sync.Mutex
+	closeOnce       sync.Once
+	ctx             context.Context
+	cancel          context.CancelFunc
+	executors       sync.WaitGroup
+	executorMu      sync.Mutex
+	executorClosing bool
 }
 
 func New(store task.Store, config Config) *Hub {
@@ -59,7 +67,8 @@ func New(store task.Store, config Config) *Hub {
 	if api == nil {
 		api = webrtc.NewAPI()
 	}
-	hub := &Hub{store: store, config: config, webrtcAPI: api, sessions: make(map[string]*rtcSession), mux: http.NewServeMux()}
+	ctx, cancel := context.WithCancel(context.Background())
+	hub := &Hub{store: store, config: config, webrtcAPI: api, sessions: make(map[string]*rtcSession), mux: http.NewServeMux(), ctx: ctx, cancel: cancel}
 	hub.routes()
 	return hub
 }
@@ -67,6 +76,7 @@ func New(store task.Store, config Config) *Hub {
 func (h *Hub) routes() {
 	h.mux.Handle("POST /v1/tasks", http.HandlerFunc(h.createTask))
 	h.mux.Handle("GET /v1/tasks", http.HandlerFunc(h.listTasks))
+	h.mux.Handle("GET /v1/sources", http.HandlerFunc(h.listSources))
 	h.mux.Handle("GET /v1/tasks/{taskID}", http.HandlerFunc(h.getTask))
 	h.mux.Handle("GET /v1/tasks/{taskID}/events", http.HandlerFunc(h.getEvents))
 	h.mux.Handle("GET /v1/tasks/{taskID}/events/stream", http.HandlerFunc(h.getEventStream))
@@ -180,6 +190,9 @@ func (h *Hub) createTask(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, err)
 		return
 	}
+	if result.Created && h.config.Executor != nil {
+		h.startExecutor(result.Task)
+	}
 	status := http.StatusOK
 	if result.Created {
 		status = http.StatusCreated
@@ -191,6 +204,22 @@ func (h *Hub) createTask(w http.ResponseWriter, r *http.Request) {
 
 func taskETag(created task.Task) string {
 	return `"` + created.TaskID + ":" + strconv.FormatInt(created.Revision, 10) + `"`
+}
+
+func (h *Hub) listSources(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireOwner(w, r); !ok {
+		return
+	}
+	items := []source.Info{}
+	if h.config.Sources != nil {
+		var err error
+		items, err = h.config.Sources.List(r.Context())
+		if err != nil {
+			writeProblem(w, r, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, source.Page{Items: items})
 }
 
 func (h *Hub) listTasks(w http.ResponseWriter, r *http.Request) {

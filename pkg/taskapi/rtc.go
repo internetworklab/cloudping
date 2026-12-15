@@ -247,6 +247,10 @@ func (h *Hub) deleteRTCSession(w http.ResponseWriter, r *http.Request) {
 
 func (h *Hub) Close() error {
 	h.closeOnce.Do(func() {
+		h.executorMu.Lock()
+		h.executorClosing = true
+		h.cancel()
+		h.executorMu.Unlock()
 		h.sessionMu.Lock()
 		ids := make([]string, 0, len(h.sessions))
 		for id := range h.sessions {
@@ -256,6 +260,7 @@ func (h *Hub) Close() error {
 		for _, id := range ids {
 			h.removeSession(id)
 		}
+		h.executors.Wait()
 	})
 	return nil
 }

@@ -1,6 +1,8 @@
 # Hub + mock WebRTC UA 端到端测试
 
-本目录验证持久化 Task 的最小垂直切片，不启动 Web，不运行真实 probe agent，也不依赖公网 STUN/TURN。被测服务端是 `taskapi.Hub` 的真实 HTTP 与 Pion WebRTC 路由；同一 handler 可由 `globalping hub` 在配置 `CLOUDPING_MONGODB_URI` 后挂载。mock executor 直接调用与生产 hub 相同的 Store 接口，因此测试重点是持久化事件、订阅协议和恢复语义，而不是 agent 探测本身。
+本目录验证持久化 Task 的最小垂直切片，不启动 Web，不运行真实 probe agent，也不依赖公网 STUN/TURN。被测服务端是 `taskapi.Hub` 的真实 HTTP 与 Pion WebRTC 路由；同一 handler 可由 `globalping hub` 在配置 `CLOUDPING_MONGODB_URI` 后挂载。mock executor 直接调用与生产 hub 相同的 Store 接口，因此测试重点是持久化事件、订阅协议、CLI 和恢复语义，而不是 agent 探测本身。
+
+除 Pion mock UA 外，`task_cli_test.go` 还运行真实 `globalping cli` 命令实现：默认/强制 WebRTC DataChannel 优先，NDJSON 使用同一 Task 和游标回退。CLI 作为主动 offerer，client-side ICE servers 为空；hub answer 使用自身 server-side ICE 配置。测试不会把文档地址上的 mock 结果描述为真实网络测量。
 
 ## 拓扑
 
@@ -47,6 +49,14 @@ go test -v ./e2e
 
 ## 已实现用例
 
+### 任务型 CLI（WebRTC 优先）
+
+- `sources ls` 从 `/v1/sources` 输出稳定表格，不暴露原始 registry、endpoint 或 claims。
+- Ping、Traceroute、MTR 分别强制通过 WebRTC 和 NDJSON 跑完整 HTTP＋MongoDB 路径，检查人类可读统计和数据库连续事件。
+- WebRTC 客户端主动 offer，ICEServers 为空，不请求 client-side ICE 配置；回环 hub/client 只使用各自 loopback candidate。
+- `auto` 模式故意让 RTC 信令返回 503，随后从同一 Task 的最后连续 `stream_seq` 回退 NDJSON；事件不重复渲染，MongoDB 中不新增第二个 Task。
+- MTR 复用 `kind=traceroute`，每个 `sample_seq` 是一轮路由测量；输出 hop 级 Loss/Snt/RTT，不另造 MTR 事件协议。
+
 ### Store 契约（内存与真实 MongoDB 共用）
 
 - 创建幂等：同 key/同请求返回原 Task，同 key/不同请求冲突，跨 owner 不可读。
@@ -79,6 +89,39 @@ go test -v ./e2e
 - 超过 highest-sent 的 ack 返回 `invalid_ack` 和恢复游标，优雅关闭只影响订阅。
 - 非 SDP offer 返回 422，不改变 Task。
 - 同一 Task 可通过 NDJSON 有界回退和历史 Keyframe 恢复，游标语义不变。
+
+## 本地 CLI 演示
+
+先构建二进制并启动 MongoDB，然后在一个终端显式启动 mock 开发 hub（替换本地测试 secret，不要使用生产凭据）：
+
+```bash
+go build -o bin/globalping ./cmd/globalping
+./e2e/start-mongodb.sh
+export CLOUDPING_MONGODB_URI='mongodb://127.0.0.1:27018/?replicaSet=rs0&directConnection=true'
+export JWT_SECRET='replace-with-a-local-test-secret'
+./bin/globalping hub \
+  --public-http-listen-address=127.0.0.1:8082 \
+  --jwt-auth-secret-from-env=JWT_SECRET \
+  --allow-anonymous=false \
+  --task-executor=mock \
+  --mock-task-source=mock-source
+```
+
+在另一个终端使用同一**本地测试** secret 生成短期 token，然后运行：
+
+```bash
+export JWT_SECRET='replace-with-a-local-test-secret'
+export CLOUDPING_JWT_TOKEN="$(./bin/globalping jwt sign --subject=local-cli --jwt-valid-ttl=15m)"
+export CLOUDPING_HUB_URL='http://127.0.0.1:8082'
+./bin/globalping cli sources ls
+./bin/globalping cli ping --source=mock-source --transport=webrtc -c 4 192.0.2.1
+./bin/globalping cli traceroute --source=mock-source --max-hops=5 192.0.2.1
+./bin/globalping cli mtr --source=mock-source -c 3 --interval=100ms 192.0.2.1
+# 显式验证同一 API 的兼容通道
+./bin/globalping cli ping --source=mock-source --transport=ndjson -c 2 192.0.2.1
+```
+
+`--task-executor=mock` 必须显式配置，日志会警告结果不是实际测量。生产真实 agent executor、lease/failover 和取消仍未由该演示覆盖。
 
 ## 明确未覆盖
 

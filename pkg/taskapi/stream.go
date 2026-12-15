@@ -2,6 +2,7 @@ package taskapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"time"
@@ -48,6 +49,7 @@ func ServeStream(ctx context.Context, store task.Store, taskID, subscriptionID s
 		return err
 	}
 
+	terminalSeq := int64(0)
 	deliver := func(event task.TaskEvent) error {
 		if event.TaskID != taskID || event.StreamSeq != next {
 			return fmt.Errorf("non-contiguous committed stream: got seq %d, want %d", event.StreamSeq, next)
@@ -57,6 +59,9 @@ func ServeStream(ctx context.Context, store task.Store, taskID, subscriptionID s
 			return err
 		}
 		next++
+		if isTerminalStateEvent(event) {
+			terminalSeq = event.StreamSeq
+		}
 		return nil
 	}
 	replayThrough := func(target int64) error {
@@ -82,8 +87,15 @@ func ServeStream(ctx context.Context, store task.Store, taskID, subscriptionID s
 	if err := replayThrough(watermark); err != nil {
 		return err
 	}
+	sendEnd := func() error {
+		latest := next - 1
+		return send(task.StreamMessage{ProtocolVersion: task.SchemaVersion, MessageType: "stream.end.v1", TaskID: taskID, SubscriptionID: subscriptionID, LatestStreamSeq: &latest})
+	}
+	if stored.Status.Terminal() || terminalSeq > 0 {
+		return sendEnd()
+	}
 	if !follow {
-		return send(task.StreamMessage{ProtocolVersion: task.SchemaVersion, MessageType: "stream.end.v1", TaskID: taskID, SubscriptionID: subscriptionID, LatestStreamSeq: &watermark})
+		return sendEnd()
 	}
 	if heartbeat <= 0 {
 		heartbeat = 15 * time.Second
@@ -121,6 +133,9 @@ func ServeStream(ctx context.Context, store task.Store, taskID, subscriptionID s
 				if err := deliver(event); err != nil {
 					return err
 				}
+				if terminalSeq > 0 {
+					return sendEnd()
+				}
 			}
 		case now := <-ticker.C:
 			stored, err := store.GetTaskForIngestion(ctx, taskID)
@@ -129,6 +144,14 @@ func ServeStream(ctx context.Context, store task.Store, taskID, subscriptionID s
 			}
 			now = now.UTC()
 			latest = stored.LastEventSeq
+			if latest >= next {
+				if err := replayThrough(latest); err != nil {
+					return err
+				}
+			}
+			if stored.Status.Terminal() {
+				return sendEnd()
+			}
 			if err := send(task.StreamMessage{ProtocolVersion: task.SchemaVersion, MessageType: "stream.heartbeat.v1", TaskID: taskID, SubscriptionID: subscriptionID, ServerTime: &now, LatestStreamSeq: &latest}); err != nil {
 				return err
 			}
@@ -137,6 +160,14 @@ func ServeStream(ctx context.Context, store task.Store, taskID, subscriptionID s
 }
 
 func int64Pointer(value int64) *int64 { return &value }
+
+func isTerminalStateEvent(event task.TaskEvent) bool {
+	if event.Category != task.CategoryTask || event.Type != "task.state_changed.v1" {
+		return false
+	}
+	var change task.StateChangePayload
+	return json.Unmarshal(event.Payload, &change) == nil && change.ToState.Terminal()
+}
 
 func streamError(taskID, subscriptionID, code string, resumeFrom int64) task.StreamMessage {
 	return task.StreamMessage{

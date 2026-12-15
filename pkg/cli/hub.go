@@ -22,7 +22,10 @@ import (
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
 	pkgproxy "github.com/internetworklab/cloudping/pkg/proxy"
 	pkgsafemap "github.com/internetworklab/cloudping/pkg/safemap"
+	"github.com/internetworklab/cloudping/pkg/source"
+	"github.com/internetworklab/cloudping/pkg/task"
 	"github.com/internetworklab/cloudping/pkg/taskapi"
+	"github.com/internetworklab/cloudping/pkg/taskmock"
 	"github.com/internetworklab/cloudping/pkg/taskmongo"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 	quicGo "github.com/quic-go/quic-go"
@@ -88,8 +91,10 @@ type HubCmd struct {
 	// General GeoIP/IPInfoLike setting
 	GeneralIPInfoCacheValidity time.Duration `name:"ipinfo-cache-validity-secs" help:"The validity of the IPInfo cache in seconds" default:"600s"`
 
-	MongoDBURIFromEnv string `name:"mongodb-uri-from-env" help:"Name of the environment variable containing the MongoDB URI; enables persistent Task and WebRTC APIs when set" default:"CLOUDPING_MONGODB_URI"`
-	MongoDBDatabase   string `name:"mongodb-database" help:"MongoDB database used by persistent Task APIs" default:"cloudping"`
+	MongoDBURIFromEnv string   `name:"mongodb-uri-from-env" help:"Name of the environment variable containing the MongoDB URI; enables persistent Task and WebRTC APIs when set" default:"CLOUDPING_MONGODB_URI"`
+	MongoDBDatabase   string   `name:"mongodb-database" help:"MongoDB database used by persistent Task APIs" default:"cloudping"`
+	TaskExecutor      string   `name:"task-executor" help:"Persistent Task executor; mock is for explicit local development only" enum:"none,mock" default:"none"`
+	MockTaskSources   []string `name:"mock-task-source" help:"Source name exposed by the mock executor; repeat for multiple sources"`
 }
 
 func (hubCmd *HubCmd) getJWTSecret() ([]byte, error) {
@@ -335,6 +340,20 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	muxerPublic.Handle("/count", pkghandler.NewCountHandler(0))
 	muxerPublic.Handle("/profile", &pkghandler.ProfileHandler{})
 
+	executorName := hubCmd.TaskExecutor
+	if executorName == "" {
+		executorName = "none"
+	}
+	if executorName == "mock" && len(hubCmd.MockTaskSources) == 0 {
+		return fmt.Errorf("mock Task executor requires at least one --mock-task-source")
+	}
+	if executorName != "mock" && len(hubCmd.MockTaskSources) > 0 {
+		return fmt.Errorf("--mock-task-source requires --task-executor=mock")
+	}
+	if executorName == "mock" && (hubCmd.MongoDBURIFromEnv == "" || os.Getenv(hubCmd.MongoDBURIFromEnv) == "") {
+		return fmt.Errorf("mock Task executor requires MongoDB-backed Task APIs")
+	}
+
 	if hubCmd.MongoDBURIFromEnv != "" && os.Getenv(hubCmd.MongoDBURIFromEnv) != "" {
 		mongoCtx, cancelMongo := context.WithTimeout(context.Background(), 20*time.Second)
 		store, err := taskmongo.Open(mongoCtx, os.Getenv(hubCmd.MongoDBURIFromEnv), hubCmd.MongoDBDatabase)
@@ -354,8 +373,31 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			return fmt.Errorf("load ICE server configuration: %w", err)
 		}
 		cancelMongo()
+		var sourceProvider source.Provider = &source.RegistryProvider{Registry: cr, RequireLivenessCheck: hubCmd.RequireLivenessCheck}
+		var executor task.Executor
+		if executorName == "mock" {
+			mockSources := make(source.StaticProvider, 0, len(hubCmd.MockTaskSources))
+			seen := make(map[string]struct{}, len(hubCmd.MockTaskSources))
+			for _, name := range hubCmd.MockTaskSources {
+				name = strings.TrimSpace(name)
+				if name == "" {
+					cancelMongo()
+					_ = store.Close(context.Background())
+					return fmt.Errorf("mock Task source cannot be empty")
+				}
+				if _, ok := seen[name]; ok {
+					continue
+				}
+				seen[name] = struct{}{}
+				mockSources = append(mockSources, source.Info{SourceID: name, NodeName: name, Capabilities: []string{"ping", "udp"}})
+			}
+			sourceProvider = mockSources
+			executor = &taskmock.Executor{Store: store}
+			log.Printf("WARNING: running explicit mock Task executor with %d mock sources; results are not real network measurements", len(mockSources))
+		}
 		taskHub := taskapi.New(store, taskapi.Config{
 			ICEServers: taskapi.ToPionICEServers(iceDocument.Server), ClientICEServers: iceDocument.Client,
+			Sources: sourceProvider, Executor: executor,
 		})
 		muxerPublic.Handle("/v1/", taskHub)
 		defer func() {

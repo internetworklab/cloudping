@@ -1,0 +1,263 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/internetworklab/cloudping/pkg/source"
+	"github.com/internetworklab/cloudping/pkg/task"
+	"github.com/internetworklab/cloudping/pkg/taskclient"
+)
+
+type TaskAPIClient interface {
+	Sources(ctx context.Context) ([]source.Info, error)
+	CreateTask(ctx context.Context, kind task.Kind, spec task.Spec) (task.Task, error)
+	Subscribe(ctx context.Context, taskID string, transport taskclient.Transport, handle func(task.StreamMessage) error) (taskclient.SubscribeReport, error)
+}
+
+type TaskCLICmd struct {
+	HubURL       string `name:"hub-url" env:"CLOUDPING_HUB_URL" default:"http://127.0.0.1:8082" help:"Hub root URL; use the public /api prefix when behind a reverse proxy"`
+	TokenFromEnv string `name:"token-from-env" default:"CLOUDPING_JWT_TOKEN" help:"Environment variable containing the hub Bearer token"`
+
+	Sources SourcesCmd   `cmd:"sources" help:"List measurement sources"`
+	Ping    TaskPingCmd  `cmd:"ping" help:"Ping a host through CloudPing"`
+	Trace   TaskTraceCmd `cmd:"" name:"traceroute" aliases:"trace" help:"Trace the route to a host through CloudPing"`
+	MTR     TaskMTRCmd   `cmd:"mtr" help:"Show repeated route and latency statistics through CloudPing"`
+}
+
+func (c *TaskCLICmd) newClient() (*taskclient.Client, error) {
+	hubURL := c.HubURL
+	if hubURL == "" {
+		hubURL = "http://127.0.0.1:8082"
+	}
+	envName := c.TokenFromEnv
+	if envName == "" {
+		envName = "CLOUDPING_JWT_TOKEN"
+	}
+	return taskclient.New(hubURL, os.Getenv(envName), nil)
+}
+
+func runWithSignals(run func(context.Context) error) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	err := run(ctx)
+	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+type SourcesCmd struct {
+	LS SourcesListCmd `cmd:"ls" aliases:"list" help:"List available sources"`
+}
+
+type SourcesListCmd struct{}
+
+func (cmd *SourcesListCmd) Run(root *TaskCLICmd) error {
+	client, err := root.newClient()
+	if err != nil {
+		return err
+	}
+	return runWithSignals(func(ctx context.Context) error { return cmd.RunWithClient(ctx, client, os.Stdout) })
+}
+
+func (cmd *SourcesListCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
+	items, err := client.Sources(ctx)
+	if err != nil {
+		return err
+	}
+	return renderSources(out, items)
+}
+
+type probeFlags struct {
+	Source    []string             `name:"source" help:"Source node name; repeat for multiple vantage points"`
+	Transport taskclient.Transport `name:"transport" enum:"auto,webrtc,ndjson" default:"auto" help:"Event transport: WebRTC first with NDJSON fallback, or a forced transport"`
+	Interval  time.Duration        `name:"interval" short:"i" default:"1s" help:"Interval between measurement rounds"`
+	Timeout   time.Duration        `name:"timeout" short:"W" default:"3s" help:"Per-probe reply timeout"`
+	IPv4      bool                 `name:"ipv4" short:"4" help:"Prefer IPv4"`
+	IPv6      bool                 `name:"ipv6" short:"6" help:"Prefer IPv6"`
+	ICMP      bool                 `name:"icmp" help:"Use ICMP probes (default)"`
+	UDP       bool                 `name:"udp" help:"Use UDP probes"`
+}
+
+type TaskPingCmd struct {
+	Probe  probeFlags `embed:""`
+	Count  int        `name:"count" short:"c" default:"4" help:"Number of probes per source"`
+	Target string     `arg:"" name:"target" help:"Hostname or IP address to ping"`
+}
+
+type TaskTraceCmd struct {
+	Probe    probeFlags `embed:""`
+	Count    int        `name:"count" short:"c" default:"1" help:"Number of route measurement rounds"`
+	FirstTTL int        `name:"first-ttl" default:"1" help:"TTL of the first hop"`
+	MaxHops  int        `name:"max-hops" short:"m" default:"30" help:"Maximum TTL/hop"`
+	Target   string     `arg:"" name:"target" help:"Hostname or IP address to trace"`
+}
+
+type TaskMTRCmd struct {
+	Probe    probeFlags `embed:""`
+	Count    int        `name:"count" short:"c" default:"10" help:"Number of route measurement rounds"`
+	FirstTTL int        `name:"first-ttl" default:"1" help:"TTL of the first hop"`
+	MaxHops  int        `name:"max-hops" short:"m" default:"30" help:"Maximum TTL/hop"`
+	Target   string     `arg:"" name:"target" help:"Hostname or IP address to measure"`
+}
+
+func milliseconds(name string, value time.Duration) (int, error) {
+	if value < time.Millisecond || value%time.Millisecond != 0 || value > time.Hour {
+		return 0, fmt.Errorf("%s must be a whole number of milliseconds between 1ms and 1h", name)
+	}
+	return int(value.Milliseconds()), nil
+}
+
+func selectSources(ctx context.Context, client TaskAPIClient, requested []string) ([]task.SourceSpec, error) {
+	if len(requested) == 0 {
+		items, err := client.Sources(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(items) == 0 {
+			return nil, fmt.Errorf("no sources are available")
+		}
+		if len(items) > 1 {
+			return nil, fmt.Errorf("multiple sources are available; select one or more with --source (see globalping cli sources ls)")
+		}
+		return []task.SourceSpec{{NodeName: items[0].NodeName}}, nil
+	}
+	seen := make(map[string]struct{}, len(requested))
+	result := make([]task.SourceSpec, 0, len(requested))
+	for _, value := range requested {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return nil, fmt.Errorf("source cannot be empty")
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, task.SourceSpec{NodeName: value})
+	}
+	return result, nil
+}
+
+func (cmd *probeFlags) spec(ctx context.Context, client TaskAPIClient, target string, count int) (task.Spec, error) {
+	if cmd.IPv4 && cmd.IPv6 {
+		return task.Spec{}, fmt.Errorf("-4 and -6 are mutually exclusive")
+	}
+	if cmd.ICMP && cmd.UDP {
+		return task.Spec{}, fmt.Errorf("--icmp and --udp are mutually exclusive")
+	}
+	interval, err := milliseconds("interval", cmd.Interval)
+	if err != nil {
+		return task.Spec{}, err
+	}
+	timeout, err := milliseconds("timeout", cmd.Timeout)
+	if err != nil {
+		return task.Spec{}, err
+	}
+	if timeout > int((10*time.Minute)/time.Millisecond) {
+		return task.Spec{}, fmt.Errorf("timeout cannot exceed 10m")
+	}
+	sources, err := selectSources(ctx, client, cmd.Source)
+	if err != nil {
+		return task.Spec{}, err
+	}
+	protocol := "icmp"
+	if cmd.UDP {
+		protocol = "udp"
+	}
+	transport := cmd.Transport
+	if transport == "" {
+		transport = taskclient.TransportAuto
+	}
+	return task.Spec{
+		Sources: sources, Targets: []task.TargetSpec{{Kind: "host", Input: target}}, L4PacketType: protocol,
+		Count: count, IntervalMS: interval, PacketTimeoutMS: timeout, PreferV4: cmd.IPv4, PreferV6: cmd.IPv6,
+	}, nil
+}
+
+func (cmd *probeFlags) transport() taskclient.Transport {
+	if cmd.Transport == "" {
+		return taskclient.TransportAuto
+	}
+	return cmd.Transport
+}
+
+func (cmd *TaskPingCmd) Run(root *TaskCLICmd) error {
+	client, err := root.newClient()
+	if err != nil {
+		return err
+	}
+	return runWithSignals(func(ctx context.Context) error { return cmd.RunWithClient(ctx, client, os.Stdout) })
+}
+
+func (cmd *TaskPingCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
+	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, cmd.Count)
+	if err != nil {
+		return err
+	}
+	return runMeasurement(ctx, client, task.KindPing, spec, cmd.Probe.transport(), func(created task.Task) measurementRenderer {
+		return newPingRenderer(out, created)
+	})
+}
+
+func (cmd *TaskTraceCmd) Run(root *TaskCLICmd) error {
+	client, err := root.newClient()
+	if err != nil {
+		return err
+	}
+	return runWithSignals(func(ctx context.Context) error { return cmd.RunWithClient(ctx, client, os.Stdout) })
+}
+
+func (cmd *TaskTraceCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
+	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, cmd.Count)
+	if err != nil {
+		return err
+	}
+	spec.FirstTTL, spec.MaxHops = cmd.FirstTTL, cmd.MaxHops
+	return runMeasurement(ctx, client, task.KindTraceroute, spec, cmd.Probe.transport(), func(created task.Task) measurementRenderer {
+		return newTraceRenderer(out, created)
+	})
+}
+
+func (cmd *TaskMTRCmd) Run(root *TaskCLICmd) error {
+	client, err := root.newClient()
+	if err != nil {
+		return err
+	}
+	return runWithSignals(func(ctx context.Context) error { return cmd.RunWithClient(ctx, client, os.Stdout) })
+}
+
+func (cmd *TaskMTRCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
+	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, cmd.Count)
+	if err != nil {
+		return err
+	}
+	spec.FirstTTL, spec.MaxHops = cmd.FirstTTL, cmd.MaxHops
+	return runMeasurement(ctx, client, task.KindTraceroute, spec, cmd.Probe.transport(), func(created task.Task) measurementRenderer {
+		return newMTRRenderer(out, created)
+	})
+}
+
+type measurementRenderer interface {
+	Handle(task.StreamMessage) error
+	Finish() error
+}
+
+func runMeasurement(ctx context.Context, client TaskAPIClient, kind task.Kind, spec task.Spec, transport taskclient.Transport, factory func(task.Task) measurementRenderer) error {
+	created, err := client.CreateTask(ctx, kind, spec)
+	if err != nil {
+		return err
+	}
+	renderer := factory(created)
+	if _, err := client.Subscribe(ctx, created.TaskID, transport, renderer.Handle); err != nil {
+		return err
+	}
+	return renderer.Finish()
+}
