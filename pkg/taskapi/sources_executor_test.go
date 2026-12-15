@@ -78,6 +78,55 @@ func TestExecutorRunsOnceOutsideCreateRequestAndIdempotency(t *testing.T) {
 	close(executor.release)
 }
 
+func TestHTTPCancelTaskStopsExecutor(t *testing.T) {
+	executor := &blockingExecutor{started: make(chan struct{}), release: make(chan struct{})}
+	server, store := testHTTPHubWithConfig(t, Config{Executor: executor})
+	response, created := doCreateHTTP(t, server, "owner", "cancel", createHTTPRequestBody())
+	response.Body.Close()
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("create = %d", response.StatusCode)
+	}
+	select {
+	case <-executor.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("executor did not start")
+	}
+	request, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/tasks/"+created.TaskID+"/cancel", nil)
+	request.Header.Set("X-Test-Subject", "other")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-owner cancel = %d", response.StatusCode)
+	}
+	request, _ = http.NewRequest(http.MethodPost, server.URL+"/v1/tasks/"+created.TaskID+"/cancel", nil)
+	request.Header.Set("X-Test-Subject", "owner")
+	response, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("cancel = %d", response.StatusCode)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		stored, err := store.GetTaskForIngestion(context.Background(), created.TaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.Status == task.StatusCancelled {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cancelled task status = %s", stored.Status)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestHTTPFollowStreamEndsForAlreadyTerminalTask(t *testing.T) {
 	server, store := testHTTPHub(t)
 	_, created := doCreateHTTP(t, server, "owner", "terminal", createHTTPRequestBody())

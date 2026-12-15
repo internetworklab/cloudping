@@ -47,6 +47,7 @@ type Hub struct {
 	cancel          context.CancelFunc
 	executors       sync.WaitGroup
 	executorMu      sync.Mutex
+	executorCancels map[string]context.CancelFunc
 	executorClosing bool
 }
 
@@ -68,7 +69,7 @@ func New(store task.Store, config Config) *Hub {
 		api = webrtc.NewAPI()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	hub := &Hub{store: store, config: config, webrtcAPI: api, sessions: make(map[string]*rtcSession), mux: http.NewServeMux(), ctx: ctx, cancel: cancel}
+	hub := &Hub{store: store, config: config, webrtcAPI: api, sessions: make(map[string]*rtcSession), mux: http.NewServeMux(), ctx: ctx, cancel: cancel, executorCancels: make(map[string]context.CancelFunc)}
 	hub.routes()
 	return hub
 }
@@ -78,6 +79,7 @@ func (h *Hub) routes() {
 	h.mux.Handle("GET /v1/tasks", http.HandlerFunc(h.listTasks))
 	h.mux.Handle("GET /v1/sources", http.HandlerFunc(h.listSources))
 	h.mux.Handle("GET /v1/tasks/{taskID}", http.HandlerFunc(h.getTask))
+	h.mux.Handle("POST /v1/tasks/{taskID}/cancel", http.HandlerFunc(h.cancelTask))
 	h.mux.Handle("GET /v1/tasks/{taskID}/events", http.HandlerFunc(h.getEvents))
 	h.mux.Handle("GET /v1/tasks/{taskID}/events/stream", http.HandlerFunc(h.getEventStream))
 	h.mux.Handle("GET /v1/tasks/{taskID}/keyframe", http.HandlerFunc(h.getKeyframe))
@@ -280,6 +282,36 @@ func (h *Hub) getTask(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("ETag", taskETag(created))
 	writeJSON(w, http.StatusOK, created)
+}
+
+func (h *Hub) cancelTask(w http.ResponseWriter, r *http.Request) {
+	created, ok := h.ownedTask(w, r)
+	if !ok {
+		return
+	}
+	if created.Status.Terminal() {
+		writeJSON(w, http.StatusOK, created)
+		return
+	}
+	updated, err := task.TransitionTask(r.Context(), h.store, created.TaskID, task.StatusCancelling, nil)
+	if err != nil {
+		writeProblem(w, r, err)
+		return
+	}
+	h.executorMu.Lock()
+	cancel := h.executorCancels[created.TaskID]
+	h.executorMu.Unlock()
+	if cancel != nil {
+		cancel()
+	} else {
+		updated, err = task.TransitionTask(r.Context(), h.store, created.TaskID, task.StatusCancelled, nil)
+		if err != nil {
+			writeProblem(w, r, err)
+			return
+		}
+	}
+	w.Header().Set("ETag", taskETag(updated))
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func queryNonNegative(r *http.Request, name string) (int64, error) {

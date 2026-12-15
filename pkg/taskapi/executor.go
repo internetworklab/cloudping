@@ -12,14 +12,31 @@ func (h *Hub) startExecutor(created task.Task) {
 	if h.executorClosing {
 		return
 	}
+	ctx, cancel := context.WithCancel(h.ctx)
+	h.executorCancels[created.TaskID] = cancel
 	h.executors.Add(1)
-	go h.executeTask(created)
+	go h.executeTask(ctx, created)
 }
 
-func (h *Hub) executeTask(created task.Task) {
+func (h *Hub) executeTask(ctx context.Context, created task.Task) {
 	defer h.executors.Done()
-	err := h.config.Executor.Execute(h.ctx, created)
-	if err == nil || h.ctx.Err() != nil {
+	defer func() {
+		h.executorMu.Lock()
+		delete(h.executorCancels, created.TaskID)
+		h.executorMu.Unlock()
+	}()
+	err := h.config.Executor.Execute(ctx, created)
+	if h.ctx.Err() != nil {
+		return
+	}
+	if ctx.Err() != nil {
+		current, getErr := h.store.GetTaskForIngestion(context.Background(), created.TaskID)
+		if getErr == nil && current.Status == task.StatusCancelling {
+			_, _ = task.TransitionTask(context.Background(), h.store, created.TaskID, task.StatusCancelled, nil)
+			return
+		}
+	}
+	if err == nil {
 		return
 	}
 	current, getErr := h.store.GetTaskForIngestion(context.Background(), created.TaskID)

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +34,21 @@ func configureProbe(cmd *pkgcli.TaskPingCmd, transport taskclient.Transport) {
 	cmd.Probe.Timeout = 100 * time.Millisecond
 	cmd.Count = 2
 	cmd.Target = "192.0.2.1"
+}
+
+type cancelOnMatchWriter struct {
+	bytes.Buffer
+	match  []byte
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (w *cancelOnMatchWriter) Write(data []byte) (int, error) {
+	n, err := w.Buffer.Write(data)
+	if bytes.Contains(data, w.match) {
+		w.once.Do(w.cancel)
+	}
+	return n, err
 }
 
 func assertPersistedCLIResults(t *testing.T, environment *testEnvironment, wantTasks int) {
@@ -112,6 +128,37 @@ func TestTaskCLIOverWebRTCAndNDJSONWithMongoDB(t *testing.T) {
 			}
 			assertPersistedCLIResults(t, environment, 3)
 		})
+	}
+}
+
+func TestTaskCLIContinuousPingCanBeInterrupted(t *testing.T) {
+	environment := newTestEnvironmentWithOptions(t, testEnvironmentOptions{mockTasks: true})
+	client := newTaskCLIClient(t, environment, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	output := &cancelOnMatchWriter{match: []byte("bytes from"), cancel: cancel}
+	ping := &pkgcli.TaskPingCmd{}
+	configureProbe(ping, taskclient.TransportNDJSON)
+	ping.Count = 0
+	if err := ping.RunWithClient(ctx, client, output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "ping statistics") || !strings.Contains(output.String(), "packet loss") || strings.Contains(output.String(), "task cancelled") {
+		t.Fatalf("interrupted continuous Ping output = %s", output.String())
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		page, err := environment.store.ListTasks(context.Background(), task.TaskQuery{OwnerID: "subject:owner", Limit: 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) == 1 && page.Items[0].Status == task.StatusCancelled {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("continuous tasks after interruption = %+v", page.Items)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

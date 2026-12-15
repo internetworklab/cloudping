@@ -119,9 +119,12 @@ func (e *Executor) remotePinger(ctx context.Context, created task.Task, cell tas
 		return nil, false, e.appendCellError(ctx, created, cell, cellError(
 			"target_policy_denied", "the target is outside the source agent response range", "hub", "requester", "confirmed", "validation", "no"))
 	}
-	count := totalPkts
+	var count *int
+	if totalPkts > 0 {
+		count = &totalPkts
+	}
 	request := pinger.SimplePingRequest{
-		From: []string{source.NodeName}, Targets: []string{target.Input}, TotalPkts: &count,
+		From: []string{source.NodeName}, Targets: []string{target.Input}, TotalPkts: count,
 		IntvMilliseconds: created.Plan.Effective.IntervalMS, PktTimeoutMilliseconds: created.Plan.Effective.PacketTimeoutMS,
 		TTL: ttl, Resolver: e.AgentResolver,
 	}

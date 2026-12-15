@@ -1,0 +1,121 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alecthomas/kong"
+	"github.com/internetworklab/cloudping/pkg/source"
+	"github.com/internetworklab/cloudping/pkg/task"
+	"github.com/internetworklab/cloudping/pkg/taskclient"
+)
+
+type fakeTaskAPIClient struct {
+	created     task.Task
+	spec        task.Spec
+	cancelledID string
+	subscribe   func(context.Context, taskclient.Transport, func(task.StreamMessage) error) (taskclient.SubscribeReport, error)
+}
+
+func (c *fakeTaskAPIClient) Sources(context.Context) ([]source.Info, error) {
+	return []source.Info{{NodeName: "S1", Capabilities: []string{"ping"}}}, nil
+}
+
+func (c *fakeTaskAPIClient) CreateTask(_ context.Context, kind task.Kind, spec task.Spec) (task.Task, error) {
+	c.spec = spec
+	created, err := task.NewTask("fake-task", task.Owner{OwnerID: "subject:test", Subject: "test"}, kind, spec, nil, time.Now())
+	c.created = created
+	return created, err
+}
+
+func (c *fakeTaskAPIClient) CancelTask(_ context.Context, taskID string) error {
+	c.cancelledID = taskID
+	return nil
+}
+
+func (c *fakeTaskAPIClient) Subscribe(ctx context.Context, _ string, transport taskclient.Transport, handle func(task.StreamMessage) error) (taskclient.SubscribeReport, error) {
+	if c.subscribe != nil {
+		return c.subscribe(ctx, transport, handle)
+	}
+	return taskclient.SubscribeReport{}, nil
+}
+
+func continuousPingCommand() *TaskPingCmd {
+	cmd := &TaskPingCmd{Target: "192.0.2.1"}
+	cmd.Probe.Interval = time.Millisecond
+	cmd.Probe.Timeout = 100 * time.Millisecond
+	cmd.Probe.Transport = taskclient.TransportNDJSON
+	return cmd
+}
+
+func TestKongPingDefaultsToContinuousAndAcceptsDebug(t *testing.T) {
+	var root TaskCLICmd
+	parser, err := kong.New(&root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parser.Parse([]string{"ping", "--debug", "192.0.2.1"}); err != nil {
+		t.Fatal(err)
+	}
+	if !root.Debug || root.Ping.Count != 0 {
+		t.Fatalf("debug=%v count=%d, want true and 0", root.Debug, root.Ping.Count)
+	}
+}
+
+func TestPingCountZeroCreatesContinuousTask(t *testing.T) {
+	client := &fakeTaskAPIClient{}
+	var output bytes.Buffer
+	if err := continuousPingCommand().RunWithClient(context.Background(), client, &output); err != nil {
+		t.Fatal(err)
+	}
+	if client.spec.Count != -1 || client.created.Plan.Effective.Count != -1 {
+		t.Fatalf("spec count=%d effective=%d, want -1", client.spec.Count, client.created.Plan.Effective.Count)
+	}
+	if client.cancelledID != "" {
+		t.Fatalf("normally completed subscription unexpectedly cancelled %q", client.cancelledID)
+	}
+}
+
+func TestPingRejectsNegativeCLICount(t *testing.T) {
+	cmd := continuousPingCommand()
+	cmd.Count = -1
+	if err := cmd.RunWithClient(context.Background(), &fakeTaskAPIClient{}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "non-negative") {
+		t.Fatalf("negative count error = %v", err)
+	}
+}
+
+func TestInterruptedPingCancelsTaskAndPrintsStatistics(t *testing.T) {
+	client := &fakeTaskAPIClient{}
+	ctx, cancel := context.WithCancel(context.Background())
+	client.subscribe = func(ctx context.Context, _ taskclient.Transport, handle func(task.StreamMessage) error) (taskclient.SubscribeReport, error) {
+		if err := handle(rendererProbe(t, client.created, "probe.icmp.result.v1", 1, 1, 0, "ok", 1250000)); err != nil {
+			return taskclient.SubscribeReport{}, err
+		}
+		payload, err := json.Marshal(task.StateChangePayload{FromState: task.StatusRunning, ToState: task.StatusCancelled, Revision: 3})
+		if err != nil {
+			return taskclient.SubscribeReport{}, err
+		}
+		event := task.TaskEvent{TaskID: client.created.TaskID, Category: task.CategoryTask, Type: "task.state_changed.v1", Payload: payload}
+		if err := handle(task.StreamMessage{TaskID: client.created.TaskID, Event: &event}); err != nil {
+			return taskclient.SubscribeReport{}, err
+		}
+		cancel()
+		<-ctx.Done()
+		return taskclient.SubscribeReport{}, nil
+	}
+	var output bytes.Buffer
+	if err := continuousPingCommand().RunWithClient(ctx, client, &output); err != nil {
+		t.Fatal(err)
+	}
+	if client.cancelledID != client.created.TaskID {
+		t.Fatalf("cancelled task=%q, want %q", client.cancelledID, client.created.TaskID)
+	}
+	text := output.String()
+	if !strings.Contains(text, "1 packets transmitted, 1 received, 0.0% packet loss") || strings.Contains(text, "task cancelled") {
+		t.Fatalf("interrupted output = %s", text)
+	}
+}

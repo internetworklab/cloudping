@@ -20,10 +20,12 @@ import (
 type TaskAPIClient interface {
 	Sources(ctx context.Context) ([]source.Info, error)
 	CreateTask(ctx context.Context, kind task.Kind, spec task.Spec) (task.Task, error)
+	CancelTask(ctx context.Context, taskID string) error
 	Subscribe(ctx context.Context, taskID string, transport taskclient.Transport, handle func(task.StreamMessage) error) (taskclient.SubscribeReport, error)
 }
 
 type TaskCLICmd struct {
+	Debug               bool          `name:"debug" help:"Enable diagnostic logging"`
 	HubURL              string        `name:"hub-url" env:"CLOUDPING_HUB_URL" default:"http://127.0.0.1:8082" help:"Hub root URL; use the public /api prefix when behind a reverse proxy"`
 	TokenFromEnv        string        `name:"token-from-env" default:"CLOUDPING_JWT_TOKEN" help:"Environment variable containing the hub Bearer token"`
 	BackhaulURL         string        `name:"backhaul-url" env:"CLOUDPING_BACKHAUL_URL" help:"WebSocket control URL for a dynamic agent; derived from --hub-url when empty"`
@@ -105,7 +107,7 @@ type probeFlags struct {
 
 type TaskPingCmd struct {
 	Probe  probeFlags `embed:""`
-	Count  int        `name:"count" short:"c" default:"4" help:"Number of probes per source"`
+	Count  int        `name:"count" short:"c" default:"0" help:"Number of probes per source; 0 means continuous"`
 	Target string     `arg:"" name:"target" help:"Hostname or IP address to ping"`
 }
 
@@ -220,7 +222,14 @@ func (cmd *TaskPingCmd) Run(root *TaskCLICmd) error {
 }
 
 func (cmd *TaskPingCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
-	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, cmd.Count)
+	if cmd.Count < 0 {
+		return fmt.Errorf("count must be non-negative")
+	}
+	count := cmd.Count
+	if count == 0 {
+		count = -1
+	}
+	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, count)
 	if err != nil {
 		return err
 	}
@@ -290,8 +299,22 @@ func runMeasurement(ctx context.Context, client TaskAPIClient, kind task.Kind, s
 		return err
 	}
 	renderer := factory(created)
-	if _, err := client.Subscribe(ctx, created.TaskID, transport, renderer.Handle); err != nil {
-		return err
+	_, subscribeErr := client.Subscribe(ctx, created.TaskID, transport, renderer.Handle)
+	if ctx.Err() != nil && (subscribeErr == nil || errors.Is(subscribeErr, context.Canceled)) {
+		if interrupted, ok := renderer.(interface{ ignoreCancellation() }); ok {
+			interrupted.ignoreCancellation()
+		}
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cancelErr := client.CancelTask(cancelCtx, created.TaskID)
+		cancel()
+		finishErr := renderer.Finish()
+		if cancelErr != nil {
+			return errors.Join(fmt.Errorf("cancel task after interruption: %w", cancelErr), finishErr)
+		}
+		return finishErr
+	}
+	if subscribeErr != nil {
+		return subscribeErr
 	}
 	return renderer.Finish()
 }

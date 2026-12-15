@@ -96,7 +96,7 @@ func targetForCell(created task.Task, cell task.Cell) task.Target {
 }
 
 func (e *Executor) executePing(ctx context.Context, created task.Task, cell task.Cell) error {
-	for sample := 1; sample <= created.Plan.Effective.Count; sample++ {
+	for sample := 1; created.Plan.Effective.Count == -1 || sample <= created.Plan.Effective.Count; sample++ {
 		if sample > 1 {
 			if err := wait(ctx, time.Duration(created.Plan.Effective.IntervalMS)*time.Millisecond); err != nil {
 				return err

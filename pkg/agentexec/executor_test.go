@@ -167,6 +167,25 @@ func TestExecutorPingThroughBackhaul(t *testing.T) {
 	}
 }
 
+func TestExecutorContinuousPingOmitsPacketCount(t *testing.T) {
+	registry := newRegistry()
+	newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+		if request.TotalPkts != nil {
+			t.Errorf("continuous Ping count = %d, want nil", *request.TotalPkts)
+		}
+		return legacyEvents(successfulEntry(1, 64, "192.0.2.1", true))
+	})
+	store := task.NewMemoryStore()
+	executor := &Executor{Store: store, ConnRegistry: registry}
+	created := createExecutorTask(t, store, task.KindPing, task.Spec{
+		Sources: []task.SourceSpec{{NodeName: "agent-a"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "example.com"}},
+		Count: -1, IntervalMS: 1, PacketTimeoutMS: 100, L4PacketType: "icmp",
+	})
+	if err := executor.Execute(context.Background(), created); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestExecutorPingIncrementalDuplicateSnapshot(t *testing.T) {
 	registry := newRegistry()
 	newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {

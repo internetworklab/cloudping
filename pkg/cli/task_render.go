@@ -84,6 +84,10 @@ func (r *renderBase) finishTask() error {
 	return r.terminalErr
 }
 
+func (r *renderBase) ignoreCancellation() {
+	r.terminalErr = nil
+}
+
 func decodeProbePayload(event task.TaskEvent, expectedType ...string) (task.ProbePayload, error) {
 	validType := false
 	for _, candidate := range expectedType {

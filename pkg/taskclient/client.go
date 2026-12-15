@@ -145,3 +145,9 @@ func (c *Client) GetTask(ctx context.Context, taskID string) (task.Task, error) 
 	_, err := c.doJSON(ctx, http.MethodGet, "/v1/tasks/"+url.PathEscape(taskID), nil, &stored, nil)
 	return stored, err
 }
+
+func (c *Client) CancelTask(ctx context.Context, taskID string) error {
+	var cancelled task.Task
+	_, err := c.doJSON(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+"/cancel", nil, &cancelled, nil)
+	return err
+}

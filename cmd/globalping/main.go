@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"log"
 	"os"
+	"strings"
 
 	_ "embed"
 
@@ -29,12 +31,11 @@ var CLI struct {
 }
 
 func main() {
+	envLoaded := false
+	var envErr error
 	if _, err := os.Stat(".env"); err == nil {
-		log.Println("Loading .env file")
-		err := godotenv.Load()
-		if err != nil {
-			log.Fatal("Error loading .env file")
-		}
+		envLoaded = true
+		envErr = godotenv.Load()
 	}
 
 	buildVersion, err := pkgutils.NewBuildVersion(buildVersionText)
@@ -42,9 +43,17 @@ func main() {
 		log.Fatalf("failed to parse build version: %v", err)
 	}
 	versionJ, _ := json.Marshal(buildVersion)
-	log.Printf("version: %s", string(versionJ))
 
 	ctx := kong.Parse(&CLI)
+	if strings.HasPrefix(ctx.Command(), "cli") && !CLI.CLI.Debug {
+		log.SetOutput(io.Discard)
+	}
+	ctx.FatalIfErrorf(envErr, "Error loading .env file")
+	if envLoaded {
+		log.Println("Loading .env file")
+	}
+	log.Printf("version: %s", string(versionJ))
+
 	sharedCtx := &pkgutils.GlobalSharedContext{
 		BuildVersion: buildVersion,
 	}

@@ -88,6 +88,20 @@ func TestNewTaskNormalizesAndBuildsStablePlan(t *testing.T) {
 	}
 }
 
+func TestNewTaskAllowsContinuousPingOnly(t *testing.T) {
+	spec := Spec{Sources: []SourceSpec{{NodeName: "S1"}}, Targets: []TargetSpec{{Kind: "host", Input: "example.com"}}, Count: -1}
+	created, err := NewTask("continuous", Owner{OwnerID: "subject:1", Subject: "1"}, KindPing, spec, nil, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Plan.Effective.Count != -1 {
+		t.Fatalf("continuous effective count = %d", created.Plan.Effective.Count)
+	}
+	if _, err := NewTask("invalid-trace", Owner{OwnerID: "subject:1", Subject: "1"}, KindTraceroute, spec, nil, testNow); err == nil {
+		t.Fatal("traceroute unexpectedly accepted continuous count")
+	}
+}
+
 func TestNewTaskRejectsInvalidPlans(t *testing.T) {
 	valid := Spec{Sources: []SourceSpec{{NodeName: "S1"}}, Targets: []TargetSpec{{Kind: "host", Input: "example.com"}}}
 	tests := []struct {
@@ -102,7 +116,7 @@ func TestNewTaskRejectsInvalidPlans(t *testing.T) {
 		{"bad host", func(s *Spec) { s.Targets[0].Input = "https://example.com" }, "hostname"},
 		{"bad target kind", func(s *Spec) { s.Targets[0].Kind = "file" }, "unsupported"},
 		{"HTTP userinfo", func(s *Spec) { s.Targets[0] = TargetSpec{Kind: "http", Input: "https://user:secret@example.com"} }, "userinfo"},
-		{"count negative", func(s *Spec) { s.Count = -1 }, "spec.count"},
+		{"count negative", func(s *Spec) { s.Count = -2 }, "spec.count"},
 		{"count too large", func(s *Spec) { s.Count = 1001 }, "spec.count"},
 		{"interval negative", func(s *Spec) { s.IntervalMS = -1 }, "spec.interval_ms"},
 		{"timeout too large", func(s *Spec) { s.PacketTimeoutMS = 600001 }, "spec.pkt_timeout_ms"},
