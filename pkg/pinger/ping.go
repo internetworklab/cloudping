@@ -44,6 +44,13 @@ func rateLimitIO(ctx context.Context, inC chan<- pkgraw.ICMPSendRequest, rl pkgr
 	return wrappedInC
 }
 
+type pingTransceiver interface {
+	pkgraw.GeneralICMPTransceiver
+	Run(context.Context) <-chan error
+}
+
+type pingTransceiverFactory func(dst net.IPAddr, useUDP bool, udpPort *int) (pingTransceiver, error)
+
 type SimplePinger struct {
 	PingRequest   *SimplePingRequest
 	IPInfoAdapter pkgipinfo.GeneralIPInfoAdapter
@@ -53,6 +60,22 @@ type SimplePinger struct {
 	RateLimiter   pkgratelimit.RateLimiter
 	CommonLabels  *prometheus.Labels
 	CounterStore  *pkgmyprom.CounterStore
+
+	newTransceiver pingTransceiverFactory
+}
+
+func (sp *SimplePinger) transceiverFor(dst net.IPAddr, useUDP bool, udpPort *int) (pingTransceiver, error) {
+	if sp.newTransceiver != nil {
+		return sp.newTransceiver(dst, useUDP, udpPort)
+	}
+	if dst.IP.To4() != nil {
+		return pkgraw.NewICMP4Transceiver(pkgraw.ICMP4TransceiverConfig{
+			UDPBasePort: udpPort, UseUDP: useUDP, OnSent: sp.OnSent, OnReceived: sp.OnReceived,
+		})
+	}
+	return pkgraw.NewICMP6Transceiver(pkgraw.ICMP6TransceiverConfig{
+		UseUDP: useUDP, UDPBasePort: udpPort, OnSent: sp.OnSent, OnReceived: sp.OnReceived,
+	})
 }
 
 func (sp *SimplePinger) Ping(ctx context.Context) <-chan PingEvent {
@@ -129,35 +152,12 @@ func (sp *SimplePinger) Ping(ctx context.Context) <-chan PingEvent {
 				useUDP := sp.PingRequest.L4PacketType != nil && *sp.PingRequest.L4PacketType == "udp"
 				udpPort := sp.PingRequest.UDPDstPort
 
-				var transceiver pkgraw.GeneralICMPTransceiver
-				var transceiverErrCh <-chan error
-				if dst.IP.To4() != nil {
-					icmp4tr, err := pkgraw.NewICMP4Transceiver(pkgraw.ICMP4TransceiverConfig{
-						UDPBasePort: udpPort,
-						UseUDP:      useUDP,
-						OnSent:      sp.OnSent,
-						OnReceived:  sp.OnReceived,
-					})
-					if err != nil {
-						emitError(fmt.Errorf("failed to create ICMP4 transceiver: %w", err))
-						return
-					}
-					transceiverErrCh = icmp4tr.Run(ctx)
-					transceiver = icmp4tr
-				} else {
-					icmp6tr, err := pkgraw.NewICMP6Transceiver(pkgraw.ICMP6TransceiverConfig{
-						UseUDP:      useUDP,
-						UDPBasePort: udpPort,
-						OnSent:      sp.OnSent,
-						OnReceived:  sp.OnReceived,
-					})
-					if err != nil {
-						emitError(fmt.Errorf("failed to create ICMP6 transceiver: %w", err))
-						return
-					}
-					transceiverErrCh = icmp6tr.Run(ctx)
-					transceiver = icmp6tr
+				transceiver, err := sp.transceiverFor(dst, useUDP, udpPort)
+				if err != nil {
+					emitError(fmt.Errorf("failed to create ICMP transceiver: %w", err))
+					return
 				}
+				transceiverErrCh := transceiver.Run(ctx)
 
 				payloadLen := 0
 				if pingRequest.RandomPayloadSize != nil && *pingRequest.RandomPayloadSize > 0 {
@@ -293,12 +293,15 @@ func (sp *SimplePinger) Ping(ctx context.Context) <-chan PingEvent {
 				go func() {
 					log.Printf("ICMPSending goroutine for %s is started", dst.String())
 					defer log.Printf("ICMPSending goroutine for %s is exitting", dst.String())
+					defer func() {
+						_ = transceiver.Close()
+						_ = tracker.ForgetAllAndClose()
+					}()
 
 					for {
 						select {
 						case <-ctx.Done():
 							log.Printf("In ICMPSending goroutine for %s, got context done", dst.String())
-							transceiver.Close()
 							return
 						case rxPkt, ok := <-outC:
 							if !ok {
@@ -319,8 +322,6 @@ func (sp *SimplePinger) Ping(ctx context.Context) <-chan PingEvent {
 
 						case err := <-transceiverErrCh:
 							log.Printf("In ICMPSending goroutine for %s, got transceiver error: %v", dst.String(), err)
-							transceiver.Close()
-							tracker.ForgetAllAndClose()
 							return
 						case ctrlSignal, ok := <-ctrlSignals:
 							if !ok {
@@ -344,9 +345,20 @@ func (sp *SimplePinger) Ping(ctx context.Context) <-chan PingEvent {
 								log.Printf("In ICMPSending goroutine for %s, failed to mark sent: %v", dst.String(), err)
 								return
 							}
-							inC <- req
-
-							counterStore.LogPktSent(commonLabels)
+							select {
+							case inC <- req:
+								counterStore.LogPktSent(commonLabels)
+							case <-ctx.Done():
+								return
+							case rxErr, ok := <-errC:
+								if ok && rxErr != nil {
+									log.Printf("In ICMPSending goroutine for %s, got transceiver error while sending: %v", dst.String(), rxErr)
+								}
+								return
+							case err := <-transceiverErrCh:
+								log.Printf("In ICMPSending goroutine for %s, got transceiver error while sending: %v", dst.String(), err)
+								return
+							}
 						}
 					}
 				}()
