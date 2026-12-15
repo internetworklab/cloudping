@@ -2,7 +2,6 @@ package handler
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -12,10 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/internetworklab/cloudping/pkg/backhaul"
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
 	pkgpinger "github.com/internetworklab/cloudping/pkg/pinger"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
-	quicHttp3 "github.com/quic-go/quic-go/http3"
 )
 
 type OutOfRespondRangePolicy string
@@ -27,7 +26,6 @@ const (
 
 type PingTaskHandler struct {
 	ConnRegistry            *pkgnodereg.ConnRegistry
-	ClientTLSConfig         *tls.Config
 	Resolver                *net.Resolver
 	OutOfRespondRangePolicy OutOfRespondRangePolicy
 	MinPktInterval          *time.Duration
@@ -36,34 +34,37 @@ type PingTaskHandler struct {
 	HTTPResponseBodyClamp   *int
 }
 
-const (
-	defaultRemotePingerPath = "/simpleping"
-)
-
-func GetConnWithCapability(connRegistry *pkgnodereg.ConnRegistry, from string, capability string) *pkgnodereg.ConnRegistryData {
+func GetConnWithCapabilityForSubject(connRegistry *pkgnodereg.ConnRegistry, from string, capability string, subject string) *pkgnodereg.ConnRegistryData {
 	if connRegistry == nil {
 		return nil
 	}
-
-	regData, err := connRegistry.SearchByAttributes(pkgnodereg.ConnectionAttributes{
-		capability:                      "true",
-		pkgnodereg.AttributeKeyNodeName: from,
-	})
+	regData, err := connRegistry.SearchByAttributesForSubject(pkgnodereg.ConnectionAttributes{
+		capability: "true", pkgnodereg.AttributeKeyNodeName: from,
+		pkgnodereg.AttributeKeyBackhaulProtocol: backhaul.ProtocolVersion,
+	}, subject)
 	if err != nil {
 		log.Printf("Failed to search by attributes: %v", err)
 		return nil
 	}
-
-	if regData == nil {
-		// didn't found
+	if regData == nil || regData.Backhaul == nil || !regData.Backhaul.Connected() {
 		return nil
 	}
-
-	return regData.Clone()
+	return regData
 }
 
-func getConnWithCapability(connRegistry *pkgnodereg.ConnRegistry, from string, capability string) *pkgnodereg.ConnRegistryData {
-	return GetConnWithCapability(connRegistry, from, capability)
+func GetConnWithCapability(connRegistry *pkgnodereg.ConnRegistry, from string, capability string) *pkgnodereg.ConnRegistryData {
+	return GetConnWithCapabilityForSubject(connRegistry, from, capability, "")
+}
+
+func getConnWithCapability(connRegistry *pkgnodereg.ConnRegistry, from string, capability string, subject string) *pkgnodereg.ConnRegistryData {
+	return GetConnWithCapabilityForSubject(connRegistry, from, capability, subject)
+}
+
+func NewRemotePinger(registration *pkgnodereg.ConnRegistryData, request pkgpinger.SimplePingRequest) (pkgpinger.Pinger, bool) {
+	if registration == nil || registration.Backhaul == nil || !registration.Backhaul.Connected() {
+		return nil, false
+	}
+	return &backhaul.RemotePinger{Peer: registration.Backhaul, Request: request}, true
 }
 
 func tryStripPort(addrport string) string {
@@ -72,37 +73,6 @@ func tryStripPort(addrport string) string {
 		return host
 	}
 	return addrport
-}
-
-func GetTransport(regData *pkgnodereg.ConnRegistryData) (*string, *http.Client) {
-	if regData.QUICConn != nil {
-		tr := &quicHttp3.Transport{}
-		httpClient := &http.Client{
-			Transport: tr.NewRawClientConn(regData.QUICConn),
-		}
-		log.Printf("Using QUIC connection to remote pinger %+v", regData.NodeName)
-		return nil, httpClient
-	}
-
-	remotePingerEndpoint, ok := regData.Attributes[pkgnodereg.AttributeKeyHttpEndpoint]
-	if ok && remotePingerEndpoint != "" {
-		urlObj, err := url.Parse(remotePingerEndpoint)
-		if err != nil {
-			log.Printf("Failed to parse remote pinger endpoint: %v", err)
-			return nil, nil
-		}
-		if urlObj.Path == "" {
-			urlObj.Path = defaultRemotePingerPath
-		}
-		remotePingerEndpoint = urlObj.String()
-		return &remotePingerEndpoint, nil
-	}
-
-	return nil, nil
-}
-
-func getTransport(regData *pkgnodereg.ConnRegistryData) (*string, *http.Client) {
-	return GetTransport(regData)
 }
 
 func CheckRemotePingerPolicy(ctx context.Context, regData *pkgnodereg.ConnRegistryData, target string, resolver *net.Resolver, outOfRangePolicy OutOfRespondRangePolicy) bool {
@@ -250,13 +220,10 @@ func (handler *PingTaskHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	extraRequestHeader := make(map[string]string)
-	extraRequestHeader["X-Forwarded-For"] = pkgutils.GetRemoteAddr(r)
-	extraRequestHeader["X-Real-IP"] = pkgutils.GetRemoteAddr(r)
-
+	subject, _ := ctx.Value(pkgutils.CtxKeySubjectId).(string)
 	pingersFlat := make([]pkgpinger.Pinger, 0)
 	for _, from := range form.From {
-		if dnsProbeable := getConnWithCapability(handler.ConnRegistry, from, pkgnodereg.AttributeKeyDNSProbeCapability); dnsProbeable != nil && form.L7PacketType != nil && *form.L7PacketType == pkgpinger.L7ProtoDNS {
+		if dnsProbeable := getConnWithCapability(handler.ConnRegistry, from, pkgnodereg.AttributeKeyDNSProbeCapability, subject); dnsProbeable != nil && form.L7PacketType != nil && *form.L7PacketType == pkgpinger.L7ProtoDNS {
 			for _, dnsTarget := range form.DNSTargets {
 				corrId := dnsTarget.CorrelationID
 				if corrId == "" {
@@ -273,23 +240,10 @@ func (handler *PingTaskHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 					continue
 				}
 
-				remotePingerEndpoint, quicClient := getTransport(dnsProbeable)
-				if remotePingerEndpoint == nil && quicClient == nil {
-					json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Errorf("failed to check remote pinger policy for dns target: %v", err).Error()})
+				remotePinger, usable := NewRemotePinger(dnsProbeable, *form.DeriveAsDNSProbeRequest(from, dnsTarget))
+				if !usable {
+					json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: "agent backhaul is unavailable"})
 					continue
-				}
-
-				sp := &pkgpinger.SimpleRemotePinger{
-					Request:            *form.DeriveAsDNSProbeRequest(from, dnsTarget),
-					ClientTLSConfig:    handler.ClientTLSConfig,
-					ExtraRequestHeader: extraRequestHeader,
-					QUICClient:         quicClient,
-					NodeName:           from,
-				}
-				var remotePinger pkgpinger.Pinger = sp
-				if remotePingerEndpoint != nil {
-					log.Printf("Sending dns probe to remote pinger %s via http endpoint %+v", from, remotePingerEndpoint)
-					sp.Endpoint = *remotePingerEndpoint
 				}
 
 				if _, ok := pingers[from]; !ok {
@@ -297,7 +251,7 @@ func (handler *PingTaskHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 				}
 				pingers[from][corrId] = remotePinger
 			}
-		} else if httpProbeable := getConnWithCapability(handler.ConnRegistry, from, pkgnodereg.AttributeKeyHTTPProbeCapability); httpProbeable != nil && form.L7PacketType != nil && *form.L7PacketType == pkgpinger.L7ProtoHTTP {
+		} else if httpProbeable := getConnWithCapability(handler.ConnRegistry, from, pkgnodereg.AttributeKeyHTTPProbeCapability, subject); httpProbeable != nil && form.L7PacketType != nil && *form.L7PacketType == pkgpinger.L7ProtoHTTP {
 			for _, tgt := range form.HTTPTargets {
 				urlObj, err := url.Parse(tgt.URL)
 				if err != nil {
@@ -312,55 +266,27 @@ func (handler *PingTaskHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 
 			}
 
-			remotePingerEndpoint, quicClient := getTransport(httpProbeable)
-			if remotePingerEndpoint == nil && quicClient == nil {
-				json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Errorf("failed to check remote pinger policy for dns target: %v", err).Error()})
+			remotePinger, usable := NewRemotePinger(httpProbeable, *form.DeriveAdHTTPProbeRequest(from, handler.HTTPResponseBodyClamp))
+			if !usable {
+				json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: "agent backhaul is unavailable"})
 				continue
-			}
-
-			sp := &pkgpinger.SimpleRemotePinger{
-				Request:            *form.DeriveAdHTTPProbeRequest(from, handler.HTTPResponseBodyClamp),
-				ClientTLSConfig:    handler.ClientTLSConfig,
-				ExtraRequestHeader: extraRequestHeader,
-				QUICClient:         quicClient,
-				NodeName:           from,
-			}
-			var remotePinger pkgpinger.Pinger = sp
-			if remotePingerEndpoint != nil {
-				log.Printf("Sending http probe to remote pinger %s via http endpoint %+v", from, remotePingerEndpoint)
-				sp.Endpoint = *remotePingerEndpoint
 			}
 
 			pingersFlat = append(pingersFlat, WithMetadata(remotePinger, map[string]string{
 				pkgpinger.MetadataKeyFrom: from,
 			}))
-		} else if remotePingable := getConnWithCapability(handler.ConnRegistry, from, pkgnodereg.AttributeKeyPingCapability); remotePingable != nil {
+		} else if remotePingable := getConnWithCapability(handler.ConnRegistry, from, pkgnodereg.AttributeKeyPingCapability, subject); remotePingable != nil {
 			for _, target := range form.Targets {
 				if !checkRemotePingerPolicy(ctx, remotePingable, target, handler.Resolver, handler.OutOfRespondRangePolicy) {
 					json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Errorf("failed to check remote pinger policy for ping target: %v", err).Error()})
 					continue
 				}
 
-				remotePingerEndpoint, quicClient := getTransport(remotePingable)
-				if remotePingerEndpoint == nil && quicClient == nil {
-					json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Errorf("failed to check remote pinger policy for ping target: %v", err).Error()})
+				remotePinger, usable := NewRemotePinger(remotePingable, *form.DeriveAsPingRequest(from, target))
+				if !usable {
+					json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: "agent backhaul is unavailable"})
 					continue
 				}
-
-				sp := &pkgpinger.SimpleRemotePinger{
-					Request:            *form.DeriveAsPingRequest(from, target),
-					ClientTLSConfig:    handler.ClientTLSConfig,
-					ExtraRequestHeader: extraRequestHeader,
-					QUICClient:         quicClient,
-					NodeName:           from,
-				}
-
-				if remotePingerEndpoint != nil {
-					log.Printf("Sending ping to remote pinger %s via http endpoint %+v", from, remotePingerEndpoint)
-					sp.Endpoint = *remotePingerEndpoint
-				}
-
-				var remotePinger pkgpinger.Pinger = sp
 				if _, ok := pingers[from]; !ok {
 					pingers[from] = make(map[string]pkgpinger.Pinger, 0)
 				}
@@ -387,15 +313,15 @@ func (handler *PingTaskHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	// Start multiple pings in parallel, and stream events as line-delimited JSON
 	encoder := json.NewEncoder(w)
 	for ev := range pkgpinger.StartMultiplePings(ctx, pingersFlat) {
-		if err := ev.Err; err != nil {
-			log.Printf("Error from upstream: %s", *err)
+		if ev.Err != nil {
+			log.Printf("Agent reported a probe error")
 		}
 		if err := ev.Error; err != nil {
 			evStr := err.Error()
 			if ev.Err == nil {
 				ev.Err = &evStr
 			}
-			log.Printf("Error from upstream: %s", err.Error())
+			log.Printf("Agent probe stream failed")
 		}
 		if err := encoder.Encode(ev); err != nil {
 			log.Printf("Failed to encode event: %v", err)

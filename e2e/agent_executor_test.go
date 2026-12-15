@@ -3,13 +3,11 @@ package e2e
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/internetworklab/cloudping/pkg/backhaul"
 	pkgcli "github.com/internetworklab/cloudping/pkg/cli"
 	"github.com/internetworklab/cloudping/pkg/nodereg"
 	"github.com/internetworklab/cloudping/pkg/pinger"
@@ -19,54 +17,78 @@ import (
 	"github.com/internetworklab/cloudping/pkg/taskclient"
 )
 
-func writeAgentTrackerEvent(t *testing.T, w http.ResponseWriter, seq, ttl int, lastHop bool) {
-	t.Helper()
+func agentTrackerEvent(seq, ttl int, lastHop bool) pinger.PingEvent {
 	now := time.Now().UTC()
 	entry := raw.ICMPTrackerEntry{
 		Seq: seq, TTL: ttl, SentAt: now, RTTNanoSecs: []int64{int64(seq) * 1000000}, ReceivedAt: []time.Time{now},
 		Raw: []raw.ICMPReceiveReply{{Peer: "192.0.2.10", PeerRDNS: []string{"agent-e2e.example"}, TTL: 54, Size: 64, LastHop: lastHop, ReceivedAt: now}},
 	}
-	if err := json.NewEncoder(w).Encode(pinger.PingEvent{Data: entry}); err != nil {
-		t.Errorf("encode mock agent event: %v", err)
-	}
+	return pinger.PingEvent{Data: entry}
+}
+
+type backhaulRunnerFunc func(ctx context.Context, request *pinger.SimplePingRequest) <-chan pinger.PingEvent
+
+func (function backhaulRunnerFunc) Probe(ctx context.Context, request *pinger.SimplePingRequest) <-chan pinger.PingEvent {
+	return function(ctx, request)
 }
 
 func TestProductionAgentExecutorWithMongoAndCLI(t *testing.T) {
 	registry := nodereg.NewConnRegistry(safemap.NewSafeMap())
 	var pingRequests, routeRequests atomic.Int32
-	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		if r.URL.Query().Get("ttl") == "64" {
+	runner := backhaulRunnerFunc(func(ctx context.Context, request *pinger.SimplePingRequest) <-chan pinger.PingEvent {
+		output := make(chan pinger.PingEvent, 2)
+		if request.TTL.String() == "64" {
 			pingRequests.Add(1)
-			if r.URL.Query().Get("count") != "2" || r.URL.Query().Get("from") != "agent-e2e" {
-				t.Errorf("Ping agent query = %s", r.URL.RawQuery)
+			if *request.TotalPkts != 2 || request.From[0] != "agent-e2e" {
+				t.Errorf("Ping agent request = %+v", request)
 			}
-			writeAgentTrackerEvent(t, w, 1, 64, true)
-			writeAgentTrackerEvent(t, w, 2, 64, true)
-			return
+			output <- agentTrackerEvent(1, 64, true)
+			output <- agentTrackerEvent(2, 64, true)
+		} else {
+			routeRequests.Add(1)
+			if request.TTL.String() != "auto(1)" || *request.TotalPkts != 3 {
+				t.Errorf("route agent request = %+v", request)
+			}
+			output <- agentTrackerEvent(1, 1, false)
+			output <- agentTrackerEvent(2, 2, true)
 		}
-		routeRequests.Add(1)
-		if r.URL.Query().Get("ttl") != "auto(1)" || r.URL.Query().Get("count") != "3" {
-			t.Errorf("route agent query = %s", r.URL.RawQuery)
-		}
-		writeAgentTrackerEvent(t, w, 1, 1, false)
-		writeAgentTrackerEvent(t, w, 2, 2, true)
-	}))
+		close(output)
+		return output
+	})
+	config := backhaul.Config{WebRTCAPI: loopbackWebRTCAPI(), SignalingTimeout: 5 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	agent, offer, err := backhaul.NewAgent(ctx, config, "agent-e2e", runner)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer agent.Close()
-	registry.OpenConnection("agent-e2e", nil)
+	peer, answer, err := backhaul.NewHub(config).Answer(ctx, *offer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.AcceptAnswer(*answer); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	registry.OpenConnection("agent-e2e")
 	if err := registry.Register("agent-e2e", nodereg.RegisterPayload{NodeName: "agent-e2e"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := registry.SetAttributes("agent-e2e", &nodereg.AttributesAnnouncementPayload{Attributes: nodereg.ConnectionAttributes{
 		nodereg.AttributeKeyNodeName: "agent-e2e", nodereg.AttributeKeyPingCapability: "true",
-		nodereg.AttributeKeyHttpEndpoint: agent.URL, nodereg.AttributeKeyLivenessCheck: "true",
+		nodereg.AttributeKeyBackhaulProtocol: backhaul.ProtocolVersion, nodereg.AttributeKeyLivenessCheck: "true",
 	}}); err != nil {
 		t.Fatal(err)
 	}
+	if err := registry.AttachBackhaul("agent-e2e", peer); err != nil {
+		t.Fatal(err)
+	}
+	defer registry.CloseConnection("agent-e2e")
 	environment := newTestEnvironmentWithOptions(t, testEnvironmentOptions{agentRegistry: registry})
 	client := newTaskCLIClient(t, environment, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	var sources bytes.Buffer
 	if err := (&pkgcli.SourcesListCmd{}).RunWithClient(ctx, client, &sources); err != nil {
 		t.Fatal(err)
@@ -111,7 +133,7 @@ func TestProductionAgentExecutorWithMongoAndCLI(t *testing.T) {
 		}
 		for _, event := range events.Items {
 			if event.AgentEventID != nil {
-				t.Fatalf("legacy adapter fabricated agent_event_id: %+v", event)
+				t.Fatalf("adapter fabricated agent_event_id: %+v", event)
 			}
 		}
 		if stored.Kind == task.KindTraceroute {

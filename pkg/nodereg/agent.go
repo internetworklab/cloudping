@@ -9,14 +9,15 @@ import (
 	"log"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/internetworklab/cloudping/pkg/backhaul"
 	pkgsafemap "github.com/internetworklab/cloudping/pkg/safemap"
 	quicGo "github.com/quic-go/quic-go"
-	quicHttp3 "github.com/quic-go/quic-go/http3"
 )
 
 const (
@@ -24,8 +25,7 @@ const (
 	AttributeKeyPingCapability      = "CapabilityPing"
 	AttributeKeyDNSProbeCapability  = "CapabilityDNSProbe"
 	AttributeKeyHTTPProbeCapability = "CapabilityHTTPProbe"
-	AttributeKeySupportQUICTunnel   = "SupportQUICTunnel"
-	AttributeKeyHttpEndpoint        = "HttpEndpoint"
+	AttributeKeyBackhaulProtocol    = "BackhaulProtocol"
 	AttributeKeyRespondRange        = "RespondRange"
 	AttributeKeyExactLocation       = "ExactLocation"
 	AttributeKeyCountryCode         = "CountryCode"
@@ -42,8 +42,9 @@ const (
 	AttributeKeyLivenessCheck       = "LivenessCheck"
 )
 
+// NodeRegistrationAgent owns an outbound control connection. It never starts
+// an HTTP server; business probes use the WebRTC Agent created for each attempt.
 type NodeRegistrationAgent struct {
-	HTTPMuxer         http.Handler
 	ClientCert        string
 	ClientCertKey     string
 	ServerAddress     string
@@ -52,303 +53,266 @@ type NodeRegistrationAgent struct {
 	CorrelationID     *string
 	SeqID             *uint64
 	TickInterval      time.Duration
-	intialized        bool
 	NodeAttributes    ConnectionAttributes
 	LogEchoReplies    bool
 	ServerName        string
 	CustomCertPool    *x509.CertPool
 	UseQUIC           bool
 	Token             *string
+	Ephemeral         bool
+	ProbeRunner       backhaul.ProbeRunner
+	BackhaulConfig    backhaul.Config
 
-	wsConn     *websocket.Conn
-	quicConn   *quicGo.Conn
-	quicStream *quicGo.Stream
+	initialized bool
+	wsConn      *websocket.Conn
+	quicConn    *quicGo.Conn
+	quicStream  *quicGo.Stream
+	quicDecoder *json.Decoder
+	sendMu      sync.Mutex
+	stateMu     sync.Mutex
+	ready       chan struct{}
 }
 
 func (agent *NodeRegistrationAgent) Init() error {
 	if agent.ServerAddress == "" && agent.QUICServerAddress == "" {
 		return fmt.Errorf("either server address or QUIC server address is required")
 	}
-
 	if agent.NodeName == "" {
 		return fmt.Errorf("node name is required")
 	}
-
+	if agent.ProbeRunner == nil {
+		return fmt.Errorf("probe runner is required")
+	}
 	if agent.CorrelationID == nil {
-		corrId := uuid.New().String()
-		agent.CorrelationID = &corrId
-		log.Printf("Using default correlation ID: %s", corrId)
+		correlationID := uuid.NewString()
+		agent.CorrelationID = &correlationID
 	}
-
 	if agent.SeqID == nil {
-		seqId := uint64(0)
-		agent.SeqID = &seqId
-		log.Printf("Will start at sequence ID: %d", seqId)
+		sequenceID := uint64(0)
+		agent.SeqID = &sequenceID
 	}
-
-	log.Printf("Agent will use tick interval: %s", agent.TickInterval.String())
-
-	agent.intialized = true
+	if agent.TickInterval <= 0 {
+		agent.TickInterval = 5 * time.Second
+	}
+	agent.UseQUIC = agent.QUICServerAddress != ""
+	agent.initialized = true
 	return nil
 }
 
-func (agent *NodeRegistrationAgent) runReceiver() error {
-	for {
-		payload, err := agent.recvMsgPayload()
-		if err != nil {
-			return fmt.Errorf("failed to receive message from remote: %v", err)
-		}
-
-		if payload != nil && payload.Echo != nil &&
-			payload.Echo.CorrelationID == *agent.CorrelationID &&
-			payload.Echo.Direction == EchoDirectionS2C {
-
-			rtt, onTrip, backTrip := payload.Echo.CalculateDelays(time.Now())
-			if agent.LogEchoReplies {
-				log.Printf("Received echo reply: Seq: %d, RTT: %d ms, On-trip: %d ms, Back-trip: %d ms", payload.Echo.SeqID, rtt.Milliseconds(), onTrip.Milliseconds(), backTrip.Milliseconds())
-			}
-		}
-	}
+// Run starts one control/backhaul attempt. Callers that reconnect should call
+// Run again after the returned error channel completes.
+func (agent *NodeRegistrationAgent) Run(ctx context.Context) chan error {
+	errCh := make(chan error, 1)
+	ready := make(chan struct{})
+	agent.stateMu.Lock()
+	agent.ready = ready
+	agent.stateMu.Unlock()
+	go func() { errCh <- agent.doRun(ctx, ready) }()
+	return errCh
 }
 
-// Connect and start the loop
-func (agent *NodeRegistrationAgent) Run(ctx context.Context) chan error {
-	errCh := make(chan error)
-	go func() {
-		errCh <- agent.doRun(ctx)
-	}()
-	return errCh
+func (agent *NodeRegistrationAgent) WaitReady(ctx context.Context) error {
+	agent.stateMu.Lock()
+	ready := agent.ready
+	agent.stateMu.Unlock()
+	if ready == nil {
+		return fmt.Errorf("agent has not been started")
+	}
+	select {
+	case <-ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (agent *NodeRegistrationAgent) getTLSConfig() (*tls.Config, error) {
 	systemCertPool, err := x509.SystemCertPool()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get system cert pool: %v", err)
+		return nil, fmt.Errorf("failed to get system cert pool: %w", err)
 	}
-
-	tlsConfig := &tls.Config{
-		RootCAs:    systemCertPool,
-		ServerName: agent.ServerName,
-	}
+	tlsConfig := &tls.Config{RootCAs: systemCertPool, ServerName: agent.ServerName}
 	if agent.CustomCertPool != nil {
 		tlsConfig.RootCAs = agent.CustomCertPool
 	}
 	if agent.ClientCert != "" && agent.ClientCertKey != "" {
 		cert, err := tls.LoadX509KeyPair(agent.ClientCert, agent.ClientCertKey)
 		if err != nil {
-			return nil, fmt.Errorf("failed to load client certificate: %v", err)
+			return nil, fmt.Errorf("failed to load client certificate: %w", err)
 		}
-		if tlsConfig.Certificates == nil {
-			tlsConfig.Certificates = make([]tls.Certificate, 0)
-		}
-		tlsConfig.Certificates = append(tlsConfig.Certificates, cert)
+		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
 	return tlsConfig, nil
 }
 
-func (agent *NodeRegistrationAgent) connectWs(tlsConfig *tls.Config) (*websocket.Conn, error) {
-	log.Printf("Agent %s started, connecting to WebSocket server %s", agent.NodeName, agent.ServerAddress)
-	dialer := &websocket.Dialer{
-		Proxy:            http.ProxyFromEnvironment,
-		HandshakeTimeout: 45 * time.Second,
-		TLSClientConfig:  tlsConfig,
+func (agent *NodeRegistrationAgent) connectWs(ctx context.Context, tlsConfig *tls.Config) (*websocket.Conn, error) {
+	dialer := &websocket.Dialer{Proxy: http.ProxyFromEnvironment, HandshakeTimeout: 45 * time.Second, TLSClientConfig: tlsConfig}
+	headers := make(http.Header)
+	if agent.Token != nil && *agent.Token != "" {
+		headers.Set("Authorization", "Bearer "+*agent.Token)
 	}
-
-	c, _, err := dialer.Dial(agent.ServerAddress, nil)
+	connection, _, err := dialer.DialContext(ctx, agent.ServerAddress, headers)
 	if err != nil {
-		return nil, fmt.Errorf("failed to dial %s: %v", agent.ServerAddress, err)
+		return nil, fmt.Errorf("failed to dial hub WebSocket: %w", err)
 	}
-
-	log.Printf("Connected to WebSocket server %s: remote address: %s", agent.ServerAddress, c.RemoteAddr())
-	return c, nil
+	return connection, nil
 }
 
 func (agent *NodeRegistrationAgent) getRegisterPayload() MessagePayload {
-	registerPayload := RegisterPayload{
-		NodeName: agent.NodeName,
-		Token:    agent.Token,
-	}
-	registerMsg := MessagePayload{
-		Register: &registerPayload,
-	}
+	registerPayload := RegisterPayload{NodeName: agent.NodeName, Token: agent.Token, Ephemeral: agent.Ephemeral}
+	message := MessagePayload{Register: &registerPayload}
 	if agent.NodeAttributes != nil {
-		registerMsg.AttributesAnnouncement = &AttributesAnnouncementPayload{
-			Attributes: agent.NodeAttributes,
-		}
+		message.AttributesAnnouncement = &AttributesAnnouncementPayload{Attributes: agent.NodeAttributes}
 	}
-	return registerMsg
+	return message
 }
 
 func (agent *NodeRegistrationAgent) getTickMsg() (MessagePayload, uint64) {
-	msg := MessagePayload{
-		Echo: &EchoPayload{
-			Direction:     EchoDirectionC2S,
-			CorrelationID: *agent.CorrelationID,
-			Timestamp:     uint64(time.Now().UnixMilli()),
-			SeqID:         *agent.SeqID,
-		},
-	}
-	nextSeq := *agent.SeqID + 1
-	return msg, nextSeq
+	message := MessagePayload{Echo: &EchoPayload{
+		Direction: EchoDirectionC2S, CorrelationID: *agent.CorrelationID,
+		Timestamp: uint64(time.Now().UnixMilli()), SeqID: *agent.SeqID,
+	}}
+	return message, *agent.SeqID + 1
 }
 
-func (agent *NodeRegistrationAgent) doRun(ctx context.Context) error {
-	if !agent.intialized {
+func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct{}) error {
+	if !agent.initialized {
 		return fmt.Errorf("agent not initialized")
 	}
-
-	errCh := make(chan error)
-
-	go func() {
-		registerMsg := agent.getRegisterPayload()
-
-		defer close(errCh)
-
-		tlsConfig, err := agent.getTLSConfig()
+	tlsConfig, err := agent.getTLSConfig()
+	if err != nil {
+		return err
+	}
+	if agent.UseQUIC {
+		if !slices.Contains(tlsConfig.NextProtos, "h3") {
+			tlsConfig.NextProtos = append(tlsConfig.NextProtos, "h3")
+		}
+		connection, err := quicGo.DialAddr(ctx, agent.QUICServerAddress, tlsConfig, nil)
 		if err != nil {
-			errCh <- fmt.Errorf("failed to get TLS config: %v", err)
+			return fmt.Errorf("failed to dial hub QUIC: %w", err)
+		}
+		agent.quicConn = connection
+		defer connection.CloseWithError(quicGo.ApplicationErrorCode(quicGo.NoError), "agent closed")
+		stream, err := connection.OpenStreamSync(ctx)
+		if err != nil {
+			return fmt.Errorf("open hub control stream: %w", err)
+		}
+		agent.quicStream = stream
+		agent.quicDecoder = json.NewDecoder(stream)
+		defer stream.Close()
+	} else {
+		connection, err := agent.connectWs(ctx, tlsConfig)
+		if err != nil {
+			return err
+		}
+		agent.wsConn = connection
+		defer connection.Close()
+	}
+
+	register := agent.getRegisterPayload()
+	if err := agent.sendMsgPayload(&register); err != nil {
+		return fmt.Errorf("send agent registration: %w", err)
+	}
+	dataPlane, offer, err := backhaul.NewAgent(ctx, agent.BackhaulConfig, agent.NodeName, agent.ProbeRunner)
+	if err != nil {
+		return err
+	}
+	defer dataPlane.Close()
+	if err := agent.sendMsgPayload(&MessagePayload{BackhaulOffer: offer}); err != nil {
+		return fmt.Errorf("send backhaul offer: %w", err)
+	}
+
+	receiverExit := make(chan error, 1)
+	go func() { receiverExit <- agent.runReceiver(dataPlane) }()
+	dataPlaneExit := make(chan error, 2)
+	go func() {
+		if err := dataPlane.WaitReady(ctx); err != nil {
+			dataPlaneExit <- err
 			return
 		}
-
-		if agent.UseQUIC {
-			if !slices.Contains(tlsConfig.NextProtos, "h3") {
-				if tlsConfig.NextProtos == nil {
-					tlsConfig.NextProtos = make([]string, 0)
-				}
-				tlsConfig.NextProtos = append(tlsConfig.NextProtos, "h3")
-			}
-
-			log.Printf("Dialing QUIC address %s", agent.QUICServerAddress)
-			quicConn, err := quicGo.DialAddr(ctx, agent.QUICServerAddress, tlsConfig, nil)
-			if err != nil {
-				errCh <- fmt.Errorf("failed to dial QUIC address %s: %v", agent.QUICServerAddress, err)
-				return
-			}
-			agent.quicConn = quicConn
-			quicRAddr := quicConn.RemoteAddr()
-			log.Printf("Dialed QUIC address: %s,", quicRAddr)
-
-			stream, err := agent.quicConn.OpenStreamSync(ctx)
-			if err != nil {
-				errCh <- fmt.Errorf("failed to open QUIC stream for %s: %v", quicRAddr, err)
-				return
-			}
-			agent.quicStream = stream
-
-			server := &quicHttp3.Server{
-				Handler: agent.HTTPMuxer,
-			}
-			rawServerConn, err := server.NewRawServerConn(agent.quicConn)
-			if err != nil {
-				log.Printf("failed to create raw server connection from quic %s: %v", quicRAddr, err)
-				return
-			}
-			log.Printf("Created raw server connection from quic %s", quicRAddr)
-
-			go func() {
-				defer log.Printf("QUIC proxy is exitting")
-				for {
-					stream, err := agent.quicConn.AcceptStream(ctx)
-					if err != nil {
-						log.Printf("failed to accept QUIC stream from conn %s: %v", quicRAddr, err)
-						return
-					}
-					log.Printf("Accepted QUIC stream %d from conn %s", stream.StreamID(), quicRAddr)
-					go func(stream *quicGo.Stream) {
-						defer stream.Close()
-						defer log.Printf("QUIC stream %d of conn %s exitting", stream.StreamID(), quicRAddr)
-
-						log.Printf("Handling request stream %d of conn %s", stream.StreamID(), quicRAddr)
-						rawServerConn.HandleRequestStream(stream)
-					}(stream)
-				}
-			}()
-		} else {
-			c, err := agent.connectWs(tlsConfig)
-			if err != nil {
-				errCh <- fmt.Errorf("failed to connect to WS: %v", err)
-				return
-			}
-			agent.wsConn = c
-		}
-
-		receiverExit := make(chan error)
-		go func() {
-			receiverExit <- agent.runReceiver()
-		}()
-
-		ticker := time.NewTicker(agent.TickInterval)
-		defer ticker.Stop()
-
-		log.Printf("Sending register message")
-		if err := agent.sendMsgPayload(&registerMsg); err != nil {
-			errCh <- fmt.Errorf("failed to send register message: %v", err)
-			return
-		}
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case receiverErr := <-receiverExit:
-				var err error
-				if receiverErr != nil {
-					err = fmt.Errorf("receiver exited with error: %v", receiverErr)
-				}
-				errCh <- err
-				return
-			case <-ticker.C:
-				var msg MessagePayload
-				msg, *agent.SeqID = agent.getTickMsg()
-				if err := agent.sendMsgPayload(&msg); err != nil {
-					errCh <- fmt.Errorf("failed to send echo message: %v", err)
-					return
-				}
-			}
-		}
+		close(ready)
+		<-dataPlane.Done()
+		dataPlaneExit <- fmt.Errorf("backhaul DataChannel closed")
 	}()
 
-	return <-errCh
+	ticker := time.NewTicker(agent.TickInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-receiverExit:
+			if err == nil {
+				return fmt.Errorf("control receiver closed")
+			}
+			return err
+		case err := <-dataPlaneExit:
+			return err
+		case <-ticker.C:
+			message, next := agent.getTickMsg()
+			*agent.SeqID = next
+			if err := agent.sendMsgPayload(&message); err != nil {
+				return fmt.Errorf("send control heartbeat: %w", err)
+			}
+		}
+	}
+}
+
+func (agent *NodeRegistrationAgent) runReceiver(dataPlane *backhaul.Agent) error {
+	for {
+		payload, err := agent.recvMsgPayload()
+		if err != nil {
+			return err
+		}
+		if payload.Echo != nil && payload.Echo.Direction == EchoDirectionS2C && payload.Echo.CorrelationID == *agent.CorrelationID {
+			rtt, onTrip, backTrip := payload.Echo.CalculateDelays(time.Now())
+			if agent.LogEchoReplies {
+				log.Printf("Received echo reply: Seq: %d, RTT: %d ms, On-trip: %d ms, Back-trip: %d ms", payload.Echo.SeqID, rtt.Milliseconds(), onTrip.Milliseconds(), backTrip.Milliseconds())
+			}
+		}
+		if payload.BackhaulAnswer != nil {
+			if err := dataPlane.AcceptAnswer(*payload.BackhaulAnswer); err != nil {
+				return err
+			}
+		}
+		if payload.BackhaulError != nil {
+			return fmt.Errorf("hub rejected backhaul session: %s", payload.BackhaulError.Code)
+		}
+	}
 }
 
 func (agent *NodeRegistrationAgent) sendMsgPayload(payload *MessagePayload) error {
+	agent.sendMu.Lock()
+	defer agent.sendMu.Unlock()
 	if agent.UseQUIC {
 		if agent.quicStream == nil {
-			panic("quic stream shouldn't be nil when using QUIC")
+			return fmt.Errorf("QUIC control stream is not open")
 		}
 		return json.NewEncoder(agent.quicStream).Encode(payload)
 	}
-
 	if agent.wsConn == nil {
-		panic("ws conn shouldn't be nil when using WebSocket")
+		return fmt.Errorf("WebSocket control connection is not open")
 	}
-
 	return agent.wsConn.WriteJSON(payload)
 }
 
 func (agent *NodeRegistrationAgent) recvMsgPayload() (*MessagePayload, error) {
 	var payload MessagePayload
 	if agent.UseQUIC {
-		if agent.quicStream == nil {
-			panic("quic stream shouldn't be nil when using QUIC")
+		if agent.quicDecoder == nil {
+			return nil, fmt.Errorf("QUIC control decoder is not initialized")
 		}
-
-		err := json.NewDecoder(agent.quicStream).Decode(&payload)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read or decode message from QUIC stream: %v", err)
+		if err := agent.quicDecoder.Decode(&payload); err != nil {
+			return nil, fmt.Errorf("read QUIC control message: %w", err)
 		}
 		return &payload, nil
 	}
-
 	if agent.wsConn == nil {
-		panic("ws conn shouldn't be nil when using WebSocket")
+		return nil, fmt.Errorf("WebSocket control connection is not open")
 	}
-
-	err := agent.wsConn.ReadJSON(&payload)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read or decode message from WebSocket: %v", err)
+	if err := agent.wsConn.ReadJSON(&payload); err != nil {
+		return nil, fmt.Errorf("read WebSocket control message: %w", err)
 	}
-
 	return &payload, nil
 }
 
@@ -356,11 +320,15 @@ type MessagePayload struct {
 	Register               *RegisterPayload               `json:"register,omitempty"`
 	Echo                   *EchoPayload                   `json:"echo,omitempty"`
 	AttributesAnnouncement *AttributesAnnouncementPayload `json:"attributes_announcement,omitempty"`
+	BackhaulOffer          *backhaul.Signal               `json:"backhaul_offer,omitempty"`
+	BackhaulAnswer         *backhaul.Signal               `json:"backhaul_answer,omitempty"`
+	BackhaulError          *backhaul.SignalError          `json:"backhaul_error,omitempty"`
 }
 
 type RegisterPayload struct {
-	NodeName string  `json:"node_name"`
-	Token    *string `json:"token,omitempty"`
+	NodeName  string  `json:"node_name"`
+	Token     *string `json:"token,omitempty"`
+	Ephemeral bool    `json:"ephemeral,omitempty"`
 }
 
 type EchoDirection string
@@ -383,11 +351,10 @@ type AttributesAnnouncementPayload struct {
 	Withdrawals []string             `json:"withdrawals,omitempty"`
 }
 
-func (echopayload *EchoPayload) CalculateDelays(now time.Time) (rtt time.Duration, onTrip time.Duration, backTrip time.Duration) {
-	rtt = now.Sub(time.UnixMilli(int64(echopayload.Timestamp)))
-	onTrip = time.UnixMilli(int64(echopayload.ServerTimestamp)).Sub(time.UnixMilli(int64(echopayload.Timestamp)))
-	backTrip = now.Sub(time.UnixMilli(int64(echopayload.ServerTimestamp)))
-
+func (payload *EchoPayload) CalculateDelays(now time.Time) (rtt time.Duration, onTrip time.Duration, backTrip time.Duration) {
+	rtt = now.Sub(time.UnixMilli(int64(payload.Timestamp)))
+	onTrip = time.UnixMilli(int64(payload.ServerTimestamp)).Sub(time.UnixMilli(int64(payload.Timestamp)))
+	backTrip = now.Sub(time.UnixMilli(int64(payload.ServerTimestamp)))
 	return rtt, onTrip, backTrip
 }
 
@@ -406,204 +373,219 @@ type ConnRegistryData struct {
 	RegisteredAt   *uint64               `json:"registered_at,omitempty"`
 	LastHeartbeat  *uint64               `json:"last_heartbeat,omitempty"`
 	Attributes     ConnectionAttributes  `json:"attributes,omitempty"`
-	QUICConn       *quicGo.Conn          `json:"-"`
 	Claims         *jwt.RegisteredClaims `json:"-"`
 	Authentication AuthenticationType    `json:"authentication"`
+	Backhaul       *backhaul.Peer        `json:"-"`
+	Ephemeral      bool                  `json:"ephemeral,omitempty"`
+	OwnerSubject   string                `json:"-"`
 }
 
-func (regData *ConnRegistryData) Clone() *ConnRegistryData {
-	return cloneConnRegistryData(regData).(*ConnRegistryData)
+func (data *ConnRegistryData) Clone() *ConnRegistryData {
+	if data == nil {
+		return nil
+	}
+	cloned := *data
+	if data.NodeName != nil {
+		name := *data.NodeName
+		cloned.NodeName = &name
+	}
+	if data.RegisteredAt != nil {
+		value := *data.RegisteredAt
+		cloned.RegisteredAt = &value
+	}
+	if data.LastHeartbeat != nil {
+		value := *data.LastHeartbeat
+		cloned.LastHeartbeat = &value
+	}
+	cloned.Attributes = make(ConnectionAttributes, len(data.Attributes))
+	for key, value := range data.Attributes {
+		cloned.Attributes[key] = value
+	}
+	return &cloned
 }
 
-func cloneConnRegistryData(dataany interface{}) interface{} {
-	data, ok := dataany.(*ConnRegistryData)
+func cloneConnRegistryData(value interface{}) interface{} {
+	data, ok := value.(*ConnRegistryData)
 	if !ok {
-		panic(fmt.Errorf("failed to convert dataany to *ConnRegistryData"))
+		panic(fmt.Errorf("failed to convert registry value to *ConnRegistryData"))
 	}
+	return data.Clone()
+}
 
-	bytes, err := json.Marshal(data)
-	if err != nil {
-		log.Printf("Failed to marshal connection registry data: %v", err)
-		panic(err)
-	}
-
-	var cloned *ConnRegistryData
-	err = json.Unmarshal(bytes, &cloned)
-	if err != nil {
-		panic(err)
-	}
-	if data.QUICConn != nil {
-		cloned.QUICConn = data.QUICConn
-	}
-	return cloned
+func (data *ConnRegistryData) VisibleTo(subject string) bool {
+	return data != nil && (!data.Ephemeral || (subject != "" && data.OwnerSubject == subject))
 }
 
 type ConnRegistry struct {
 	datastore pkgsafemap.DataStore
 }
 
-func (cr *ConnRegistry) OpenConnection(key string, quicConn *quicGo.Conn) {
+func (registry *ConnRegistry) OpenConnection(key string) {
 	now := uint64(time.Now().Unix())
-	connRegData := &ConnRegistryData{
-		ConnectedAt: now,
-		Attributes:  make(ConnectionAttributes),
-		QUICConn:    quicConn,
+	registry.datastore.Set(key, &ConnRegistryData{ConnectedAt: now, Attributes: make(ConnectionAttributes)})
+}
+
+func (registry *ConnRegistry) CloseConnection(key string) {
+	var entry *ConnRegistryData
+	_, found := registry.datastore.Get(key, func(value interface{}) error {
+		entry, _ = value.(*ConnRegistryData)
+		return nil
+	})
+	registry.datastore.Delete(key)
+	if found && entry != nil && entry.Backhaul != nil {
+		entry.Backhaul.Close()
 	}
-	cr.datastore.Set(key, connRegData)
 }
 
-func (cr *ConnRegistry) CloseConnection(key string) {
-	cr.datastore.Delete(key)
-}
-
-func (cr *ConnRegistry) Register(key string, payload RegisterPayload, claims *jwt.RegisteredClaims) error {
-	log.Printf("Registering connection from %s, node name: %s", key, payload.NodeName)
-
-	_, found := cr.datastore.Get(key, func(valany interface{}) error {
-		entry := valany.(*ConnRegistryData)
+func (registry *ConnRegistry) Register(key string, payload RegisterPayload, claims *jwt.RegisteredClaims) error {
+	if payload.NodeName == "" {
+		return fmt.Errorf("node name is required")
+	}
+	if payload.Ephemeral && (claims == nil || claims.Subject == "") {
+		return fmt.Errorf("ephemeral agents require an authenticated subject")
+	}
+	_, found := registry.datastore.Get(key, func(value interface{}) error {
+		entry := value.(*ConnRegistryData)
 		now := uint64(time.Now().Unix())
-		if entry == nil {
-			return fmt.Errorf("connection from %s not found in registry", key)
-		}
 		entry.NodeName = &payload.NodeName
 		entry.RegisteredAt = &now
-
+		entry.Ephemeral = payload.Ephemeral
 		if claims != nil {
 			entry.Claims = claims
 			entry.Authentication = AuthenticationTypeJWT
+			entry.OwnerSubject = claims.Subject
 		} else {
 			entry.Authentication = AuthenticationTypeMTLS
 		}
-
 		return nil
 	})
-
 	if !found {
 		return fmt.Errorf("connection from %s not found in registry", key)
 	}
 	return nil
 }
 
-func (cr *ConnRegistry) UpdateHeartbeat(key string) error {
-	_, found := cr.datastore.Get(key, func(valany interface{}) error {
-		entry := valany.(*ConnRegistryData)
+func (registry *ConnRegistry) AttachBackhaul(key string, peer *backhaul.Peer) error {
+	var previous *backhaul.Peer
+	operationErr, found := registry.datastore.Get(key, func(value interface{}) error {
+		entry := value.(*ConnRegistryData)
+		if entry.NodeName == nil {
+			return fmt.Errorf("connection is not registered")
+		}
+		previous = entry.Backhaul
+		entry.Backhaul = peer
+		return nil
+	})
+	if operationErr != nil {
+		return operationErr
+	}
+	if !found {
+		return fmt.Errorf("connection from %s not found in registry", key)
+	}
+	if previous != nil && previous != peer {
+		previous.Close()
+	}
+	return nil
+}
+
+func (registry *ConnRegistry) UpdateHeartbeat(key string) error {
+	_, found := registry.datastore.Get(key, func(value interface{}) error {
+		entry := value.(*ConnRegistryData)
 		now := uint64(time.Now().Unix())
 		entry.LastHeartbeat = &now
-
 		return nil
 	})
-
 	if !found {
 		return fmt.Errorf("connection from %s not found in registry", key)
 	}
 	return nil
 }
 
-func (cr *ConnRegistry) SetAttributes(connkey string, announcement *AttributesAnnouncementPayload) error {
-	_, found := cr.datastore.Get(connkey, func(valany interface{}) error {
-		entry := valany.(*ConnRegistryData)
-		attrs := make(ConnectionAttributes)
-		for k, v := range entry.Attributes {
-			attrs[k] = v
+func (registry *ConnRegistry) SetAttributes(key string, announcement *AttributesAnnouncementPayload) error {
+	_, found := registry.datastore.Get(key, func(value interface{}) error {
+		entry := value.(*ConnRegistryData)
+		attributes := make(ConnectionAttributes)
+		for key, value := range entry.Attributes {
+			attributes[key] = value
 		}
 		for _, withdrawal := range announcement.Withdrawals {
-			delete(attrs, withdrawal)
+			delete(attributes, withdrawal)
 		}
-		for k, v := range announcement.Attributes {
-			attrs[k] = v
+		for key, value := range announcement.Attributes {
+			attributes[key] = value
 		}
-		entry.Attributes = attrs
+		entry.Attributes = attributes
 		return nil
 	})
 	if !found {
-		return fmt.Errorf("connection from %s not found in registry", connkey)
+		return fmt.Errorf("connection from %s not found in registry", key)
 	}
 	return nil
 }
 
 type NodeTesterFunc func(nodeKey string, nodeData *ConnRegistryData) bool
 
-func (cr *ConnRegistry) DumpFunc(tester NodeTesterFunc) map[string]*ConnRegistryData {
-	dummped := cr.datastore.Dump(cloneConnRegistryData)
+func (registry *ConnRegistry) DumpFunc(tester NodeTesterFunc) map[string]*ConnRegistryData {
+	dumped := registry.datastore.Dump(cloneConnRegistryData)
 	result := make(map[string]*ConnRegistryData)
-	for k, v := range dummped {
-		if v == nil {
+	for key, value := range dumped {
+		if value == nil {
 			continue
 		}
-		nodeData := v.(*ConnRegistryData)
-		if tester != nil && !tester(k, nodeData) {
+		data := value.(*ConnRegistryData)
+		if tester != nil && !tester(key, data) {
 			continue
 		}
-		result[k] = nodeData
+		result[key] = data
 	}
 	return result
 }
 
-func IsLiveNode(_ string, nodeData *ConnRegistryData) bool {
-	if nodeData != nil {
-		if attributes := nodeData.Attributes; attributes != nil {
-			if val, hit := attributes[AttributeKeyLivenessCheck]; hit && val == "true" {
-				return true
-			}
-		}
-	}
-	return false
+func IsLiveNode(_ string, data *ConnRegistryData) bool {
+	return data != nil && data.Attributes[AttributeKeyLivenessCheck] == "true" && data.Backhaul != nil && data.Backhaul.Connected()
 }
 
-func (cr *ConnRegistry) DumpLive() map[string]*ConnRegistryData {
-	return cr.DumpFunc(IsLiveNode)
+func (registry *ConnRegistry) DumpLive() map[string]*ConnRegistryData {
+	return registry.DumpFunc(IsLiveNode)
 }
-
-func (cr *ConnRegistry) Dump() map[string]*ConnRegistryData {
-	return cr.DumpFunc(nil)
-}
-
-func (cr *ConnRegistry) Count() int {
-	return cr.datastore.Len()
-}
+func (registry *ConnRegistry) Dump() map[string]*ConnRegistryData { return registry.DumpFunc(nil) }
+func (registry *ConnRegistry) Count() int                         { return registry.datastore.Len() }
 
 func NewConnRegistry(datastore pkgsafemap.DataStore) *ConnRegistry {
-	connReg := &ConnRegistry{
-		datastore: datastore,
-	}
-	return connReg
+	return &ConnRegistry{datastore: datastore}
 }
 
-// If all matches, return true, otherwise return false
-func (regData *ConnRegistryData) TestAgainstAttributes(expected ConnectionAttributes) (allMatch bool) {
-	allMatch = true
-	for k, v := range expected {
-		actual, ok := regData.Attributes[k]
-		if !ok {
-			allMatch = false
-			break
-		}
-		if actual != v {
-			allMatch = false
-			break
+func (data *ConnRegistryData) TestAgainstAttributes(expected ConnectionAttributes) bool {
+	for key, value := range expected {
+		if data.Attributes[key] != value {
+			return false
 		}
 	}
-	return allMatch
+	return true
 }
 
-func (cr *ConnRegistry) SearchByAttributes(expected ConnectionAttributes) (data *ConnRegistryData, err error) {
-	err = cr.datastore.Walk(func(key string, value interface{}) (keepgoing bool, err error) {
+func (registry *ConnRegistry) SearchByAttributesForSubject(expected ConnectionAttributes, subject string) (data *ConnRegistryData, err error) {
+	err = registry.datastore.Walk(func(key string, value interface{}) (bool, error) {
 		entry, ok := value.(*ConnRegistryData)
 		if !ok {
-			return false, fmt.Errorf("failed to convert value to *ConnRegistryData")
+			return false, fmt.Errorf("failed to convert registry value")
 		}
-
-		keepgoing = !entry.TestAgainstAttributes(expected)
-		if !keepgoing {
-			data = cloneConnRegistryData(entry).(*ConnRegistryData)
+		matches := entry.VisibleTo(subject) && entry.TestAgainstAttributes(expected)
+		if matches {
+			data = entry.Clone()
 		}
-
-		return keepgoing, nil
+		return !matches, nil
 	})
-
 	return data, err
 }
 
-func (cr *ConnRegistry) Shutdown(ctx context.Context) error {
-	return nil
+func (registry *ConnRegistry) SearchByAttributes(expected ConnectionAttributes) (*ConnRegistryData, error) {
+	return registry.SearchByAttributesForSubject(expected, "")
+}
+
+func (registry *ConnRegistry) Shutdown(ctx context.Context) error {
+	for key := range registry.Dump() {
+		registry.CloseConnection(key)
+	}
+	return ctx.Err()
 }

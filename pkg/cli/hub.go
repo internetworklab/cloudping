@@ -17,6 +17,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/internetworklab/cloudping/pkg/agentexec"
 	pkgauth "github.com/internetworklab/cloudping/pkg/auth"
+	"github.com/internetworklab/cloudping/pkg/backhaul"
 	pkghandler "github.com/internetworklab/cloudping/pkg/handler"
 	"github.com/internetworklab/cloudping/pkg/hubconfigmongo"
 	pkgipinfo "github.com/internetworklab/cloudping/pkg/ipinfo"
@@ -29,6 +30,7 @@ import (
 	"github.com/internetworklab/cloudping/pkg/taskmock"
 	"github.com/internetworklab/cloudping/pkg/taskmongo"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
+	"github.com/pion/webrtc/v4"
 	quicGo "github.com/quic-go/quic-go"
 )
 
@@ -42,10 +44,6 @@ type HubCmd struct {
 
 	WebSocketPath    string `help:"The path to the WebSocket upgrade handler" default:"/ws"`
 	WebSocketTimeout string `help:"The timeout for a WebSocket connection" default:"60s"`
-
-	// When the hub is calling functions exposed by the agent, it have to authenticate itself to the agent.
-	ClientCert    string `help:"The path to the client certificate" type:"path"`
-	ClientCertKey string `help:"The path to the client certificate key" type:"path"`
 
 	// Certificates to present to the clients when the hub itself is acting as a server.
 	PeerCA        []string `name:"peer-ca" help:"A list of path to the CAs use to verify peer certificates, can be specified multiple times"`
@@ -231,6 +229,9 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 
 	sm := pkgsafemap.NewSafeMap()
 	cr := pkgnodereg.NewConnRegistry(sm)
+	backhaulHub := backhaul.NewHub(backhaul.Config{})
+	controlMTLS := &pkgnodereg.ControlServer{Registry: cr, Backhaul: backhaulHub}
+	defer cr.Shutdown(context.Background())
 
 	wsTimeout := defaultWebSocketTimeout
 	if timeout, err := time.ParseDuration(hubCmd.WebSocketTimeout); err == nil && int64(timeout) >= 0 {
@@ -268,33 +269,13 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		if err != nil {
 			log.Fatalf("Failed to listen on UDP address %s: %v", listenAddress, err)
 		}
-		quicHandler := pkghandler.QUICHandler{
-			Cr:                cr,
-			Timeout:           wsTimeout,
-			Listener:          quicListener,
-			ShouldValidateJWT: false,
-		}
+		quicHandler := pkghandler.QUICHandler{Control: controlMTLS, Timeout: wsTimeout, Listener: quicListener}
 		go quicHandler.Serve()
 		log.Printf("Listening and serving on %s for mtls-authenticated QUIC operations", listenAddress)
 	}
 
-	wsHandler := pkghandler.NewWebsocketHandler(&upgrader, cr, wsTimeout)
+	wsHandler := pkghandler.NewWebsocketHandler(&upgrader, controlMTLS, wsTimeout)
 	connsHandler := pkghandler.NewConnsHandler(cr, hubCmd.RequireLivenessCheck)
-	var clientTLSConfig *tls.Config = &tls.Config{}
-	if customCAs != nil {
-		clientTLSConfig.RootCAs = customCAs
-	}
-	if hubCmd.ClientCert != "" && hubCmd.ClientCertKey != "" {
-		cert, err := tls.LoadX509KeyPair(hubCmd.ClientCert, hubCmd.ClientCertKey)
-		if err != nil {
-			log.Fatalf("Failed to load client certificate: %v", err)
-		}
-		if clientTLSConfig.Certificates == nil {
-			clientTLSConfig.Certificates = make([]tls.Certificate, 0)
-		}
-		clientTLSConfig.Certificates = append(clientTLSConfig.Certificates, cert)
-		log.Printf("Loaded client certificate: %s and key: %s", hubCmd.ClientCert, hubCmd.ClientCertKey)
-	}
 	resolver := pkgutils.NewCustomResolver(&hubCmd.ResolverAddress, 10*time.Second)
 
 	jwtSec, err := hubCmd.getJWTSecret()
@@ -304,7 +285,6 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 
 	var pingHandler http.Handler = &pkghandler.PingTaskHandler{
 		ConnRegistry:            cr,
-		ClientTLSConfig:         clientTLSConfig,
 		Resolver:                resolver,
 		OutOfRespondRangePolicy: pkghandler.OutOfRespondRangePolicy(hubCmd.OutOfRespondRangePolicy),
 		MinPktInterval:          minPktInterval,
@@ -374,12 +354,13 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			return fmt.Errorf("load ICE server configuration: %w", err)
 		}
 		cancelMongo()
+		backhaulHub.SetConfiguration(webrtc.Configuration{ICEServers: taskapi.ToPionICEServers(iceDocument.Server)})
 		var sourceProvider source.Provider = &source.RegistryProvider{Registry: cr, RequireLivenessCheck: hubCmd.RequireLivenessCheck}
 		var executor task.Executor
 		switch executorName {
 		case "agent":
 			executor = &agentexec.Executor{
-				Store: store, ConnRegistry: cr, ClientTLSConfig: clientTLSConfig, Resolver: resolver, AgentResolver: &hubCmd.ResolverAddress,
+				Store: store, ConnRegistry: cr, Resolver: resolver, AgentResolver: &hubCmd.ResolverAddress,
 				OutOfRespondRangePolicy: pkghandler.OutOfRespondRangePolicy(hubCmd.OutOfRespondRangePolicy),
 				MinPktInterval:          minPktInterval, MaxPktTimeout: maxPktTimeout, PktCountClamp: hubCmd.PktCountClamp,
 			}
@@ -455,6 +436,9 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		blProvider = pkgauth.NewNullBlackListProvider()
 	}
 	jwtValidator := pkgauth.NewStaticKeyJWTValidator(keyProvider, blProvider, hubCmd.RejectVisitor)
+	controlJWT := &pkgnodereg.ControlServer{Registry: cr, Backhaul: backhaulHub, ShouldValidateJWT: true, JWTValidator: jwtValidator}
+	publicWS := pkghandler.NewWebsocketHandler(&upgrader, controlJWT, wsTimeout)
+	muxerPublic.Handle(hubCmd.WebSocketPath, pkghandler.WithJWTAuth(publicWS, jwtValidator, nil))
 
 	// the middlewares would be triggered in the reverse order of how they were chained,
 	publicHandler = pkghandler.WithLog(publicHandler)
@@ -515,13 +499,7 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			log.Fatalf("Failed to listen on UDP address %s: %v", listenAddress, err)
 		}
 
-		quicHandler := pkghandler.QUICHandler{
-			Cr:                cr,
-			Timeout:           wsTimeout,
-			Listener:          quicListener,
-			ShouldValidateJWT: true,
-			JWTValidator:      jwtValidator,
-		}
+		quicHandler := pkghandler.QUICHandler{Control: controlJWT, Timeout: wsTimeout, Listener: quicListener}
 		go quicHandler.Serve()
 		log.Printf("Listening and serving on UDP address %s for JWT-authenticated handlers", quicListener.Addr())
 	}

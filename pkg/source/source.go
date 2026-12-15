@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/internetworklab/cloudping/pkg/nodereg"
+	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 )
 
 type Info struct {
@@ -95,6 +96,7 @@ func (p *RegistryProvider) List(ctx context.Context) ([]Info, error) {
 	} else {
 		nodes = p.Registry.Dump()
 	}
+	subject, _ := ctx.Value(pkgutils.CtxKeySubjectId).(string)
 	keys := make([]string, 0, len(nodes))
 	for key := range nodes {
 		keys = append(keys, key)
@@ -104,7 +106,7 @@ func (p *RegistryProvider) List(ctx context.Context) ([]Info, error) {
 	seen := make(map[string]struct{}, len(nodes))
 	for _, key := range keys {
 		node := nodes[key]
-		if node == nil || node.NodeName == nil || *node.NodeName == "" {
+		if node == nil || !node.VisibleTo(subject) || node.NodeName == nil || *node.NodeName == "" {
 			continue
 		}
 		name := *node.NodeName

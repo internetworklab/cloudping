@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/internetworklab/cloudping/pkg/backhaul"
 	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
 	"github.com/internetworklab/cloudping/pkg/taskclient"
@@ -23,8 +24,16 @@ type TaskAPIClient interface {
 }
 
 type TaskCLICmd struct {
-	HubURL       string `name:"hub-url" env:"CLOUDPING_HUB_URL" default:"http://127.0.0.1:8082" help:"Hub root URL; use the public /api prefix when behind a reverse proxy"`
-	TokenFromEnv string `name:"token-from-env" default:"CLOUDPING_JWT_TOKEN" help:"Environment variable containing the hub Bearer token"`
+	HubURL              string        `name:"hub-url" env:"CLOUDPING_HUB_URL" default:"http://127.0.0.1:8082" help:"Hub root URL; use the public /api prefix when behind a reverse proxy"`
+	TokenFromEnv        string        `name:"token-from-env" default:"CLOUDPING_JWT_TOKEN" help:"Environment variable containing the hub Bearer token"`
+	BackhaulURL         string        `name:"backhaul-url" env:"CLOUDPING_BACKHAUL_URL" help:"WebSocket control URL for a dynamic agent; derived from --hub-url when empty"`
+	BackhaulQUICAddress string        `name:"backhaul-quic-address" env:"CLOUDPING_BACKHAUL_QUIC_ADDRESS" help:"Optional hub QUIC control address for a dynamic agent"`
+	BackhaulServerName  string        `name:"backhaul-server-name" help:"TLS server name used by dynamic agent control connections"`
+	BackhaulPeerCA      []string      `name:"backhaul-peer-ca" help:"Custom CA for dynamic agent control connections; repeat as needed"`
+	BackhaulTimeout     time.Duration `name:"backhaul-timeout" default:"15s" help:"Dynamic agent signaling and DataChannel open timeout"`
+
+	dynamicAgentFactory dynamicAgentFactoryFunc
+	backhaulConfig      backhaul.Config
 
 	Sources SourcesCmd   `cmd:"sources" help:"List measurement sources"`
 	Ping    TaskPingCmd  `cmd:"ping" help:"Ping a host through CloudPing"`
@@ -201,7 +210,13 @@ func (cmd *TaskPingCmd) Run(root *TaskCLICmd) error {
 	if err != nil {
 		return err
 	}
-	return runWithSignals(func(ctx context.Context) error { return cmd.RunWithClient(ctx, client, os.Stdout) })
+	return runWithSignals(func(ctx context.Context) error {
+		return root.withDynamicSource(ctx, cmd.Probe, func(probe probeFlags) error {
+			updated := *cmd
+			updated.Probe = probe
+			return updated.RunWithClient(ctx, client, os.Stdout)
+		})
+	})
 }
 
 func (cmd *TaskPingCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
@@ -219,7 +234,13 @@ func (cmd *TaskTraceCmd) Run(root *TaskCLICmd) error {
 	if err != nil {
 		return err
 	}
-	return runWithSignals(func(ctx context.Context) error { return cmd.RunWithClient(ctx, client, os.Stdout) })
+	return runWithSignals(func(ctx context.Context) error {
+		return root.withDynamicSource(ctx, cmd.Probe, func(probe probeFlags) error {
+			updated := *cmd
+			updated.Probe = probe
+			return updated.RunWithClient(ctx, client, os.Stdout)
+		})
+	})
 }
 
 func (cmd *TaskTraceCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
@@ -238,7 +259,13 @@ func (cmd *TaskMTRCmd) Run(root *TaskCLICmd) error {
 	if err != nil {
 		return err
 	}
-	return runWithSignals(func(ctx context.Context) error { return cmd.RunWithClient(ctx, client, os.Stdout) })
+	return runWithSignals(func(ctx context.Context) error {
+		return root.withDynamicSource(ctx, cmd.Probe, func(probe probeFlags) error {
+			updated := *cmd
+			updated.Probe = probe
+			return updated.RunWithClient(ctx, client, os.Stdout)
+		})
+	})
 }
 
 func (cmd *TaskMTRCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {

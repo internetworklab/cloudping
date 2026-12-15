@@ -72,6 +72,12 @@ func (sp *SimplePinger) Ping(ctx context.Context) <-chan PingEvent {
 			wg.Add(1)
 			go func(destHostName string) {
 				defer wg.Done()
+				emitError := func(err error) {
+					select {
+					case outputEVChan <- PingEvent{Error: err}:
+					case <-ctx.Done():
+					}
+				}
 
 				pingRequest := sp.PingRequest
 				var err error
@@ -85,7 +91,8 @@ func (sp *SimplePinger) Ping(ctx context.Context) <-chan PingEvent {
 				}
 				tracker, err := pkgraw.NewICMPTracker(trackerConfig)
 				if err != nil {
-					log.Fatalf("failed to create ICMP tracker: %v", err)
+					emitError(fmt.Errorf("failed to create ICMP tracker: %w", err))
+					return
 				}
 				tracker.Run(ctx)
 
@@ -132,7 +139,8 @@ func (sp *SimplePinger) Ping(ctx context.Context) <-chan PingEvent {
 						OnReceived:  sp.OnReceived,
 					})
 					if err != nil {
-						log.Fatalf("failed to create ICMP4 transceiver: %v", err)
+						emitError(fmt.Errorf("failed to create ICMP4 transceiver: %w", err))
+						return
 					}
 					transceiverErrCh = icmp4tr.Run(ctx)
 					transceiver = icmp4tr
@@ -144,7 +152,8 @@ func (sp *SimplePinger) Ping(ctx context.Context) <-chan PingEvent {
 						OnReceived:  sp.OnReceived,
 					})
 					if err != nil {
-						log.Fatalf("failed to create ICMP6 transceiver: %v", err)
+						emitError(fmt.Errorf("failed to create ICMP6 transceiver: %w", err))
+						return
 					}
 					transceiverErrCh = icmp6tr.Run(ctx)
 					transceiver = icmp6tr

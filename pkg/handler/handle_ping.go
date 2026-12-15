@@ -2,15 +2,14 @@ package handler
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	pkghttpprobe "github.com/internetworklab/cloudping/pkg/httpprobe"
@@ -23,275 +22,234 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// This handler is designed to be running on agents rather than on a hub,
-// It's responsible for bringing up the concret pinger that actually do things.
-
+// PingHandler is the local probe runner shared by resident and dynamic agents.
+// Despite the historical name, it no longer implements http.Handler.
 type PingHandler struct {
 	IPInfoReg             *pkgipinfo.IPInfoProviderRegistry
 	RespondRange          []net.IPNet
 	DomainRespondRange    []regexp.Regexp
 	HTTPProbeAdditionalCA []string
+	RateLimiter           pkgratelimit.RateLimiter
+	CounterStore          *pkgmyprom.CounterStore
+	counterOnce           sync.Once
 }
 
-func (ph *PingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (handler *PingHandler) Probe(ctx context.Context, request *pkgpinger.SimplePingRequest) <-chan pkgpinger.PingEvent {
+	output := make(chan pkgpinger.PingEvent)
+	go func() {
+		defer close(output)
+		handler.probe(ctx, request, output)
+	}()
+	return output
+}
 
-	pingRequest, err := pkgpinger.ParseSimplePingRequest(r)
-	if err != nil {
-		json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: err.Error()})
+func (handler *PingHandler) probe(ctx context.Context, pingRequest *pkgpinger.SimplePingRequest, output chan<- pkgpinger.PingEvent) {
+	emit := func(event pkgpinger.PingEvent) bool {
+		select {
+		case output <- event:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	emitError := func(err error) {
+		message := err.Error()
+		emit(pkgpinger.PingEvent{Error: err, Err: &message})
+	}
+	if pingRequest == nil {
+		emitError(fmt.Errorf("probe request is required"))
 		return
 	}
-
-	pingReqJSB, _ := json.Marshal(pingRequest)
-	log.Printf("Started ping request for %s: %s", pkgutils.GetRemoteAddr(r), string(pingReqJSB))
-	defer log.Printf("Finished ping request for %s: %s", pkgutils.GetRemoteAddr(r), string(pingReqJSB))
-
-	counterStore := r.Context().Value(pkgutils.CtxKeyPrometheusCounterStore).(*pkgmyprom.CounterStore)
-	if counterStore == nil {
-		panic("failed to obtain counter store from request context")
-	}
-
+	handler.counterOnce.Do(func() {
+		if handler.CounterStore == nil {
+			handler.CounterStore = pkgmyprom.NewCounterStore()
+		}
+	})
+	counterStore := handler.CounterStore
 	commonLabels := prometheus.Labels{
-		pkgmyprom.PromLabelFrom:   strings.Join(pingRequest.From, ","),
-		pkgmyprom.PromLabelTarget: strings.Join(pingRequest.Targets, ","),
-		pkgmyprom.PromLabelClient: pkgutils.GetRemoteAddr(r),
+		pkgmyprom.PromLabelFrom: strings.Join(pingRequest.From, ","), pkgmyprom.PromLabelTarget: strings.Join(pingRequest.Targets, ","),
+		pkgmyprom.PromLabelClient: "backhaul",
 	}
-
+	ctx = context.WithValue(ctx, pkgutils.CtxKeyPrometheusCounterStore, counterStore)
+	ctx = context.WithValue(ctx, pkgutils.CtxKeyPromCommonLabels, commonLabels)
 	startedAt := time.Now()
 	defer func() {
-		servedDurationMs := time.Since(startedAt).Milliseconds()
 		counterStore.NumRequestsServed.With(commonLabels).Add(1.0)
-		counterStore.ServedDurationMs.With(commonLabels).Add(float64(servedDurationMs))
+		counterStore.ServedDurationMs.With(commonLabels).Add(float64(time.Since(startedAt).Milliseconds()))
 	}()
 
-	if len(ph.DomainRespondRange) > 0 {
-		// if domain respond range is explicitly specified, check if there are any domain vialation
-		for _, dest := range pingRequest.Targets {
-			if ipObj := net.ParseIP(dest); ipObj != nil {
-				// skip non-domain (i.e. IP address) targets
+	if len(handler.DomainRespondRange) > 0 {
+		for _, destination := range pingRequest.Targets {
+			if net.ParseIP(destination) != nil {
 				continue
 			}
-
-			if hit := slices.ContainsFunc(ph.DomainRespondRange, func(domainPattern regexp.Regexp) bool {
-				return domainPattern.MatchString(dest)
-			}); !hit {
-				json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Errorf("domain %s does not match any pattern in the domain respond range", dest).Error()})
+			if !slices.ContainsFunc(handler.DomainRespondRange, func(pattern regexp.Regexp) bool { return pattern.MatchString(destination) }) {
+				emitError(fmt.Errorf("domain %s does not match any pattern in the domain respond range", destination))
 				return
 			}
 		}
 	}
 
-	var ipinfoAdapter pkgipinfo.GeneralIPInfoAdapter = nil
-	if pingRequest.IPInfoProviderName != nil && *pingRequest.IPInfoProviderName != "" {
-		ipinfoAdapter, err = ph.IPInfoReg.GetAdapter(*pingRequest.IPInfoProviderName)
+	var ipinfoAdapter pkgipinfo.GeneralIPInfoAdapter
+	if pingRequest.IPInfoProviderName != nil && *pingRequest.IPInfoProviderName != "" && handler.IPInfoReg != nil {
+		adapter, err := handler.IPInfoReg.GetAdapter(*pingRequest.IPInfoProviderName)
 		if err != nil {
-			json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: err.Error()})
+			emitError(err)
 			return
 		}
+		ipinfoAdapter = adapter
 	}
 
-	ctx := r.Context()
-	var rateLimiterUsed pkgratelimit.RateLimiter = nil
-	if rateLimitAny := ctx.Value(pkgutils.CtxKeySharedRateLimitEnforcer); rateLimitAny != nil {
-		rateLimit, ok := rateLimitAny.(pkgratelimit.RateLimiter)
-		if ok && rateLimit != nil {
-			rateLimiterUsed = rateLimit
-		}
-	}
-
-	ipPref := "ip"
+	ipPreference := "ip"
 	if pingRequest.PreferV6 != nil && *pingRequest.PreferV6 {
-		ipPref = "ip6"
+		ipPreference = "ip6"
 	} else if pingRequest.PreferV4 != nil && *pingRequest.PreferV4 {
-		ipPref = "ip4"
+		ipPreference = "ip4"
 	}
-	lookupIP := func(host string, resolverEndpoint *string, inetFamilyPreference *pkghttpprobe.InetFamilyPreference) ([]net.IP, error) {
-		ipPrefUsed := ipPref
-		if inetFamilyPreference != nil && *inetFamilyPreference != "" {
-			ipPrefUsed = string(*inetFamilyPreference)
+	lookupIP := func(host string, resolverEndpoint *string, family *pkghttpprobe.InetFamilyPreference) ([]net.IP, error) {
+		preference := ipPreference
+		if family != nil && *family != "" {
+			preference = string(*family)
 		}
-
 		resolver := net.DefaultResolver
 		if pingRequest.Resolver != nil && *pingRequest.Resolver != "" {
 			resolver = pkgutils.NewCustomResolver(pingRequest.Resolver, 10*time.Second)
 		}
-
 		if resolverEndpoint != nil && *resolverEndpoint != "" {
 			resolver = pkgutils.NewCustomResolver(resolverEndpoint, 10*time.Second)
 		}
-
-		return resolver.LookupIP(ctx, ipPrefUsed, host)
+		return resolver.LookupIP(ctx, preference, host)
 	}
 
-	var pinger pkgpinger.Pinger = nil
+	var probePinger pkgpinger.Pinger
 	if pingRequest.L7PacketType != nil {
 		switch *pingRequest.L7PacketType {
 		case pkgpinger.L7ProtoDNS:
-			dnsServers := make([]string, 0)
-			for _, tgt := range pingRequest.DNSTargets {
-
-				dnsServerIP, err := pkgutils.GetHost(tgt.AddrPort)
+			dnsServers := make([]string, 0, len(pingRequest.DNSTargets))
+			for _, target := range pingRequest.DNSTargets {
+				dnsServerIP, err := pkgutils.GetHost(target.AddrPort)
 				if err != nil {
-					json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Sprintf("failed to parse dns server ip from addrport: %s: %v", tgt.AddrPort, err)})
+					emitError(fmt.Errorf("failed to parse DNS server address: %w", err))
 					return
 				}
-
-				if len(ph.RespondRange) > 0 && !pkgutils.CheckIntersectIP(dnsServerIP, ph.RespondRange) {
-					json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Errorf("dns server ip %s is not in the respond range", dnsServerIP.String()).Error()})
+				if len(handler.RespondRange) > 0 && !pkgutils.CheckIntersectIP(dnsServerIP, handler.RespondRange) {
+					emitError(fmt.Errorf("DNS server IP %s is not in the respond range", dnsServerIP.String()))
 					return
 				}
-
-				dnsServers = append(dnsServers, tgt.AddrPort)
+				dnsServers = append(dnsServers, target.AddrPort)
 			}
-
-			// when in dns mode, we are mainly sending packets to dns servers, so, set targets to dns servers
 			commonLabels[pkgmyprom.PromLabelTarget] = strings.Join(dnsServers, ",")
-
-			pinger = &pkgpinger.DNSPinger{
-				Requests:    pingRequest.DNSTargets,
-				RateLimiter: rateLimiterUsed,
-				AddCAPaths:  ph.HTTPProbeAdditionalCA,
-			}
+			probePinger = &pkgpinger.DNSPinger{Requests: pingRequest.DNSTargets, RateLimiter: handler.RateLimiter, AddCAPaths: handler.HTTPProbeAdditionalCA}
 		case pkgpinger.L7ProtoHTTP:
-			httpUrls := make([]string, 0)
-			httpPinger := &pkgpinger.HTTPPinger{
-				Requests:    make([]pkghttpprobe.HTTPProbe, 0),
-				RateLimiter: rateLimiterUsed,
-				AddCA:       ph.HTTPProbeAdditionalCA,
-			}
-			for _, tgt := range pingRequest.HTTPTargets {
-				urlObj, err := url.Parse(tgt.URL)
+			httpURLs := make([]string, 0, len(pingRequest.HTTPTargets))
+			httpPinger := &pkgpinger.HTTPPinger{Requests: make([]pkghttpprobe.HTTPProbe, 0), RateLimiter: handler.RateLimiter, AddCA: handler.HTTPProbeAdditionalCA}
+			for _, target := range pingRequest.HTTPTargets {
+				urlObject, err := url.Parse(target.URL)
 				if err != nil {
-					json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Errorf("failed to parse http url %s: %v", tgt.URL, err).Error()})
+					emitError(fmt.Errorf("failed to parse HTTP target: %w", err))
 					return
 				}
-
-				host := urlObj.Hostname()
-				if len(ph.DomainRespondRange) > 0 {
-					ipObj := net.ParseIP(host)
-					if ipObj == nil && !pkgutils.CheckDomainInRange(host, ph.DomainRespondRange) {
-						json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Errorf("host %s does not match any pattern in the domain respond range", host).Error()})
-						return
-					}
+				host := urlObject.Hostname()
+				if len(handler.DomainRespondRange) > 0 && net.ParseIP(host) == nil && !pkgutils.CheckDomainInRange(host, handler.DomainRespondRange) {
+					emitError(fmt.Errorf("HTTP host does not match the domain respond range"))
+					return
 				}
-
 				resolverEndpoint := pingRequest.Resolver
-				if tgt.Resolver != nil && *tgt.Resolver != "" {
-					resolverEndpoint = tgt.Resolver
+				if target.Resolver != nil && *target.Resolver != "" {
+					resolverEndpoint = target.Resolver
 				}
-
-				if tgt.Resolver == nil || *tgt.Resolver == "" {
-					tgt.Resolver = resolverEndpoint
+				if target.Resolver == nil || *target.Resolver == "" {
+					target.Resolver = resolverEndpoint
 				}
-
-				if len(ph.RespondRange) > 0 {
-					if tgt.Resolver != nil {
-						resolverIP := net.ParseIP(*tgt.Resolver)
+				if len(handler.RespondRange) > 0 {
+					if target.Resolver != nil && *target.Resolver != "" {
+						resolverIP := net.ParseIP(*target.Resolver)
 						if resolverIP == nil {
-							json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Errorf("failed to parse resolver ip from string: %s", *tgt.Resolver).Error()})
+							emitError(fmt.Errorf("resolver must be an IP address when respond range is enforced"))
 							return
 						}
-						if !pkgutils.CheckIntersectIP(resolverIP, ph.RespondRange) {
-							json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Errorf("resolver ip %s is not in the respond range", resolverIP.String()).Error()})
+						if !pkgutils.CheckIntersectIP(resolverIP, handler.RespondRange) {
+							emitError(fmt.Errorf("resolver IP is not in the respond range"))
 							return
 						}
 					}
-
-					if tgt.IPPref == nil || *tgt.IPPref == "" {
-						tgt.IPPref = new(pkghttpprobe.InetFamilyPreference)
-						*tgt.IPPref = pkghttpprobe.InetFamilyPreference(ipPref)
+					if target.IPPref == nil || *target.IPPref == "" {
+						preference := pkghttpprobe.InetFamilyPreference(ipPreference)
+						target.IPPref = &preference
 					}
-
-					ips, err := lookupIP(host, resolverEndpoint, tgt.IPPref)
+					ips, err := lookupIP(host, resolverEndpoint, target.IPPref)
 					if err != nil {
-						json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Errorf("failed to lookup ip for host %s: %v", host, err).Error()})
+						emitError(fmt.Errorf("failed to resolve HTTP target: %w", err))
 						return
 					}
-					if !pkgutils.CheckIntersect(ips, ph.RespondRange) {
-						json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Errorf("ips %v are not in the respond range", ips).Error()})
+					if !pkgutils.CheckIntersect(ips, handler.RespondRange) {
+						emitError(fmt.Errorf("resolved HTTP target is not in the respond range"))
 						return
 					}
 				}
-
-				if tgt.ExtraHeaders == nil {
-					tgt.ExtraHeaders = make(http.Header)
+				if target.ExtraHeaders == nil {
+					target.ExtraHeaders = make(http.Header)
 				}
-				if tgt.ExtraHeaders.Get("User-Agent") == "" {
-					tgt.ExtraHeaders.Set("User-Agent", "cloudping/1.0")
+				if target.ExtraHeaders.Get("User-Agent") == "" {
+					target.ExtraHeaders.Set("User-Agent", "cloudping/1.0")
 				}
-				httpPinger.Requests = append(httpPinger.Requests, tgt)
-				httpUrls = append(httpUrls, tgt.URL)
+				httpPinger.Requests = append(httpPinger.Requests, target)
+				httpURLs = append(httpURLs, target.URL)
 			}
-
-			commonLabels[pkgmyprom.PromLabelTarget] = strings.Join(httpUrls, ",")
-			pinger = httpPinger
-		}
-	} else if pingRequest.L4PacketType != nil && *pingRequest.L4PacketType == pkgpinger.L4ProtoTCP {
-		tcpingPinger := &pkgpinger.TCPSYNPinger{
-			PingRequest:   pingRequest,
-			IPInfoAdapter: ipinfoAdapter,
-			RespondRange:  ph.RespondRange,
-			OnSent: func(ctx context.Context, srcIP net.IP, srcPort int, dstIP net.IP, dstPort int, nBytes int) {
-				counterStore.NumBytesSent.With(commonLabels).Add(float64(nBytes))
-			},
-			OnReceived: func(ctx context.Context, srcIP net.IP, srcPort int, dstIP net.IP, dstPort int, nBytes int) {
-				counterStore.NumBytesReceived.With(commonLabels).Add(float64(nBytes))
-			},
-			RateLimiter: rateLimiterUsed,
-		}
-
-		pinger = tcpingPinger
-	} else {
-		onSent := func(ctx context.Context, request *pkgraw.ICMPSendRequest, reply *pkgraw.ICMPReceiveReply, peer string, nBytes int) error {
-			counterStore.NumBytesSent.With(commonLabels).Add(float64(nBytes))
-			return nil
-		}
-		onReceived := func(ctx context.Context, request *pkgraw.ICMPSendRequest, reply *pkgraw.ICMPReceiveReply, peer string, nBytes int) error {
-			counterStore.NumBytesReceived.With(commonLabels).Add(float64(nBytes))
-			return nil
-		}
-
-		firstTgt := ""
-		if len(pingRequest.Targets) > 0 {
-			firstTgt = pingRequest.Targets[0]
-		}
-		if _, _, err := net.ParseCIDR(firstTgt); err == nil {
-			blockPinger := &pkgpinger.SimpleBlockScanner{
-				PingRequest:  pingRequest,
-				RespondRange: ph.RespondRange,
-				OnSent:       onSent,
-				OnReceived:   onReceived,
-				RateLimiter:  rateLimiterUsed,
-				CommonLabels: &commonLabels,
-				CounterStore: counterStore,
-			}
-			pinger = blockPinger
-		} else {
-			icmpOrUDPPinger := &pkgpinger.SimplePinger{
-				PingRequest:   pingRequest,
-				IPInfoAdapter: ipinfoAdapter,
-				RespondRange:  ph.RespondRange,
-				OnSent:        onSent,
-				OnReceived:    onReceived,
-				RateLimiter:   rateLimiterUsed,
-				CommonLabels:  &commonLabels,
-				CounterStore:  counterStore,
-			}
-			pinger = icmpOrUDPPinger
-		}
-	}
-
-	ctx = context.WithValue(ctx, pkgutils.CtxKeyPromCommonLabels, commonLabels)
-	for ev := range pinger.Ping(ctx) {
-		if ev.Error != nil {
-			errStr := ev.Error.Error()
-			ev.Err = &errStr
-		}
-		if err := json.NewEncoder(w).Encode(ev); err != nil {
-			log.Printf("failed to serialize and send an event: %v", err)
+			commonLabels[pkgmyprom.PromLabelTarget] = strings.Join(httpURLs, ",")
+			probePinger = httpPinger
+		default:
+			emitError(fmt.Errorf("unsupported L7 probe type"))
 			return
 		}
-		if flusher, ok := w.(http.Flusher); ok {
-			flusher.Flush()
+	} else if pingRequest.L4PacketType != nil && *pingRequest.L4PacketType == pkgpinger.L4ProtoTCP {
+		probePinger = &pkgpinger.TCPSYNPinger{
+			PingRequest: pingRequest, IPInfoAdapter: ipinfoAdapter, RespondRange: handler.RespondRange,
+			OnSent: func(ctx context.Context, srcIP net.IP, srcPort int, dstIP net.IP, dstPort int, bytes int) {
+				counterStore.NumBytesSent.With(commonLabels).Add(float64(bytes))
+			},
+			OnReceived: func(ctx context.Context, srcIP net.IP, srcPort int, dstIP net.IP, dstPort int, bytes int) {
+				counterStore.NumBytesReceived.With(commonLabels).Add(float64(bytes))
+			},
+			RateLimiter: handler.RateLimiter,
+		}
+	} else {
+		onSent := func(ctx context.Context, request *pkgraw.ICMPSendRequest, reply *pkgraw.ICMPReceiveReply, peer string, bytes int) error {
+			counterStore.NumBytesSent.With(commonLabels).Add(float64(bytes))
+			return nil
+		}
+		onReceived := func(ctx context.Context, request *pkgraw.ICMPSendRequest, reply *pkgraw.ICMPReceiveReply, peer string, bytes int) error {
+			counterStore.NumBytesReceived.With(commonLabels).Add(float64(bytes))
+			return nil
+		}
+		firstTarget := ""
+		if len(pingRequest.Targets) > 0 {
+			firstTarget = pingRequest.Targets[0]
+		}
+		if _, _, err := net.ParseCIDR(firstTarget); err == nil {
+			probePinger = &pkgpinger.SimpleBlockScanner{
+				PingRequest: pingRequest, RespondRange: handler.RespondRange, OnSent: onSent, OnReceived: onReceived,
+				RateLimiter: handler.RateLimiter, CommonLabels: &commonLabels, CounterStore: counterStore,
+			}
+		} else {
+			probePinger = &pkgpinger.SimplePinger{
+				PingRequest: pingRequest, IPInfoAdapter: ipinfoAdapter, RespondRange: handler.RespondRange,
+				OnSent: onSent, OnReceived: onReceived, RateLimiter: handler.RateLimiter,
+				CommonLabels: &commonLabels, CounterStore: counterStore,
+			}
+		}
+	}
+	if probePinger == nil {
+		emitError(fmt.Errorf("no probe implementation was selected"))
+		return
+	}
+	for event := range probePinger.Ping(ctx) {
+		if event.Error != nil && event.Err == nil {
+			message := event.Error.Error()
+			event.Err = &message
+		}
+		if !emit(event) {
+			return
 		}
 	}
 }

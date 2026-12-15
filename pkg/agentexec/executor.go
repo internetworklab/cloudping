@@ -3,7 +3,6 @@ package agentexec
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"net"
 	"sync"
@@ -18,7 +17,6 @@ import (
 type Executor struct {
 	Store                   task.Store
 	ConnRegistry            *nodereg.ConnRegistry
-	ClientTLSConfig         *tls.Config
 	Resolver                *net.Resolver
 	AgentResolver           *string
 	OutOfRespondRangePolicy handler.OutOfRespondRangePolicy
@@ -108,7 +106,7 @@ func (e *Executor) remotePinger(ctx context.Context, created task.Task, cell tas
 	if err != nil {
 		return nil, false, err
 	}
-	registration := handler.GetConnWithCapability(e.ConnRegistry, source.NodeName, nodereg.AttributeKeyPingCapability)
+	registration := handler.GetConnWithCapabilityForSubject(e.ConnRegistry, source.NodeName, nodereg.AttributeKeyPingCapability, created.Owner.Subject)
 	if registration == nil {
 		return nil, false, e.appendCellError(ctx, created, cell, cellError(
 			"agent_unavailable", "the source agent is unavailable or lacks ping capability", "hub", "platform", "confirmed", "scheduling", "unknown"))
@@ -120,11 +118,6 @@ func (e *Executor) remotePinger(ctx context.Context, created task.Task, cell tas
 	if !handler.CheckRemotePingerPolicy(ctx, registration, target.Input, resolver, e.OutOfRespondRangePolicy) {
 		return nil, false, e.appendCellError(ctx, created, cell, cellError(
 			"target_policy_denied", "the target is outside the source agent response range", "hub", "requester", "confirmed", "validation", "no"))
-	}
-	endpoint, quicClient := handler.GetTransport(registration)
-	if endpoint == nil && quicClient == nil {
-		return nil, false, e.appendCellError(ctx, created, cell, cellError(
-			"agent_transport_unavailable", "the source agent has no usable QUIC or HTTP probe transport", "hub", "platform", "confirmed", "scheduling", "unknown"))
 	}
 	count := totalPkts
 	request := pinger.SimplePingRequest{
@@ -144,9 +137,10 @@ func (e *Executor) remotePinger(ctx context.Context, created task.Task, cell tas
 	}
 	ipInfoProvider := "auto"
 	request.IPInfoProviderName = &ipInfoProvider
-	remote := &pinger.SimpleRemotePinger{NodeName: source.NodeName, Request: request, ClientTLSConfig: e.ClientTLSConfig, QUICClient: quicClient}
-	if endpoint != nil {
-		remote.Endpoint = *endpoint
+	remote, usable := handler.NewRemotePinger(registration, request)
+	if !usable {
+		return nil, false, e.appendCellError(ctx, created, cell, cellError(
+			"agent_transport_unavailable", "the source agent has no connected WebRTC backhaul", "hub", "platform", "confirmed", "scheduling", "unknown"))
 	}
 	return remote, true, nil
 }

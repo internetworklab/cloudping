@@ -169,7 +169,6 @@ JWT_TOKEN="$(cat "$DEBUG_DIR/agent.jwt")" ./bin/globalping agent \
   --peer-ca="$DEBUG_DIR/certs/ca.pem" \
   --node-name=demo-agent-1 \
   --country-code=US --city-name=Debug --asn=AS65001 --isp=Debug \
-  --http-listen-address=127.0.0.1:8085 \
   --maxmind-city-mmdb="$DEBUG_DIR/mmdb/GeoLite2-City.mmdb" \
   --maxmind-asn-mmdb="$DEBUG_DIR/mmdb/GeoLite2-ASN.mmdb" \
   --ipinfo-provider-search-order=maxmind \
@@ -209,13 +208,7 @@ curl -fsS -H "Authorization: Bearer $API_JWT" \
   'http://127.0.0.1:8084/proxy/maxmind?ip=1.1.1.1' | jq .
 ```
 
-For a direct agent-only check, use the agent's unauthenticated loopback debug listener and `/simpleping` (the hub does not expose that route):
-
-```shell
-curl -sS -N -G http://127.0.0.1:8085/simpleping \
-  --data-urlencode 'targets=127.0.0.1' \
-  --data-urlencode 'count=1'
-```
+The agent does not expose a public or loopback probe HTTP endpoint. It registers over outbound QUIC, exchanges SDP on that control connection, and exchanges probe messages with the hub over a WebRTC DataChannel. The curl request above therefore exercises the complete hub ↔ agent backhaul rather than an agent-local debug server.
 
 The existing [`scripts/integration/run_integration_demo.sh`](scripts/integration/run_integration_demo.sh) provides a broader automated hub/agent integration test. It has separate `jq`/`python3` prerequisites and expects both MMDB files at the repository root rather than under `.debug/mmdb/`.
 
@@ -243,12 +236,11 @@ The existing [`scripts/integration/run_integration_demo.sh`](scripts/integration
 
 ### Endpoints Overview
 
-| Component | Endpoint      | Method | Target Parameter | Targets Supported          |
-| --------- | ------------- | ------ | ---------------- | -------------------------- |
-| Agent     | `/simpleping` | GET    | `targets`        | Multiple (comma-separated) |
-| Hub       | `/ping`       | GET    | `targets`        | Multiple (comma-separated) |
+| Component | Endpoint | Method | Target Parameter | Targets Supported |
+| --------- | -------- | ------ | ---------------- | ----------------- |
+| Hub       | `/ping`  | GET    | `targets`        | Multiple (comma-separated) |
 
-Port numbers are configured via command-line arguments.
+Port numbers are configured via command-line arguments. Agent probe traffic uses the `cloudping.backhaul.v1` WebRTC DataChannel, not an HTTP endpoint; see `docs/Backhaul-WebRTC数据面与动态Agent设计.md`.
 
 ### Request Format
 
@@ -259,13 +251,9 @@ Parameters are encoded as URL search params. For available parameters and their 
 
 **Example (curl):**
 
-Bring up the debug hub and agent as described in [Debugging](#debugging-one-hub-one-agent-and-curl). The hub example uses the generated API token; the agent's plaintext listener is loopback-only and intended only for debugging.
+Bring up the debug hub and agent as described in [Debugging](#debugging-one-hub-one-agent-and-curl). The hub example uses the generated API token and the agent's registered node name.
 
 ```shell
-# Agent (loopback debug listener)
-curl -sS -N -G http://127.0.0.1:8085/simpleping \
-  --data-urlencode targets=127.0.0.1 --data-urlencode count=1
-
 # Hub (requires from=<registered node-name> and authentication)
 curl -sS -N -G -H "Authorization: Bearer $API_JWT" \
   http://127.0.0.1:8084/ping \

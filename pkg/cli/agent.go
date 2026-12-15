@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	pkghandler "github.com/internetworklab/cloudping/pkg/handler"
+	agentpkg "github.com/internetworklab/cloudping/pkg/agent"
 	pkgipinfo "github.com/internetworklab/cloudping/pkg/ipinfo"
 	pkgmyprom "github.com/internetworklab/cloudping/pkg/myprom"
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
@@ -31,7 +30,6 @@ import (
 
 type AgentCmd struct {
 	NodeName            string `help:"Nodename to advertise to the hub, leave it empty for not advertising itself to the hub"`
-	HttpEndpoint        string `help:"HTTP endpoint to advertise to the hub"`
 	ExactLocationLatLon string `help:"The exact geographic location to advertise to the hub, when present. Format: <latitude>,<longitude>"`
 	CountryCode         string `help:"The country code to advertise to the hub, when present. Format: <iso3166-alpha2-country-code>"`
 	CityName            string `help:"The city name to advertise to the hub, when present. Format: <name-of-the-city>"`
@@ -61,15 +59,6 @@ type AgentCmd struct {
 	// to complete the m-TLS authentication process.
 	ClientCert    string `help:"The path to the client certificate, i.e. the cert to use when acting as a client" type:"path"`
 	ClientCertKey string `help:"The path to the client certificate key, i.e. the key of the cert to use when acting as a client" type:"path"`
-
-	// Agent also functions as a server (i.e. provides public tls-secured endpoint, so it might also needs a cert pair)
-	ServerCert    string `help:"The path to the server certificate, i.e. the cert to use when acting as a server" type:"path"`
-	ServerCertKey string `help:"The path to the server key, i.e. the key of the cert to use when acting as a server" type:"path"`
-
-	TLSListenAddress string `help:"Address to listen on for incoming TLS connections when the hub is expected to call this via the advertised public TLS endpoint"`
-
-	// when http listen address is not empty, it will serve http requests without any TLS authentication
-	HTTPListenAddress string `help:"Address to listen on for plaintext HTTP requests, only use this for debugging purposes"`
 
 	// General GeoIP/IPInfoLike setting
 	GeneralIPInfoCacheValidity time.Duration `name:"ipinfo-cache-validity-secs" help:"The validity of the IPInfo cache in seconds" default:"600s"`
@@ -353,22 +342,10 @@ func (agentCmd *AgentCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		domaonRespondRange = append(domaonRespondRange, *domainRegexp)
 	}
 
-	handler := &pkghandler.PingHandler{
-		IPInfoReg:             ipinfoReg,
-		RespondRange:          respondRangeNet,
-		DomainRespondRange:    domaonRespondRange,
-		HTTPProbeAdditionalCA: agentCmd.HTTPProbeAdditionalCA,
-	}
-
-	muxer := http.NewServeMux()
-	muxer.Handle("/simpleping", handler)
-	muxer.Handle("/tcping", handler)
-	muxer.Handle("/dnsprobe", handler)
-	muxer.Handle("/version", pkghandler.NewVersionHandler(sharedCtx))
-
-	var muxedHandler http.Handler = muxer
-	muxedHandler = pkgmyprom.WithCounterStoreHandler(muxedHandler, counterStore)
-	muxedHandler = pkgratelimit.WithRatelimiters(muxedHandler, sharedRateLimitEnforcer)
+	probeRunner := agentpkg.NewLocalProbeRunner(agentpkg.LocalProbeConfig{
+		IPInfoReg: ipinfoReg, RespondRange: respondRangeNet, DomainRespondRange: domaonRespondRange,
+		HTTPProbeAdditionalCA: agentCmd.HTTPProbeAdditionalCA, RateLimiter: sharedRateLimitEnforcer, CounterStore: counterStore,
+	})
 
 	if promListenAddr := agentCmd.MetricsListenAddress; promListenAddr != "" {
 		prometheusListener, err := net.Listen("tcp", promListenAddr)
@@ -395,82 +372,6 @@ func (agentCmd *AgentCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		}()
 	}
 
-	if tlsListenAddr := agentCmd.TLSListenAddress; tlsListenAddr != "" {
-		// TLSConfig to apply when acting as a server (i.e. we provide services, peer calls us)
-		serverSideTLSCfg := &tls.Config{
-			ClientAuth: tls.RequireAndVerifyClientCert,
-		}
-		if customCAs != nil {
-			serverSideTLSCfg.ClientCAs = customCAs
-		}
-
-		if srvCert := agentCmd.ServerCert; srvCert != "" {
-			if srvCertKey := agentCmd.ServerCertKey; srvCertKey != "" {
-				cert, err := tls.LoadX509KeyPair(srvCert, srvCertKey)
-				if err != nil {
-					log.Fatalf("failed to load server certificate: %v", err)
-				}
-				if serverSideTLSCfg.Certificates == nil {
-					serverSideTLSCfg.Certificates = make([]tls.Certificate, 0)
-				}
-				serverSideTLSCfg.Certificates = append(serverSideTLSCfg.Certificates, cert)
-				log.Printf("Loaded server certificate: %s and key: %s", srvCert, srvCertKey)
-			}
-		}
-
-		listener, err := tls.Listen("tcp", tlsListenAddr, serverSideTLSCfg)
-		if err != nil {
-			log.Fatalf("failed to listen on address %s: %v", tlsListenAddr, err)
-		}
-		defer listener.Close()
-		log.Printf("Listening on address %s for TLS endpoint", tlsListenAddr)
-
-		go func() {
-			server := http.Server{
-				Handler:   muxedHandler,
-				TLSConfig: serverSideTLSCfg,
-			}
-			log.Printf("Serving HTTPS requests on address %s", listener.Addr())
-			if err := server.Serve(listener); err != nil {
-				if !errors.Is(err, net.ErrClosed) {
-					log.Fatalf("failed to serve: %v", err)
-				}
-				log.Println("Server exitted")
-			}
-			go func() {
-				<-ctx.Done()
-				log.Println("Shutting down server")
-				server.Shutdown(ctx)
-			}()
-		}()
-	}
-
-	if plainHTTPListenAddr := agentCmd.HTTPListenAddress; plainHTTPListenAddr != "" {
-		listener, err := net.Listen("tcp", plainHTTPListenAddr)
-		if err != nil {
-			log.Fatalf("failed to listen on address %s: %v", plainHTTPListenAddr, err)
-		}
-		defer listener.Close()
-		log.Printf("Listening on address %s for plaintext HTTP requests", plainHTTPListenAddr)
-		go func() {
-			log.Printf("Serving plaintext HTTP requests on address %s", listener.Addr())
-			server := &http.Server{
-				Handler: muxedHandler,
-			}
-			if err := server.Serve(listener); err != nil {
-				if !errors.Is(err, net.ErrClosed) {
-					log.Fatalf("failed to serve: %v", err)
-				}
-				log.Println("Server exitted")
-			}
-			go func() {
-				<-ctx.Done()
-				log.Println("Shutting down server")
-				server.Shutdown(ctx)
-			}()
-		}()
-	}
-
 	if nodeName := agentCmd.NodeName; nodeName != "" {
 		if agentCmd.ServerAddress != "" || agentCmd.QUICServerAddress != "" {
 			log.Printf("Running in cluster mode, acting as an agent, will advertise self as: %s", nodeName)
@@ -480,17 +381,9 @@ func (agentCmd *AgentCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			if quicServer := agentCmd.QUICServerAddress; quicServer != "" {
 				log.Printf("Hub's QUIC server: %s", quicServer)
 			}
-			attributes := make(pkgnodereg.ConnectionAttributes)
-			attributes[pkgnodereg.AttributeKeyPingCapability] = "true"
-			attributes[pkgnodereg.AttributeKeyNodeName] = nodeName
-
-			if agentCmd.SupportLivenessCheck {
-				attributes[pkgnodereg.AttributeKeyLivenessCheck] = "true"
-			}
-
-			if httpEndpoint := agentCmd.HttpEndpoint; httpEndpoint != "" {
-				log.Printf("Advertising HTTP endpoint: %s", httpEndpoint)
-				attributes[pkgnodereg.AttributeKeyHttpEndpoint] = httpEndpoint
+			attributes := agentpkg.BaseAttributes(nodeName)
+			if !agentCmd.SupportLivenessCheck {
+				delete(attributes, pkgnodereg.AttributeKeyLivenessCheck)
 			}
 
 			if exactLoc := agentCmd.ExactLocationLatLon; exactLoc != "" {
@@ -565,15 +458,11 @@ func (agentCmd *AgentCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 				attributes[pkgnodereg.AttributeKeyHTTPProbeCapability] = "true"
 			}
 
-			if quicAddr := agentCmd.QUICServerAddress; quicAddr != "" {
-				attributes[pkgnodereg.AttributeKeySupportQUICTunnel] = "true"
-			}
-
 			versionJ, _ := json.Marshal(sharedCtx.BuildVersion)
 			attributes[pkgnodereg.AttributeKeyVersion] = string(versionJ)
 
-			agent := pkgnodereg.NodeRegistrationAgent{
-				HTTPMuxer:         muxedHandler,
+			agent := &pkgnodereg.NodeRegistrationAgent{
+				ProbeRunner:       probeRunner,
 				ServerAddress:     agentCmd.ServerAddress,
 				QUICServerAddress: agentCmd.QUICServerAddress,
 				UseQUIC:           agentCmd.QUICServerAddress != "",
@@ -606,7 +495,7 @@ func (agentCmd *AgentCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			log.Println("Node attributes will be announced as:", attributes)
 
 			log.Println("Initializing node registration agent...")
-			if err = agent.Init(); err != nil {
+			if agent, err = agentpkg.New(agent); err != nil {
 				log.Fatalf("Failed to initialize agent: %v", err)
 			}
 

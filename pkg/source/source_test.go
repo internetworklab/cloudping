@@ -12,7 +12,7 @@ import (
 
 func registerTestNode(t *testing.T, registry *nodereg.ConnRegistry, key, name string, attributes nodereg.ConnectionAttributes) {
 	t.Helper()
-	registry.OpenConnection(key, nil)
+	registry.OpenConnection(key)
 	if err := registry.Register(key, nodereg.RegisterPayload{NodeName: name}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +24,7 @@ func registerTestNode(t *testing.T, registry *nodereg.ConnRegistry, key, name st
 
 func TestRegistryProviderSortsAndWhitelistsSourceView(t *testing.T) {
 	registry := nodereg.NewConnRegistry(safemap.NewSafeMap())
-	registerTestNode(t, registry, "b", "z-source", nodereg.ConnectionAttributes{nodereg.AttributeKeyPingCapability: "true", nodereg.AttributeKeyHttpEndpoint: "https://secret-endpoint.invalid"})
+	registerTestNode(t, registry, "b", "z-source", nodereg.ConnectionAttributes{nodereg.AttributeKeyPingCapability: "true", nodereg.AttributeKeyRespondRange: "203.0.113.0/24"})
 	registerTestNode(t, registry, "a", "a-source", nodereg.ConnectionAttributes{nodereg.AttributeKeyPingCapability: "true", nodereg.AttributeKeySupportUDP: "true", nodereg.AttributeKeyCountryCode: "US", nodereg.AttributeKeyCityName: "Test City"})
 	provider := &RegistryProvider{Registry: registry}
 	items, err := provider.List(context.Background())
@@ -38,7 +38,7 @@ func TestRegistryProviderSortsAndWhitelistsSourceView(t *testing.T) {
 		t.Fatalf("capabilities = %q", got)
 	}
 	encoded, _ := json.Marshal(items)
-	for _, forbidden := range []string{"secret-endpoint", "HttpEndpoint", "QUICConn", "Claims", "attributes"} {
+	for _, forbidden := range []string{"RespondRange", "Backhaul", "Claims", "OwnerSubject", "attributes"} {
 		if strings.Contains(string(encoded), forbidden) {
 			t.Fatalf("public source DTO leaked %q: %s", forbidden, encoded)
 		}

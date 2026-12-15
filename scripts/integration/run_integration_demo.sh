@@ -5,7 +5,8 @@
 # Builds the binary (unless SKIP_BUILD=1), generates throwaway mTLS certs if
 # missing, spins up a hub + one demo agent + a fake local DNS server, then runs
 # a series of API tests against the hub (ICMP/ICMPv6 ping, TCP ping, DNS probe,
-# HTTP probe) dispatched through the QUIC tunnel to the agent.
+# HTTP probe) dispatched through a WebRTC DataChannel negotiated over the
+# agent's outbound QUIC control connection.
 #
 # No .env mutation is performed: an ephemeral JWT_SECRET is generated per run,
 # and a fresh token is signed via `bin/globalping jwt sign`.
@@ -17,7 +18,6 @@
 # Env knobs (all optional):
 #   HUB_PUBLIC_PORT=8084   hub public HTTP API
 #   HUB_QUIC_PORT=18449    hub JWT-authenticated QUIC listener
-#   AGENT_HTTP_PORT=8085   agent plaintext HTTP (debug) listener
 #   FAKE_DNS_PORT=15353    fake DNS server (127.0.0.1 only)
 #   NODE_NAME=demo-agent-1
 #   SKIP_BUILD=1           reuse existing bin/globalping
@@ -38,7 +38,6 @@ cd "$PROJECT_ROOT"
 BIN="$PROJECT_ROOT/bin/globalping"
 HUB_PUBLIC_PORT="${HUB_PUBLIC_PORT:-8084}"
 HUB_QUIC_PORT="${HUB_QUIC_PORT:-18449}"
-AGENT_HTTP_PORT="${AGENT_HTTP_PORT:-8085}"
 FAKE_DNS_PORT="${FAKE_DNS_PORT:-15353}"
 NODE_NAME="${NODE_NAME:-demo-agent-1}"
 HUB_API="http://127.0.0.1:${HUB_PUBLIC_PORT}"
@@ -128,9 +127,8 @@ TOKEN="$("$BIN" jwt sign 2>/dev/null)"
 export JWT_TOKEN="$TOKEN"
 AUTH="Authorization: bearer $TOKEN"
 
-# stop leftovers from previous runs of THIS script (match both ./bin/... and absolute path)
-pkill -f 'bin/globalping (hub|agent)' 2>/dev/null || true
-sleep 0.5
+# Do not kill unrelated hub/agent processes. Select unused ports with the env
+# knobs above when another development instance is running.
 
 # ------------------------------------------------------------- fake DNS srv
 log "starting fake DNS server on 127.0.0.1:${FAKE_DNS_PORT} ..."
@@ -201,7 +199,6 @@ nohup "$BIN" agent \
   --node-name="$NODE_NAME" \
   --exact-location-lat-lon="34.0200392,-118.7413874" \
   --country-code=US --city-name="Los Angeles" --asn=AS12345 --isp="Example LLC" \
-  --http-listen-address=":${AGENT_HTTP_PORT}" \
   --maxmind-city-mmdb=GeoLite2-City.mmdb \
   --maxmind-asn-mmdb=GeoLite2-ASN.mmdb \
   --ipregistry-api-endpoint= \
@@ -260,8 +257,8 @@ fi
 if curl -sf -H "$AUTH" "$HUB_API/conns" | jq -e --arg n "$NODE_NAME" '
     to_entries[] | select(.value.node_name == $n)
     | .value.attributes
-    | select(.CapabilityPing == "true" and .SupportQUICTunnel == "true" and .SupportTCP == "true")' >/dev/null; then
-  pass "GET /conns shows $NODE_NAME with ping/tcp/quic-tunnel capabilities"
+    | select(.CapabilityPing == "true" and .BackhaulProtocol == "1.0" and .SupportTCP == "true")' >/dev/null; then
+  pass "GET /conns shows $NODE_NAME with ping/tcp/WebRTC-backhaul capabilities"
 else
   fail "GET /conns capabilities check"
 fi
@@ -329,8 +326,8 @@ else
   sed 's/^/    /' "$out" | head -5
 fi
 
-# 8. HTTP probe: agent fetches its own /version endpoint (no root needed)
-HTTP_TARGET='{"url":"http://127.0.0.1:'"$AGENT_HTTP_PORT"'/version"}'
+# 8. HTTP probe: agent fetches the hub's public /version endpoint (no root needed)
+HTTP_TARGET='{"url":"http://127.0.0.1:'"$HUB_PUBLIC_PORT"'/version"}'
 out="$WORKDIR/http-probe.ndjson"
 curl -sN --max-time 30 -G -H "$AUTH" "$HUB_API/ping" \
   --data-urlencode "from=$NODE_NAME" \
@@ -338,7 +335,7 @@ curl -sN --max-time 30 -G -H "$AUTH" "$HUB_API/ping" \
   --data-urlencode "httpTarget=$HTTP_TARGET" > "$out" || true
 [ "${VERBOSE:-0}" = "1" ] && cat "$out"
 if jq -se "any(.[]; .data.transport != null and .data.transport.Type == \"response\" and .data.transport.Name == \"status\" and (.data.transport.Value | contains(\"200\"))) and $NO_ERR" "$out" >/dev/null 2>&1; then
-  pass "http-probe (agent fetched its own /version, status 200)"
+  pass "http-probe (agent fetched hub /version, status 200)"
 else
   fail "http-probe"
   sed 's/^/    /' "$out" | head -5

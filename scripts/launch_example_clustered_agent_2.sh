@@ -21,5 +21,4 @@ go run ./cmd/globalping agent \
   --asn="AS12345" \
   --isp="Example LLC" \
   --dn42-asn="AS4242421234" \
-  --dn42-isp="EXAMPLE-DN42" \
-  --http-listen-address=":8086"
+  --dn42-isp="EXAMPLE-DN42"

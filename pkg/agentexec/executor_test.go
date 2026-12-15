@@ -4,58 +4,107 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/internetworklab/cloudping/pkg/backhaul"
 	"github.com/internetworklab/cloudping/pkg/handler"
 	"github.com/internetworklab/cloudping/pkg/nodereg"
 	"github.com/internetworklab/cloudping/pkg/pinger"
 	"github.com/internetworklab/cloudping/pkg/raw"
 	"github.com/internetworklab/cloudping/pkg/safemap"
 	"github.com/internetworklab/cloudping/pkg/task"
+	"github.com/pion/ice/v4"
+	"github.com/pion/webrtc/v4"
 )
 
 type mockAgent struct {
-	server   *httptest.Server
 	requests atomic.Int32
 }
 
-func newMockAgent(t *testing.T, registry *nodereg.ConnRegistry, name string, serve http.HandlerFunc) *mockAgent {
+type mockRunnerFunc func(request *pinger.SimplePingRequest) []pinger.PingEvent
+
+func loopbackConfig() backhaul.Config {
+	settings := webrtc.SettingEngine{}
+	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	settings.SetIncludeLoopbackCandidate(true)
+	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	return backhaul.Config{WebRTCAPI: webrtc.NewAPI(webrtc.WithSettingEngine(settings)), SignalingTimeout: 5 * time.Second}
+}
+
+func newMockAgent(t *testing.T, registry *nodereg.ConnRegistry, name string, serve mockRunnerFunc) *mockAgent {
 	t.Helper()
-	agent := &mockAgent{}
-	agent.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		agent.requests.Add(1)
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		serve(w, r)
-	}))
-	t.Cleanup(agent.server.Close)
-	registry.OpenConnection(name, nil)
+	mock := &mockAgent{}
+	runner := probeRunnerFunc(func(ctx context.Context, request *pinger.SimplePingRequest) <-chan pinger.PingEvent {
+		mock.requests.Add(1)
+		events := serve(request)
+		output := make(chan pinger.PingEvent, len(events))
+		for _, event := range events {
+			output <- event
+		}
+		close(output)
+		return output
+	})
+	config := loopbackConfig()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	agent, offer, err := backhaul.NewAgent(ctx, config, name, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := backhaul.NewHub(config)
+	peer, answer, err := hub.Answer(ctx, *offer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.AcceptAnswer(*answer); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	registry.OpenConnection(name)
 	if err := registry.Register(name, nodereg.RegisterPayload{NodeName: name}, nil); err != nil {
 		t.Fatal(err)
 	}
-	attributes := nodereg.ConnectionAttributes{
+	if err := registry.SetAttributes(name, &nodereg.AttributesAnnouncementPayload{Attributes: nodereg.ConnectionAttributes{
 		nodereg.AttributeKeyNodeName: name, nodereg.AttributeKeyPingCapability: "true",
-		nodereg.AttributeKeyHttpEndpoint: agent.server.URL, nodereg.AttributeKeyLivenessCheck: "true",
-	}
-	if err := registry.SetAttributes(name, &nodereg.AttributesAnnouncementPayload{Attributes: attributes}); err != nil {
+		nodereg.AttributeKeyBackhaulProtocol: backhaul.ProtocolVersion, nodereg.AttributeKeyLivenessCheck: "true",
+	}}); err != nil {
 		t.Fatal(err)
 	}
-	return agent
+	if err := registry.AttachBackhaul(name, peer); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		registry.CloseConnection(name)
+		agent.Close()
+	})
+	return mock
+}
+
+type probeRunnerFunc func(ctx context.Context, request *pinger.SimplePingRequest) <-chan pinger.PingEvent
+
+func (function probeRunnerFunc) Probe(ctx context.Context, request *pinger.SimplePingRequest) <-chan pinger.PingEvent {
+	return function(ctx, request)
 }
 
 func newRegistry() *nodereg.ConnRegistry {
 	return nodereg.NewConnRegistry(safemap.NewSafeMap())
 }
 
-func writeLegacyEvent(t *testing.T, w http.ResponseWriter, entry raw.ICMPTrackerEntry) {
-	t.Helper()
-	if err := json.NewEncoder(w).Encode(pinger.PingEvent{Data: entry}); err != nil {
-		t.Errorf("write mock agent event: %v", err)
+func legacyEvents(entries ...raw.ICMPTrackerEntry) []pinger.PingEvent {
+	events := make([]pinger.PingEvent, 0, len(entries))
+	for _, entry := range entries {
+		events = append(events, pinger.PingEvent{Data: entry})
 	}
+	return events
 }
 
 func successfulEntry(seq, ttl int, peer string, lastHop bool) raw.ICMPTrackerEntry {
@@ -88,15 +137,13 @@ func readExecutorEvents(t *testing.T, store task.Store, taskID string) []task.Ta
 	return page.Items
 }
 
-func TestExecutorPingThroughHTTPAgent(t *testing.T) {
+func TestExecutorPingThroughBackhaul(t *testing.T) {
 	registry := newRegistry()
-	agent := newMockAgent(t, registry, "agent-a", func(w http.ResponseWriter, r *http.Request) {
-		query := r.URL.Query()
-		if query.Get("from") != "agent-a" || query.Get("targets") != "example.com" || query.Get("count") != "2" || query.Get("ttl") != "64" || query.Get("l4PacketType") != "icmp" {
-			t.Errorf("Ping query = %s", r.URL.RawQuery)
+	agent := newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+		if request.From[0] != "agent-a" || request.Targets[0] != "example.com" || *request.TotalPkts != 2 || request.TTL.String() != "64" || *request.L4PacketType != pinger.L4ProtoICMP {
+			t.Errorf("unexpected Ping request: %+v", request)
 		}
-		writeLegacyEvent(t, w, successfulEntry(1, 64, "192.0.2.1", true))
-		writeLegacyEvent(t, w, raw.ICMPTrackerEntry{Seq: 2, TTL: 64, SentAt: time.Now()})
+		return legacyEvents(successfulEntry(1, 64, "192.0.2.1", true), raw.ICMPTrackerEntry{Seq: 2, TTL: 64, SentAt: time.Now()})
 	})
 	store := task.NewMemoryStore()
 	executor := &Executor{Store: store, ConnRegistry: registry}
@@ -116,20 +163,19 @@ func TestExecutorPingThroughHTTPAgent(t *testing.T) {
 		t.Fatalf("Ping events = %+v", events)
 	}
 	if events[1].AgentEventID != nil || events[2].AgentEventID != nil || agent.requests.Load() != 1 {
-		t.Fatalf("legacy identity or request count: id=%v requests=%d", events[1].AgentEventID, agent.requests.Load())
+		t.Fatalf("identity or request count: id=%v requests=%d", events[1].AgentEventID, agent.requests.Load())
 	}
 }
 
 func TestExecutorPingIncrementalDuplicateSnapshot(t *testing.T) {
 	registry := newRegistry()
-	newMockAgent(t, registry, "agent-a", func(w http.ResponseWriter, r *http.Request) {
+	newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
 		first := successfulEntry(1, 64, "192.0.2.1", true)
-		writeLegacyEvent(t, w, first)
 		second := successfulEntry(1, 64, "192.0.2.1", true)
 		second.RTTNanoSecs = append(second.RTTNanoSecs, 2000000)
 		second.Raw = append(second.Raw, first.Raw[0])
 		second.Raw[1].Peer = "192.0.2.2"
-		writeLegacyEvent(t, w, second)
+		return legacyEvents(first, second)
 	})
 	store := task.NewMemoryStore()
 	executor := &Executor{Store: store, ConnRegistry: registry}
@@ -152,12 +198,11 @@ func TestExecutorPingIncrementalDuplicateSnapshot(t *testing.T) {
 
 func TestExecutorTracerouteAllocatesOneSamplePerRound(t *testing.T) {
 	registry := newRegistry()
-	agent := newMockAgent(t, registry, "agent-a", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("count") != "3" || r.URL.Query().Get("ttl") != "auto(1)" {
-			t.Errorf("traceroute query = %s", r.URL.RawQuery)
+	agent := newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+		if *request.TotalPkts != 3 || request.TTL.String() != "auto(1)" {
+			t.Errorf("unexpected traceroute request: %+v", request)
 		}
-		writeLegacyEvent(t, w, successfulEntry(1, 1, "192.0.2.1", false))
-		writeLegacyEvent(t, w, successfulEntry(2, 2, "192.0.2.2", true))
+		return legacyEvents(successfulEntry(1, 1, "192.0.2.1", false), successfulEntry(2, 2, "192.0.2.2", true))
 	})
 	store := task.NewMemoryStore()
 	executor := &Executor{Store: store, ConnRegistry: registry}
@@ -178,18 +223,18 @@ func TestExecutorTracerouteAllocatesOneSamplePerRound(t *testing.T) {
 			t.Fatalf("route event %d = %+v", index, event)
 		}
 		if event.Operation.Final != (index%2 == 1) {
-			t.Fatalf("route final flag %d = %+v", index, event.Operation)
+			t.Fatalf("route final flag %d = %+v", index, event)
 		}
 	}
 }
 
 func TestExecutorRunsMultipleSources(t *testing.T) {
 	registry := newRegistry()
-	agentA := newMockAgent(t, registry, "agent-a", func(w http.ResponseWriter, r *http.Request) {
-		writeLegacyEvent(t, w, successfulEntry(1, 64, "192.0.2.1", true))
+	agentA := newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+		return legacyEvents(successfulEntry(1, 64, "192.0.2.1", true))
 	})
-	agentB := newMockAgent(t, registry, "agent-b", func(w http.ResponseWriter, r *http.Request) {
-		writeLegacyEvent(t, w, successfulEntry(1, 64, "192.0.2.2", true))
+	agentB := newMockAgent(t, registry, "agent-b", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+		return legacyEvents(successfulEntry(1, 64, "192.0.2.2", true))
 	})
 	store := task.NewMemoryStore()
 	executor := &Executor{Store: store, ConnRegistry: registry}
@@ -230,9 +275,9 @@ func TestExecutorConvertsSchedulingAndStreamErrorsWithoutRawSecrets(t *testing.T
 	})
 	t.Run("agent error is sanitized", func(t *testing.T) {
 		registry := newRegistry()
-		newMockAgent(t, registry, "agent-a", func(w http.ResponseWriter, r *http.Request) {
+		newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
 			message := "dial https://user:secret@example.invalid/private"
-			_ = json.NewEncoder(w).Encode(pinger.PingEvent{Err: &message})
+			return []pinger.PingEvent{{Err: &message}}
 		})
 		store := task.NewMemoryStore()
 		executor := &Executor{Store: store, ConnRegistry: registry}
@@ -246,10 +291,10 @@ func TestExecutorConvertsSchedulingAndStreamErrorsWithoutRawSecrets(t *testing.T
 			t.Fatalf("agent error leaked raw content: %s", encoded)
 		}
 	})
-	t.Run("early stream close", func(t *testing.T) {
+	t.Run("early end", func(t *testing.T) {
 		registry := newRegistry()
-		newMockAgent(t, registry, "agent-a", func(w http.ResponseWriter, r *http.Request) {
-			writeLegacyEvent(t, w, successfulEntry(1, 64, "192.0.2.1", true))
+		newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+			return legacyEvents(successfulEntry(1, 64, "192.0.2.1", true))
 		})
 		store := task.NewMemoryStore()
 		executor := &Executor{Store: store, ConnRegistry: registry}
@@ -264,9 +309,8 @@ func TestExecutorConvertsSchedulingAndStreamErrorsWithoutRawSecrets(t *testing.T
 	})
 	t.Run("skipped protocol sequence", func(t *testing.T) {
 		registry := newRegistry()
-		newMockAgent(t, registry, "agent-a", func(w http.ResponseWriter, r *http.Request) {
-			writeLegacyEvent(t, w, successfulEntry(1, 64, "192.0.2.1", true))
-			writeLegacyEvent(t, w, successfulEntry(3, 64, "192.0.2.3", true))
+		newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+			return legacyEvents(successfulEntry(1, 64, "192.0.2.1", true), successfulEntry(3, 64, "192.0.2.3", true))
 		})
 		store := task.NewMemoryStore()
 		executor := &Executor{Store: store, ConnRegistry: registry}
@@ -283,8 +327,9 @@ func TestExecutorConvertsSchedulingAndStreamErrorsWithoutRawSecrets(t *testing.T
 
 func TestExecutorRespondRangePolicySkipsAgent(t *testing.T) {
 	registry := newRegistry()
-	agent := newMockAgent(t, registry, "agent-a", func(w http.ResponseWriter, r *http.Request) {
+	agent := newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
 		t.Error("policy-denied target reached agent")
+		return nil
 	})
 	if err := registry.SetAttributes("agent-a", &nodereg.AttributesAnnouncementPayload{Attributes: nodereg.ConnectionAttributes{nodereg.AttributeKeyRespondRange: "203.0.113.0/24"}}); err != nil {
 		t.Fatal(err)

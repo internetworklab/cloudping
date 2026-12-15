@@ -5,7 +5,7 @@
 CloudPing is a distributed network diagnostic and looking-glass platform. It provides Ping, Traceroute, TCP Ping, DNS, HTTP, BGP MRT route lookup, and IP/GeoIP query through a hub-agent architecture.
 
 - **Hub**: `globalping hub`; maintains the agent registry, exposes the public HTTP API, routes probes, and optionally proxies MRT/IPInfo services.
-- **Agent**: `globalping agent`; executes measurements at remote locations and registers through QUIC using JWT or mTLS. A supported mTLS WebSocket registration plus HTTP(S) callback path also exists.
+- **Agent**: `globalping agent`; executes measurements at remote locations and registers through outbound QUIC using JWT or mTLS, or through an explicit WebSocket control path. Probe requests/results use a WebRTC DataChannel negotiated over that control connection; agents do not expose HTTP(S) callback endpoints.
 - **Web**: Next.js/React/TypeScript static export in `web/`. `globalping web` can serve embedded assets or act as an auth reverse proxy.
 - **Access adapters**: Telegram bot, TUI `/cli` and `/mail`, MCP server, and Cloudflare Email Worker.
 - **MRT backend**: optional independent `mrtparse-stream` deployment with PostgreSQL and periodic ingestion; it is not an agent.
@@ -52,7 +52,7 @@ Notes are part of the deliverable, not an optional postscript. Keep them factual
 - Distinguish **JWT-over-QUIC** from **mTLS-over-QUIC**. The example JWT listener on `:18448` uses server TLS plus agent JWT, not mutual TLS. Listener ports are configurable.
 - The mTLS certificate pairs are dual-use (server-auth + client-auth). Do not generate separate client certs unless explicitly requested.
 - Browser probe results use **HTTP NDJSON streams**, not WebSocket. Keep proxy buffering disabled on `/api` streaming routes; do not add polling fallbacks.
-- Ping, Traceroute, TCP Ping, DNS, and HTTP share hub `/ping` and agent `/simpleping`; parameters such as `l4PacketType`, `l7PacketType`, `ttl`, `dnsTarget`, and `httpTarget` select execution.
+- Ping, Traceroute, TCP Ping, DNS, and HTTP share hub `/ping` and the `cloudping.backhaul.v1` WebRTC DataChannel; parameters such as `l4PacketType`, `l7PacketType`, `ttl`, `dnsTarget`, and `httpTarget` select execution. Hub/agent NDJSON and reverse HTTP callback paths have been removed.
 - DNS probes support UDP, TCP, DoT (RFC 7858), and DoH (RFC 8484). Prefer DoH only when the user explicitly asks for secure DNS.
 - `globalping web` serves embedded static assets when `--default-backend` is empty and reverse-proxies when it is non-empty. Preserve both modes deliberately.
 - nginx/Caddy may remain the TLS/HTTP3/ACME or routing edge. Embedded assets replace the static backend behind the auth proxy, not necessarily the edge gateway itself.

@@ -237,25 +237,11 @@ func ParseSimplePingRequest(r *http.Request) (*SimplePingRequest, error) {
 	}
 
 	if ttl := r.URL.Query().Get(ParamTTL); ttl != "" {
-		if strings.HasPrefix(ttl, "auto(") || ttl == "auto" {
-			autoTTL, err := ParseToAutoTTL(ttl)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse ttl: %v", err)
-			}
-			result.TTL = autoTTL
-		} else if strings.HasPrefix(ttl, "range(") {
-			rangeTTL, err := ParseToRangeTTL(ttl)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse ttl: %v", err)
-			}
-			result.TTL = rangeTTL
-		} else {
-			ints, err := pkgutils.ParseInts(ttl)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse ttl: %v", err)
-			}
-			result.TTL = &RangeTTL{TTLs: ints}
+		parsed, err := ParseTTL(ttl)
+		if err != nil {
+			return nil, err
 		}
+		result.TTL = parsed
 	} else {
 		result.TTL = &RangeTTL{TTLs: []int{defaultTTL}}
 	}
@@ -361,6 +347,32 @@ func (pr *SimplePingRequest) ToURLValues() url.Values {
 	}
 
 	return vals
+}
+
+// ParseTTL parses the stable TTL expression shared by HTTP and backhaul requests.
+func ParseTTL(ttl string) (TTLGenerator, error) {
+	if strings.HasPrefix(ttl, "auto(") || ttl == "auto" {
+		autoTTL, err := ParseToAutoTTL(ttl)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse ttl: %v", err)
+		}
+		return autoTTL, nil
+	}
+	if strings.HasPrefix(ttl, "range(") {
+		rangeTTL, err := ParseToRangeTTL(ttl)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse ttl: %v", err)
+		}
+		return rangeTTL, nil
+	}
+	ints, err := pkgutils.ParseInts(ttl)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse ttl: %v", err)
+	}
+	if len(ints) == 0 {
+		return nil, fmt.Errorf("failed to parse ttl: empty range")
+	}
+	return &RangeTTL{TTLs: ints}, nil
 }
 
 type TTLGenerator interface {

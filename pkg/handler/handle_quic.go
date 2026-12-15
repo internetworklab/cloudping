@@ -1,159 +1,84 @@
 package handler
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
-	pkgauth "github.com/internetworklab/cloudping/pkg/auth"
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
 	quicGo "github.com/quic-go/quic-go"
 )
 
 type QUICHandler struct {
-	Cr                *pkgnodereg.ConnRegistry
-	Timeout           time.Duration
-	Listener          *quicGo.Listener
-	ShouldValidateJWT bool
-	JWTValidator      pkgauth.JWTValidator
+	Control  *pkgnodereg.ControlServer
+	Timeout  time.Duration
+	Listener *quicGo.Listener
 }
 
-func (handler *QUICHandler) handleMessage(ctx context.Context, key string, stream *quicGo.Stream, msg []byte) error {
-	cr := handler.Cr
-	var payload pkgnodereg.MessagePayload
-	err := json.Unmarshal(msg, &payload)
-	if err != nil {
-		return fmt.Errorf("failed to unmarshal message from %s: %v", key, err)
-	}
-
-	if payload.Register != nil {
-		var registeredClaims *jwt.RegisteredClaims = nil
-		if handler.ShouldValidateJWT {
-			tokenString := payload.Register.Token
-			if tokenString == nil {
-				return fmt.Errorf("token string is nil")
-			}
-			registeredClaims, _, err = handler.JWTValidator.ParseToken(ctx, *tokenString)
-			if err != nil {
-				return fmt.Errorf("failed to validate JWT of peer %s: %v", key, err)
-			}
-		}
-
-		if err := cr.Register(key, *payload.Register, registeredClaims); err != nil {
-			return fmt.Errorf("failed to register connection from %s: %v", key, err)
-		}
-	}
-	if payload.Echo != nil {
-		if payload.Echo.Direction == pkgnodereg.EchoDirectionC2S {
-			cr.UpdateHeartbeat(key)
-			responsePayload := pkgnodereg.MessagePayload{
-				Echo: &pkgnodereg.EchoPayload{
-					Direction:       pkgnodereg.EchoDirectionS2C,
-					CorrelationID:   payload.Echo.CorrelationID,
-					ServerTimestamp: uint64(time.Now().UnixMilli()),
-					Timestamp:       payload.Echo.Timestamp,
-					SeqID:           payload.Echo.SeqID,
-				},
-			}
-			err := json.NewEncoder(stream).Encode(responsePayload)
-			if err != nil {
-				return fmt.Errorf("failed to marshal response payload for sending to %s: %v", key, err)
-			}
-		}
-	}
-	if payload.AttributesAnnouncement != nil {
-		cr.SetAttributes(key, payload.AttributesAnnouncement)
-	}
-	return nil
-}
-
-func (h *QUICHandler) Serve() {
-	log.Printf("Serving QUIC listener on %s", h.Listener.Addr())
+func (handler *QUICHandler) Serve() {
+	log.Printf("Serving QUIC agent control listener on %s", handler.Listener.Addr())
 	for {
-		conn, err := h.Listener.Accept(context.Background())
+		connection, err := handler.Listener.Accept(context.Background())
 		if err != nil {
-			log.Printf("failed to accept connection: %v", err)
 			return
 		}
-		log.Printf("Accepted QUIC connection: %p %s", conn, conn.RemoteAddr())
-		key := uuid.New().String()
-		go h.Handle(conn, key)
+		go handler.Handle(connection, uuid.NewString())
 	}
 }
 
-func (h *QUICHandler) Handle(conn *quicGo.Conn, remoteKey string) {
-	cr := h.Cr
-	ctx := conn.Context()
-
-	cr.OpenConnection(remoteKey, conn)
-	log.Printf("Connection opened for %s, total connections: %d", remoteKey, cr.Count())
-
+func (handler *QUICHandler) Handle(connection *quicGo.Conn, remoteKey string) {
+	handler.Control.Registry.OpenConnection(remoteKey)
 	defer func() {
-		log.Printf("Closing QUIC connection: %s", remoteKey)
-		err := conn.CloseWithError(quicGo.ApplicationErrorCode(quicGo.NoError), "Connection closed by server")
+		_ = connection.CloseWithError(quicGo.ApplicationErrorCode(quicGo.NoError), "hub closed control connection")
+		handler.Control.Registry.CloseConnection(remoteKey)
+	}()
+	streamErrors := make(chan error, 1)
+	for {
+		stream, err := connection.AcceptStream(connection.Context())
 		if err != nil {
-			log.Printf("Failed to close QUIC connection for %s: %v", remoteKey, err)
+			return
 		}
-		cr.CloseConnection(remoteKey)
-		log.Printf("Connection closed for %s, remaining connections: %d", remoteKey, cr.Count())
-	}()
-
-	var gcTimer *time.Timer = nil
-	if int64(h.Timeout) == 0 {
-		panic("timeout is not set")
-	}
-	gcTimer = time.NewTimer(h.Timeout)
-	defer func() {
-		if gcTimer != nil {
-			gcTimer.Stop()
-			gcTimer = nil
-		}
-	}()
-
-	connErrCh := make(chan error, 1)
-
-	go func(conn *quicGo.Conn) {
-		for {
-			log.Printf("Accepting stream from connection: %s", remoteKey)
-			stream, err := conn.AcceptStream(context.Background())
-			if err != nil {
-				connErrCh <- fmt.Errorf("failed to accept stream: %v", err)
-				return
+		go func() {
+			defer stream.Close()
+			if err := handler.serveStream(connection, remoteKey, stream); err != nil {
+				select {
+				case streamErrors <- err:
+				default:
+				}
+				_ = connection.CloseWithError(quicGo.ApplicationErrorCode(quicGo.NoError), "control stream failed")
 			}
-			streamId := stream.StreamID()
-			log.Printf("Accepted stream: %p %d from connection: %s", stream, streamId, remoteKey)
-
-			go func(stream *quicGo.Stream) {
-				defer stream.Close()
-				defer log.Printf("Closing stream: %p %d of connection: %s", stream, streamId, remoteKey)
-				scanner := bufio.NewScanner(stream)
-				for scanner.Scan() {
-					line := scanner.Bytes()
-					if err := h.handleMessage(ctx, remoteKey, stream, line); err != nil {
-						connErrCh <- fmt.Errorf("failed to handle text message from %s: %v", remoteKey, err)
-						return
-					}
-					gcTimer.Reset(h.Timeout)
-				}
-				if err := scanner.Err(); err != nil {
-					connErrCh <- fmt.Errorf("failed to scan stream of connection: %s: %v", remoteKey, err)
-					return
-				}
-			}(stream)
+		}()
+		select {
+		case err := <-streamErrors:
+			log.Printf("Agent QUIC control failed: %v", err)
+			return
+		default:
 		}
-	}(conn)
+	}
+}
 
-	select {
-	case <-gcTimer.C:
-		log.Printf("Garbage collection timeout for %s, closing connection", remoteKey)
-	case err := <-connErrCh:
+func (handler *QUICHandler) serveStream(connection *quicGo.Conn, remoteKey string, stream *quicGo.Stream) error {
+	decoder := json.NewDecoder(stream)
+	encoder := json.NewEncoder(stream)
+	for {
+		if handler.Timeout > 0 {
+			_ = stream.SetReadDeadline(time.Now().Add(handler.Timeout))
+		}
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return fmt.Errorf("read agent control message: %w", err)
+		}
+		response, err := handler.Control.Handle(connection.Context(), remoteKey, raw)
 		if err != nil {
-			log.Printf("Connection error for %s: %v", remoteKey, err)
+			return err
+		}
+		if response != nil {
+			if err := encoder.Encode(response); err != nil {
+				return fmt.Errorf("write agent control response: %w", err)
+			}
 		}
 	}
 }
