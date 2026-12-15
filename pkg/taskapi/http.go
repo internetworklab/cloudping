@@ -180,6 +180,14 @@ func (h *Hub) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	canonical, _ := json.Marshal(request)
 	digest := sha256.Sum256(canonical)
+	if normalizer, ok := h.config.Executor.(task.SpecNormalizer); ok {
+		normalized, err := normalizer.NormalizeSpec(r.Context(), request.Kind, request.Spec)
+		if err != nil {
+			writeProblem(w, r, err)
+			return
+		}
+		request.Spec = normalized
+	}
 	created, err := task.NewTask(uuid.NewString(), owner, request.Kind, request.Spec, request.Client, time.Now())
 	if err != nil {
 		writeProblem(w, r, err)

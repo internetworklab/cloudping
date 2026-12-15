@@ -49,6 +49,13 @@ go test -v ./e2e
 
 ## 已实现用例
 
+### 生产 Agent Executor
+
+- 普通 Mongo hub 默认装配 `agent` executor；`none` 关闭执行，`mock` 仍需显式启用。旧 `/ping` 行为不变。
+- `agent_executor_test.go` 使用真实 HTTP mock agent 和 ConnRegistry，执行生产 `agentexec`，再经 CLI/WebRTC/NDJSON 读取 MongoDB 已提交事件。
+- 覆盖 Ping 请求参数与多 cell、Traceroute 每轮独立请求和 sample_seq、重复快照增量、last-hop 提前结束、source/transport/策略/断流错误和原始错误脱敏。
+- 旧 agent 没有 `agent_event_id`，测试明确保持 null，不把 Store 幂等误写成旧协议 exactly-once。
+
 ### 任务型 CLI（WebRTC 优先）
 
 - `sources ls` 从 `/v1/sources` 输出稳定表格，不暴露原始 registry、endpoint 或 claims。
@@ -125,7 +132,7 @@ export CLOUDPING_HUB_URL='http://127.0.0.1:8082'
 
 ## 明确未覆盖
 
-- 真实 agent/QUIC 调度、旧 `/ping` adapter、完整 controller lease/failover、desired-state 与 tombstone API。
+- 真实公网 agent、raw socket 权限和 QUIC transport 部署验收；当前生产 executor 的协议测试使用 HTTP mock agent。旧 `/ping` 内部迁移、完整 controller lease/failover、desired-state 与 tombstone API 仍未实现。
 - 浏览器、公网 NAT、TURN UDP/TCP/TLS、Trickle ICE、多 hub change-stream resume token 恢复。
 - 前端 snapshot/live 双 map；其比较函数已有 Go 单元测试，但尚未接入 Web。
 - 生产级背压暂停/恢复、多订阅压力、hub 重启与 MongoDB 故障注入。

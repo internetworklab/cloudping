@@ -14,8 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/internetworklab/cloudping/pkg/agentexec"
 	"github.com/internetworklab/cloudping/pkg/hubconfig"
 	"github.com/internetworklab/cloudping/pkg/hubconfigmongo"
+	"github.com/internetworklab/cloudping/pkg/nodereg"
 	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
 	"github.com/internetworklab/cloudping/pkg/taskapi"
@@ -47,10 +49,11 @@ func filteredWebRTCAPI(additionalIP net.IP) *webrtc.API {
 }
 
 type testEnvironmentOptions struct {
-	iceConfig *hubconfig.ICEConfig
-	relayOnly bool
-	turnIP    net.IP
-	mockTasks bool
+	iceConfig     *hubconfig.ICEConfig
+	relayOnly     bool
+	turnIP        net.IP
+	mockTasks     bool
+	agentRegistry *nodereg.ConnRegistry
 }
 
 func newTestEnvironment(t *testing.T) *testEnvironment {
@@ -95,6 +98,10 @@ func newTestEnvironmentWithOptions(t *testing.T, environmentOptions testEnvironm
 	if environmentOptions.mockTasks {
 		hubConfig.Sources = source.StaticProvider{{SourceID: "mock-source", NodeName: "mock-source", CountryCode: "US", City: "Test City", Capabilities: []string{"ping", "udp"}}}
 		hubConfig.Executor = &taskmock.Executor{Store: store}
+	}
+	if environmentOptions.agentRegistry != nil {
+		hubConfig.Sources = &source.RegistryProvider{Registry: environmentOptions.agentRegistry}
+		hubConfig.Executor = &agentexec.Executor{Store: store, ConnRegistry: environmentOptions.agentRegistry}
 	}
 	hub := taskapi.New(store, hubConfig)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

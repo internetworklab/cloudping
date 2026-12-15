@@ -64,6 +64,11 @@ type Executor interface {
 	Execute(ctx context.Context, created Task) error
 }
 
+// SpecNormalizer is an optional executor capability applied before an immutable plan is created.
+type SpecNormalizer interface {
+	NormalizeSpec(ctx context.Context, kind Kind, spec Spec) (Spec, error)
+}
+
 type Store interface {
 	CreateTask(ctx context.Context, task Task, idempotencyKey, requestHash string) (CreateResult, error)
 	GetTask(ctx context.Context, taskID, ownerID string) (Task, error)

@@ -324,6 +324,7 @@ type mtrKey struct {
 type mtrRenderer struct {
 	renderBase
 	stats       map[mtrKey]*mtrStats
+	issues      []string
 	interactive bool
 }
 
@@ -348,6 +349,20 @@ func (r *mtrRenderer) Handle(message task.StreamMessage) error {
 	record, err := routeRecordFromEvent(event)
 	if err != nil {
 		return err
+	}
+	if record.payload.Duplicate {
+		return nil
+	}
+	if status := record.event.Outcome.Status; status != "ok" && status != "timeout" {
+		message := status
+		if record.event.Error != nil {
+			message = record.event.Error.Message
+		}
+		r.issues = append(r.issues, fmt.Sprintf("%s: %s", record.sourceID, message))
+		if r.interactive {
+			r.redraw(true)
+		}
+		return r.writeErr
 	}
 	stats := r.stats[mtrKey{sourceID: record.sourceID, hop: record.hop}]
 	if stats == nil {
@@ -404,6 +419,9 @@ func (r *mtrRenderer) redraw(clear bool) {
 			}
 			fmt.Fprintf(&buffer, "%4d.|-- %-20s %6.1f%% %5d %7.3f %7.3f %7.3f %7.3f\n", hop, peer, loss, stats.sent, last, average, best, stats.worst)
 		}
+	}
+	for _, issue := range r.issues {
+		fmt.Fprintf(&buffer, "%s\n", issue)
 	}
 	if clear {
 		r.printf("\x1b[H\x1b[2J")

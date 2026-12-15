@@ -17,4 +17,4 @@ export CLOUDPING_TEST_TURN_URL="${CLOUDPING_TEST_TURN_URL:-turn:${TURN_EXTERNAL_
 export CLOUDPING_TEST_TURN_USERNAME="${CLOUDPING_TEST_TURN_USERNAME:-cloudping-e2e}"
 export CLOUDPING_TEST_TURN_CREDENTIAL="${CLOUDPING_TEST_TURN_CREDENTIAL:-cloudping-e2e-password}"
 
-go test -count=1 ./pkg/task ./pkg/taskapi ./pkg/taskmongo ./pkg/hubconfig ./pkg/hubconfigmongo ./pkg/source ./pkg/taskclient ./pkg/taskmock ./pkg/cli ./e2e
+go test -count=1 ./pkg/task ./pkg/taskapi ./pkg/taskmongo ./pkg/hubconfig ./pkg/hubconfigmongo ./pkg/source ./pkg/taskclient ./pkg/taskmock ./pkg/agentexec ./pkg/cli ./e2e

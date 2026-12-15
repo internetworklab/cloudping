@@ -40,14 +40,14 @@ const (
 	defaultRemotePingerPath = "/simpleping"
 )
 
-func getConnWithCapability(connRegistry *pkgnodereg.ConnRegistry, from string, capability string) *pkgnodereg.ConnRegistryData {
+func GetConnWithCapability(connRegistry *pkgnodereg.ConnRegistry, from string, capability string) *pkgnodereg.ConnRegistryData {
 	if connRegistry == nil {
 		return nil
 	}
 
 	regData, err := connRegistry.SearchByAttributes(pkgnodereg.ConnectionAttributes{
-		pkgnodereg.AttributeKeyPingCapability: "true",
-		pkgnodereg.AttributeKeyNodeName:       from,
+		capability:                      "true",
+		pkgnodereg.AttributeKeyNodeName: from,
 	})
 	if err != nil {
 		log.Printf("Failed to search by attributes: %v", err)
@@ -62,6 +62,10 @@ func getConnWithCapability(connRegistry *pkgnodereg.ConnRegistry, from string, c
 	return regData.Clone()
 }
 
+func getConnWithCapability(connRegistry *pkgnodereg.ConnRegistry, from string, capability string) *pkgnodereg.ConnRegistryData {
+	return GetConnWithCapability(connRegistry, from, capability)
+}
+
 func tryStripPort(addrport string) string {
 	host, _, err := net.SplitHostPort(addrport)
 	if err == nil {
@@ -70,7 +74,7 @@ func tryStripPort(addrport string) string {
 	return addrport
 }
 
-func getTransport(regData *pkgnodereg.ConnRegistryData) (*string, *http.Client) {
+func GetTransport(regData *pkgnodereg.ConnRegistryData) (*string, *http.Client) {
 	if regData.QUICConn != nil {
 		tr := &quicHttp3.Transport{}
 		httpClient := &http.Client{
@@ -97,7 +101,11 @@ func getTransport(regData *pkgnodereg.ConnRegistryData) (*string, *http.Client) 
 	return nil, nil
 }
 
-func checkRemotePingerPolicy(ctx context.Context, regData *pkgnodereg.ConnRegistryData, target string, resolver *net.Resolver, outOfRangePolicy OutOfRespondRangePolicy) bool {
+func getTransport(regData *pkgnodereg.ConnRegistryData) (*string, *http.Client) {
+	return GetTransport(regData)
+}
+
+func CheckRemotePingerPolicy(ctx context.Context, regData *pkgnodereg.ConnRegistryData, target string, resolver *net.Resolver, outOfRangePolicy OutOfRespondRangePolicy) bool {
 	// When OutOfRange policy is 'deny', the hub will carefully consider the RespondRange attribute announced by the agent,
 	// and make sure the ping request won't be distributed to whom that are not desired.
 	if outOfRangePolicy == ORPolicyDeny && regData.Attributes[pkgnodereg.AttributeKeyRespondRange] != "" {
@@ -127,6 +135,10 @@ func checkRemotePingerPolicy(ctx context.Context, regData *pkgnodereg.ConnRegist
 		}
 	}
 	return true
+}
+
+func checkRemotePingerPolicy(ctx context.Context, regData *pkgnodereg.ConnRegistryData, target string, resolver *net.Resolver, outOfRangePolicy OutOfRespondRangePolicy) bool {
+	return CheckRemotePingerPolicy(ctx, regData, target, resolver, outOfRangePolicy)
 }
 
 func RespondError(w http.ResponseWriter, err error, status int) {

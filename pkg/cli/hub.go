@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/internetworklab/cloudping/pkg/agentexec"
 	pkgauth "github.com/internetworklab/cloudping/pkg/auth"
 	pkghandler "github.com/internetworklab/cloudping/pkg/handler"
 	"github.com/internetworklab/cloudping/pkg/hubconfigmongo"
@@ -93,7 +94,7 @@ type HubCmd struct {
 
 	MongoDBURIFromEnv string   `name:"mongodb-uri-from-env" help:"Name of the environment variable containing the MongoDB URI; enables persistent Task and WebRTC APIs when set" default:"CLOUDPING_MONGODB_URI"`
 	MongoDBDatabase   string   `name:"mongodb-database" help:"MongoDB database used by persistent Task APIs" default:"cloudping"`
-	TaskExecutor      string   `name:"task-executor" help:"Persistent Task executor; mock is for explicit local development only" enum:"none,mock" default:"none"`
+	TaskExecutor      string   `name:"task-executor" help:"Persistent Task executor: agent, none, or explicit local mock" enum:"none,agent,mock" default:"agent"`
 	MockTaskSources   []string `name:"mock-task-source" help:"Source name exposed by the mock executor; repeat for multiple sources"`
 }
 
@@ -342,7 +343,7 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 
 	executorName := hubCmd.TaskExecutor
 	if executorName == "" {
-		executorName = "none"
+		executorName = "agent"
 	}
 	if executorName == "mock" && len(hubCmd.MockTaskSources) == 0 {
 		return fmt.Errorf("mock Task executor requires at least one --mock-task-source")
@@ -375,7 +376,14 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		cancelMongo()
 		var sourceProvider source.Provider = &source.RegistryProvider{Registry: cr, RequireLivenessCheck: hubCmd.RequireLivenessCheck}
 		var executor task.Executor
-		if executorName == "mock" {
+		switch executorName {
+		case "agent":
+			executor = &agentexec.Executor{
+				Store: store, ConnRegistry: cr, ClientTLSConfig: clientTLSConfig, Resolver: resolver, AgentResolver: &hubCmd.ResolverAddress,
+				OutOfRespondRangePolicy: pkghandler.OutOfRespondRangePolicy(hubCmd.OutOfRespondRangePolicy),
+				MinPktInterval:          minPktInterval, MaxPktTimeout: maxPktTimeout, PktCountClamp: hubCmd.PktCountClamp,
+			}
+		case "mock":
 			mockSources := make(source.StaticProvider, 0, len(hubCmd.MockTaskSources))
 			seen := make(map[string]struct{}, len(hubCmd.MockTaskSources))
 			for _, name := range hubCmd.MockTaskSources {
@@ -406,7 +414,7 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			defer cancelClose()
 			_ = store.Close(closeCtx)
 		}()
-		log.Printf("Registered persistent Task, NDJSON and WebRTC APIs using database %s", hubCmd.MongoDBDatabase)
+		log.Printf("Registered persistent Task, NDJSON and WebRTC APIs using database %s with %s executor", hubCmd.MongoDBDatabase, executorName)
 		log.Printf("Loaded ICE server configuration revision %d: server=%d client=%d", iceDocument.Revision, len(iceDocument.Server), len(iceDocument.Client))
 	}
 
