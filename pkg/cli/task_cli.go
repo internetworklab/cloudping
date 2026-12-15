@@ -32,11 +32,18 @@ type TaskCLICmd struct {
 	MTR     TaskMTRCmd   `cmd:"mtr" help:"Show repeated route and latency statistics through CloudPing"`
 }
 
-func (c *TaskCLICmd) newClient() (*taskclient.Client, error) {
-	hubURL := c.HubURL
-	if hubURL == "" {
-		hubURL = "http://127.0.0.1:8082"
+func (c *TaskCLICmd) resolvedHubURL() string {
+	if c.HubURL != "" {
+		return c.HubURL
 	}
+	if hubURL := os.Getenv("CLOUDPING_HUB_URL"); hubURL != "" {
+		return hubURL
+	}
+	return "http://127.0.0.1:8082"
+}
+
+func (c *TaskCLICmd) newClient() (*taskclient.Client, error) {
+	hubURL := c.resolvedHubURL()
 	envName := c.TokenFromEnv
 	if envName == "" {
 		envName = "CLOUDPING_JWT_TOKEN"

@@ -146,3 +146,44 @@ func TestKongTaskCLIHierarchyAndShortFlags(t *testing.T) {
 		t.Fatalf("traceroute parse command=%q value=%+v", context.Command(), root.Trace)
 	}
 }
+
+func TestTaskCLIHubURLPrecedence(t *testing.T) {
+	tests := []struct {
+		name     string
+		env      string
+		args     []string
+		expected string
+	}{
+		{name: "explicit flag beats environment", env: "http://env.example:9000", args: []string{"--hub-url=http://flag.example:9443", "sources", "ls"}, expected: "http://flag.example:9443"},
+		{name: "environment beats default", env: "http://env.example:9000", args: []string{"sources", "ls"}, expected: "http://env.example:9000"},
+		{name: "built-in default", env: "", args: []string{"sources", "ls"}, expected: "http://127.0.0.1:8082"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("CLOUDPING_HUB_URL", test.env)
+			var root TaskCLICmd
+			parser, err := kong.New(&root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := parser.Parse(test.args); err != nil {
+				t.Fatal(err)
+			}
+			if got := root.resolvedHubURL(); got != test.expected {
+				t.Fatalf("hub URL = %q, want %q", got, test.expected)
+			}
+		})
+	}
+}
+
+func TestTaskCLIHubURLDirectResolutionPrecedence(t *testing.T) {
+	t.Setenv("CLOUDPING_HUB_URL", "http://env.example:9000")
+	var root TaskCLICmd
+	if got := root.resolvedHubURL(); got != "http://env.example:9000" {
+		t.Fatalf("direct environment hub URL = %q", got)
+	}
+	root.HubURL = "http://flag.example:9443"
+	if got := root.resolvedHubURL(); got != "http://flag.example:9443" {
+		t.Fatalf("direct explicit hub URL = %q", got)
+	}
+}
