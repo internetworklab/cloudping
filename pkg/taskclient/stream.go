@@ -24,6 +24,23 @@ type SubscribeReport struct {
 	LastStreamSeq  int64
 }
 
+type SubscribeProgress struct {
+	OnStart func(Transport)
+	OnReady func(Transport)
+}
+
+func (p SubscribeProgress) start(transport Transport) {
+	if p.OnStart != nil {
+		p.OnStart(transport)
+	}
+}
+
+func (p SubscribeProgress) ready(transport Transport) {
+	if p.OnReady != nil {
+		p.OnReady(transport)
+	}
+}
+
 type HandlerError struct {
 	Err error
 }
@@ -89,6 +106,10 @@ func pointerValue(value *int64) int64 {
 }
 
 func (c *Client) Subscribe(ctx context.Context, taskID string, transport Transport, handle func(task.StreamMessage) error) (SubscribeReport, error) {
+	return c.SubscribeWithProgress(ctx, taskID, transport, handle, SubscribeProgress{})
+}
+
+func (c *Client) SubscribeWithProgress(ctx context.Context, taskID string, transport Transport, handle func(task.StreamMessage) error, progress SubscribeProgress) (SubscribeReport, error) {
 	if transport != TransportAuto && transport != TransportWebRTC && transport != TransportNDJSON {
 		return SubscribeReport{}, fmt.Errorf("transport must be auto, webrtc or ndjson")
 	}
@@ -97,7 +118,8 @@ func (c *Client) Subscribe(ctx context.Context, taskID string, transport Transpo
 	var rtcErr error
 	if transport == TransportAuto || transport == TransportWebRTC {
 		report.UsedTransports = append(report.UsedTransports, TransportWebRTC)
-		rtcErr = c.subscribeWebRTC(ctx, taskID, consumer)
+		progress.start(TransportWebRTC)
+		rtcErr = c.subscribeWebRTC(ctx, taskID, consumer, func() { progress.ready(TransportWebRTC) })
 		if rtcErr == nil {
 			report.LastStreamSeq = consumer.next - 1
 			return report, nil
@@ -109,7 +131,8 @@ func (c *Client) Subscribe(ctx context.Context, taskID string, transport Transpo
 		}
 	}
 	report.UsedTransports = append(report.UsedTransports, TransportNDJSON)
-	err := c.subscribeNDJSON(ctx, taskID, consumer)
+	progress.start(TransportNDJSON)
+	err := c.subscribeNDJSON(ctx, taskID, consumer, func() { progress.ready(TransportNDJSON) })
 	report.LastStreamSeq = consumer.next - 1
 	if err != nil && rtcErr != nil {
 		return report, fmt.Errorf("WebRTC subscription failed: %v; NDJSON fallback failed: %w", rtcErr, err)
@@ -117,7 +140,7 @@ func (c *Client) Subscribe(ctx context.Context, taskID string, transport Transpo
 	return report, err
 }
 
-func (c *Client) subscribeNDJSON(ctx context.Context, taskID string, consumer *streamConsumer) error {
+func (c *Client) subscribeNDJSON(ctx context.Context, taskID string, consumer *streamConsumer, onReady func()) error {
 	path := "/v1/tasks/" + taskID + "/events/stream?after_stream_seq=" + strconv.FormatInt(consumer.next-1, 10) + "&follow=true"
 	request, err := c.newRequest(ctx, http.MethodGet, path, nil)
 	if err != nil {
@@ -130,6 +153,9 @@ func (c *Client) subscribeNDJSON(ctx context.Context, taskID string, consumer *s
 	}
 	if response.StatusCode != http.StatusOK {
 		return decodeProblem(response)
+	}
+	if onReady != nil {
+		onReady()
 	}
 	defer response.Body.Close()
 	scanner := bufio.NewScanner(response.Body)

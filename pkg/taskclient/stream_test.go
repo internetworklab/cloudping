@@ -93,9 +93,22 @@ func TestWebRTCSubscriptionLoadsClientICEServers(t *testing.T) {
 		t.Fatal(err)
 	}
 	var messages []task.StreamMessage
-	report, err := environment.client.Subscribe(ctx, created.TaskID, TransportWebRTC, collectMessages(&messages))
+	var started, ready []Transport
+	progress := SubscribeProgress{
+		OnStart: func(transport Transport) { started = append(started, transport) },
+		OnReady: func(transport Transport) {
+			if len(messages) != 0 {
+				t.Errorf("ready callback followed %d messages", len(messages))
+			}
+			ready = append(ready, transport)
+		},
+	}
+	report, err := environment.client.SubscribeWithProgress(ctx, created.TaskID, TransportWebRTC, collectMessages(&messages), progress)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(started) != 1 || started[0] != TransportWebRTC || len(ready) != 1 || ready[0] != TransportWebRTC {
+		t.Fatalf("WebRTC progress start=%v ready=%v", started, ready)
 	}
 	if len(report.UsedTransports) != 1 || report.UsedTransports[0] != TransportWebRTC || report.LastStreamSeq == 0 {
 		t.Fatalf("WebRTC report = %+v", report)
@@ -129,9 +142,17 @@ func TestAutoFallbackResumesSameTaskWithoutDuplicateEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	var messages []task.StreamMessage
-	report, err := environment.client.Subscribe(ctx, created.TaskID, TransportAuto, collectMessages(&messages))
+	var started, ready []Transport
+	progress := SubscribeProgress{
+		OnStart: func(transport Transport) { started = append(started, transport) },
+		OnReady: func(transport Transport) { ready = append(ready, transport) },
+	}
+	report, err := environment.client.SubscribeWithProgress(ctx, created.TaskID, TransportAuto, collectMessages(&messages), progress)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(started) != 2 || started[0] != TransportWebRTC || started[1] != TransportNDJSON || len(ready) != 1 || ready[0] != TransportNDJSON {
+		t.Fatalf("fallback progress start=%v ready=%v", started, ready)
 	}
 	if len(report.UsedTransports) != 2 || report.UsedTransports[0] != TransportWebRTC || report.UsedTransports[1] != TransportNDJSON {
 		t.Fatalf("fallback report = %+v", report)

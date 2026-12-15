@@ -155,6 +155,10 @@ func (root *TaskCLICmd) startDynamicAgent(ctx context.Context) (dynamicAgentHand
 }
 
 func (root *TaskCLICmd) withDynamicSource(ctx context.Context, probe probeFlags, run func(probeFlags) error) error {
+	return root.withDynamicSourceProgress(ctx, probe, run, nil)
+}
+
+func (root *TaskCLICmd) withDynamicSourceProgress(ctx context.Context, probe probeFlags, run func(probeFlags) error, ui *cliUI) error {
 	if len(probe.Source) > 0 {
 		return run(probe)
 	}
@@ -164,10 +168,13 @@ func (root *TaskCLICmd) withDynamicSource(ctx context.Context, probe probeFlags,
 			return root.startDynamicAgent(ctx)
 		}
 	}
+	ui.start("Spawning probe agent")
 	agent, err := factory(ctx, root)
 	if err != nil {
+		ui.finish("failed")
 		return err
 	}
+	ui.finish("ok")
 	probe.Source = []string{agent.SourceName()}
 	runErr := run(probe)
 	closeErr := agent.Close()

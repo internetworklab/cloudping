@@ -28,7 +28,7 @@ func notifyRTCError(errs chan<- error, err error) {
 	}
 }
 
-func (c *Client) subscribeWebRTC(ctx context.Context, taskID string, consumer *streamConsumer) error {
+func (c *Client) subscribeWebRTC(ctx context.Context, taskID string, consumer *streamConsumer, onReady func()) error {
 	signalingTimeout := c.SignalingTimeout
 	if signalingTimeout <= 0 {
 		signalingTimeout = 15 * time.Second
@@ -110,6 +110,9 @@ func (c *Client) subscribeWebRTC(ctx context.Context, taskID string, consumer *s
 		return fmt.Errorf("DataChannel closed before opening")
 	case <-signalingCtx.Done():
 		return fmt.Errorf("open DataChannel: %w", signalingCtx.Err())
+	}
+	if onReady != nil {
+		onReady()
 	}
 	for {
 		select {

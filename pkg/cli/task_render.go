@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
@@ -213,18 +214,25 @@ type routeRecord struct {
 	sourceID string
 	sample   int64
 	hop      int
-	stream   int64
 	event    task.TaskEvent
 	payload  task.ProbePayload
 }
 
 type traceRenderer struct {
 	renderBase
-	records []routeRecord
+	multiSource bool
+	lastSamples map[string]int64
 }
 
 func newTraceRenderer(out io.Writer, created task.Task) *traceRenderer {
-	return &traceRenderer{renderBase: renderBase{created: created, out: out}, records: []routeRecord{}}
+	r := &traceRenderer{renderBase: renderBase{created: created, out: out}, multiSource: len(created.Plan.Sources) > 1, lastSamples: make(map[string]int64)}
+	for sourceIndex, source := range created.Plan.Sources {
+		if sourceIndex > 0 {
+			r.printf("\n")
+		}
+		r.printf("traceroute to %s from %s, %d hops max\n", created.Plan.Targets[0].Input, source.SourceID, created.Plan.Effective.MaxHops)
+	}
+	return r
 }
 
 func routeRecordFromEvent(event task.TaskEvent) (routeRecord, error) {
@@ -238,7 +246,39 @@ func routeRecordFromEvent(event task.TaskEvent) (routeRecord, error) {
 	if event.Outcome.Status == "ok" && (len(payload.RTTNS) == 0 || len(payload.Replies) == 0) {
 		return routeRecord{}, fmt.Errorf("successful route event is missing RTT or reply")
 	}
-	return routeRecord{sourceID: event.Source.SourceID, sample: event.Cell.SampleSeq, hop: payload.Hop, stream: event.StreamSeq, event: event, payload: payload}, nil
+	return routeRecord{sourceID: event.Source.SourceID, sample: event.Cell.SampleSeq, hop: payload.Hop, event: event, payload: payload}, nil
+}
+
+func (r *traceRenderer) printRecord(record routeRecord) {
+	prefix := ""
+	if r.multiSource {
+		prefix = record.sourceID + ": "
+	}
+	if r.created.Plan.Effective.Count > 1 && r.lastSamples[record.sourceID] != record.sample {
+		r.printf("%sRound %d\n", prefix, record.sample)
+		r.lastSamples[record.sourceID] = record.sample
+	}
+	if record.event.Outcome.Status == "timeout" {
+		r.printf("%s%2d  *\n", prefix, record.hop)
+		return
+	}
+	if record.event.Outcome.Status != "ok" {
+		r.printf("%s%2d  !%s\n", prefix, record.hop, record.event.Outcome.Status)
+		return
+	}
+	for index, reply := range record.payload.Replies {
+		rttMS := 0.0
+		if index < len(record.payload.RTTNS) {
+			rttMS = float64(record.payload.RTTNS[index]) / 1e6
+		} else {
+			rttMS = float64(record.payload.RTTNS[0]) / 1e6
+		}
+		peer := reply.Peer
+		if reply.RDNS != "" {
+			peer = fmt.Sprintf("%s (%s)", reply.RDNS, reply.Peer)
+		}
+		r.printf("%s%2d  %s  %.3f ms\n", prefix, record.hop, peer, rttMS)
+	}
 }
 
 func (r *traceRenderer) Handle(message task.StreamMessage) error {
@@ -253,60 +293,11 @@ func (r *traceRenderer) Handle(message task.StreamMessage) error {
 	if err != nil {
 		return err
 	}
-	r.records = append(r.records, record)
-	return nil
+	r.printRecord(record)
+	return r.writeErr
 }
 
 func (r *traceRenderer) Finish() error {
-	for sourceIndex, source := range r.created.Plan.Sources {
-		if sourceIndex > 0 {
-			r.printf("\n")
-		}
-		r.printf("traceroute to %s from %s, %d hops max\n", r.created.Plan.Targets[0].Input, source.SourceID, r.created.Plan.Effective.MaxHops)
-		records := make([]routeRecord, 0)
-		for _, record := range r.records {
-			if record.sourceID == source.SourceID {
-				records = append(records, record)
-			}
-		}
-		sort.Slice(records, func(i, j int) bool {
-			if records[i].sample != records[j].sample {
-				return records[i].sample < records[j].sample
-			}
-			if records[i].hop != records[j].hop {
-				return records[i].hop < records[j].hop
-			}
-			return records[i].stream < records[j].stream
-		})
-		lastSample := int64(-1)
-		for _, record := range records {
-			if r.created.Plan.Effective.Count > 1 && record.sample != lastSample {
-				r.printf("Round %d\n", record.sample)
-				lastSample = record.sample
-			}
-			if record.event.Outcome.Status == "timeout" {
-				r.printf("%2d  *\n", record.hop)
-				continue
-			}
-			if record.event.Outcome.Status != "ok" {
-				r.printf("%2d  !%s\n", record.hop, record.event.Outcome.Status)
-				continue
-			}
-			for index, reply := range record.payload.Replies {
-				rttMS := 0.0
-				if index < len(record.payload.RTTNS) {
-					rttMS = float64(record.payload.RTTNS[index]) / 1e6
-				} else {
-					rttMS = float64(record.payload.RTTNS[0]) / 1e6
-				}
-				peer := reply.Peer
-				if reply.RDNS != "" {
-					peer = fmt.Sprintf("%s (%s)", reply.RDNS, reply.Peer)
-				}
-				r.printf("%2d  %s  %.3f ms\n", record.hop, peer, rttMS)
-			}
-		}
-	}
 	return r.finishTask()
 }
 
@@ -330,6 +321,8 @@ type mtrRenderer struct {
 	stats       map[mtrKey]*mtrStats
 	issues      []string
 	interactive bool
+	started     bool
+	lastRedraw  time.Time
 }
 
 func newMTRRenderer(out io.Writer, created task.Task) *mtrRenderer {
@@ -364,7 +357,7 @@ func (r *mtrRenderer) Handle(message task.StreamMessage) error {
 		}
 		r.issues = append(r.issues, fmt.Sprintf("%s: %s", record.sourceID, message))
 		if r.interactive {
-			r.redraw(true)
+			r.redraw(false)
 		}
 		return r.writeErr
 	}
@@ -387,12 +380,15 @@ func (r *mtrRenderer) Handle(message task.StreamMessage) error {
 		stats.worst = max(stats.worst, rttMS)
 	}
 	if r.interactive {
-		r.redraw(true)
+		r.redraw(false)
 	}
 	return r.writeErr
 }
 
-func (r *mtrRenderer) redraw(clear bool) {
+func (r *mtrRenderer) redraw(force bool) {
+	if r.interactive && !force && time.Since(r.lastRedraw) < 50*time.Millisecond {
+		return
+	}
 	var buffer bytes.Buffer
 	for _, source := range r.created.Plan.Sources {
 		fmt.Fprintf(&buffer, "HOST: %s  TARGET: %s\n", source.SourceID, r.created.Plan.Targets[0].Input)
@@ -427,13 +423,27 @@ func (r *mtrRenderer) redraw(clear bool) {
 	for _, issue := range r.issues {
 		fmt.Fprintf(&buffer, "%s\n", issue)
 	}
-	if clear {
-		r.printf("\x1b[H\x1b[2J")
+	if r.interactive {
+		if r.started {
+			r.printf("\x1b8\x1b[0J")
+		} else {
+			r.printf("\x1b7\x1b[?25l")
+			r.started = true
+		}
+		r.lastRedraw = time.Now()
 	}
 	r.printf("%s", buffer.String())
 }
 
+func (r *mtrRenderer) restoreCursor() {
+	if r.interactive && r.started {
+		r.printf("\x1b[?25h")
+		r.started = false
+	}
+}
+
 func (r *mtrRenderer) Finish() error {
-	r.redraw(r.interactive)
+	r.redraw(true)
+	r.restoreCursor()
 	return r.finishTask()
 }

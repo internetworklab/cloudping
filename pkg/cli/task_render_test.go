@@ -68,22 +68,31 @@ func TestPingRendererHumanOutputAndStatistics(t *testing.T) {
 	}
 }
 
-func TestTraceRendererSortsHopsAndMTRAggregatesWithoutANSI(t *testing.T) {
+func TestTraceRendererStreamsHopsImmediatelyAndMTRAggregatesWithoutANSI(t *testing.T) {
 	created := rendererTask(t, task.KindTraceroute, 3)
 	var traceOutput bytes.Buffer
 	trace := newTraceRenderer(&traceOutput, created)
+	if !strings.Contains(traceOutput.String(), "traceroute to 192.0.2.1 from S1") {
+		t.Fatalf("traceroute title was not printed immediately: %s", traceOutput.String())
+	}
 	if err := trace.Handle(rendererProbe(t, created, "probe.traceroute.hop.v1", 2, 1, 2, "timeout", 0)); err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(traceOutput.String(), " 2  *") {
+		t.Fatalf("first hop was buffered instead of streamed: %s", traceOutput.String())
 	}
 	if err := trace.Handle(rendererProbe(t, created, "probe.traceroute.hop.v1", 1, 1, 1, "ok", 1000000)); err != nil {
 		t.Fatal(err)
 	}
+	beforeFinish := traceOutput.String()
+	if strings.Index(beforeFinish, " 2  *") > strings.Index(beforeFinish, " 1  reply.mock.invalid") {
+		t.Fatalf("traceroute output does not follow arrival order:\n%s", beforeFinish)
+	}
 	if err := trace.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	text := traceOutput.String()
-	if strings.Index(text, " 1  reply.mock.invalid") > strings.Index(text, " 2  *") {
-		t.Fatalf("traceroute hops are not sorted:\n%s", text)
+	if traceOutput.String() != beforeFinish {
+		t.Fatalf("traceroute Finish duplicated buffered output:\n%s", traceOutput.String())
 	}
 	var mtrOutput bytes.Buffer
 	mtr := newMTRRenderer(&mtrOutput, created)
@@ -99,7 +108,7 @@ func TestTraceRendererSortsHopsAndMTRAggregatesWithoutANSI(t *testing.T) {
 	if err := mtr.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	text = mtrOutput.String()
+	text := mtrOutput.String()
 	for _, expected := range []string{"HOST: S1", "33.3%", "3.000", "2.000", "1.000"} {
 		if !strings.Contains(text, expected) {
 			t.Errorf("MTR output missing %q:\n%s", expected, text)
@@ -107,6 +116,38 @@ func TestTraceRendererSortsHopsAndMTRAggregatesWithoutANSI(t *testing.T) {
 	}
 	if strings.Contains(text, "\x1b[") {
 		t.Fatalf("non-TTY MTR output contains ANSI: %q", text)
+	}
+}
+
+func TestMTRInteractiveRedrawsOnlyPanelAndRestoresCursor(t *testing.T) {
+	created := rendererTask(t, task.KindTraceroute, 2)
+	var output bytes.Buffer
+	mtr := newMTRRenderer(&output, created)
+	mtr.interactive = true
+	if err := mtr.Handle(rendererProbe(t, created, "probe.traceroute.hop.v1", 1, 1, 1, "ok", 1000000)); err != nil {
+		t.Fatal(err)
+	}
+	first := output.String()
+	if !strings.Contains(first, "\x1b7\x1b[?25l") || !strings.Contains(first, "HOST: S1") {
+		t.Fatalf("initial interactive frame = %q", first)
+	}
+	if err := mtr.Handle(rendererProbe(t, created, "probe.traceroute.hop.v1", 2, 2, 1, "ok", 2000000)); err != nil {
+		t.Fatal(err)
+	}
+	if output.String() != first {
+		t.Fatal("interactive redraw was not throttled")
+	}
+	if err := mtr.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	text := output.String()
+	for _, forbidden := range []string{"\x1b[H", "\x1b[2J"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("interactive MTR still clears the whole screen: %q", text)
+		}
+	}
+	if !strings.Contains(text, "\x1b8\x1b[0J") || !strings.HasSuffix(text, "\x1b[?25h") {
+		t.Fatalf("interactive MTR did not restore the panel and cursor: %q", text)
 	}
 }
 

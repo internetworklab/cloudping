@@ -15,13 +15,14 @@ import (
 	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
 	"github.com/internetworklab/cloudping/pkg/taskclient"
+	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 )
 
 type TaskAPIClient interface {
 	Sources(ctx context.Context) ([]source.Info, error)
 	CreateTask(ctx context.Context, kind task.Kind, spec task.Spec) (task.Task, error)
 	CancelTask(ctx context.Context, taskID string) error
-	Subscribe(ctx context.Context, taskID string, transport taskclient.Transport, handle func(task.StreamMessage) error) (taskclient.SubscribeReport, error)
+	SubscribeWithProgress(ctx context.Context, taskID string, transport taskclient.Transport, handle func(task.StreamMessage) error, progress taskclient.SubscribeProgress) (taskclient.SubscribeReport, error)
 }
 
 type TaskCLICmd struct {
@@ -207,21 +208,27 @@ func (cmd *probeFlags) transport() taskclient.Transport {
 	return cmd.Transport
 }
 
-func (cmd *TaskPingCmd) Run(root *TaskCLICmd) error {
+func (cmd *TaskPingCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedContext) error {
+	ui := &cliUI{out: os.Stdout}
+	ui.banner(sharedCtx.BuildVersion)
 	client, err := root.newClient()
 	if err != nil {
 		return err
 	}
 	return runWithSignals(func(ctx context.Context) error {
-		return root.withDynamicSource(ctx, cmd.Probe, func(probe probeFlags) error {
+		return root.withDynamicSourceProgress(ctx, cmd.Probe, func(probe probeFlags) error {
 			updated := *cmd
 			updated.Probe = probe
-			return updated.RunWithClient(ctx, client, os.Stdout)
-		})
+			return updated.runWithClientUI(ctx, client, os.Stdout, ui)
+		}, ui)
 	})
 }
 
 func (cmd *TaskPingCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
+	return cmd.runWithClientUI(ctx, client, out, nil)
+}
+
+func (cmd *TaskPingCmd) runWithClientUI(ctx context.Context, client TaskAPIClient, out io.Writer, ui *cliUI) error {
 	if cmd.Count < 0 {
 		return fmt.Errorf("count must be non-negative")
 	}
@@ -233,59 +240,71 @@ func (cmd *TaskPingCmd) RunWithClient(ctx context.Context, client TaskAPIClient,
 	if err != nil {
 		return err
 	}
-	return runMeasurement(ctx, client, task.KindPing, spec, cmd.Probe.transport(), func(created task.Task) measurementRenderer {
+	return runMeasurementWithUI(ctx, client, task.KindPing, spec, cmd.Probe.transport(), func(created task.Task) measurementRenderer {
 		return newPingRenderer(out, created)
-	})
+	}, ui)
 }
 
-func (cmd *TaskTraceCmd) Run(root *TaskCLICmd) error {
+func (cmd *TaskTraceCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedContext) error {
+	ui := &cliUI{out: os.Stdout}
+	ui.banner(sharedCtx.BuildVersion)
 	client, err := root.newClient()
 	if err != nil {
 		return err
 	}
 	return runWithSignals(func(ctx context.Context) error {
-		return root.withDynamicSource(ctx, cmd.Probe, func(probe probeFlags) error {
+		return root.withDynamicSourceProgress(ctx, cmd.Probe, func(probe probeFlags) error {
 			updated := *cmd
 			updated.Probe = probe
-			return updated.RunWithClient(ctx, client, os.Stdout)
-		})
+			return updated.runWithClientUI(ctx, client, os.Stdout, ui)
+		}, ui)
 	})
 }
 
 func (cmd *TaskTraceCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
+	return cmd.runWithClientUI(ctx, client, out, nil)
+}
+
+func (cmd *TaskTraceCmd) runWithClientUI(ctx context.Context, client TaskAPIClient, out io.Writer, ui *cliUI) error {
 	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, cmd.Count)
 	if err != nil {
 		return err
 	}
 	spec.FirstTTL, spec.MaxHops = cmd.FirstTTL, cmd.MaxHops
-	return runMeasurement(ctx, client, task.KindTraceroute, spec, cmd.Probe.transport(), func(created task.Task) measurementRenderer {
+	return runMeasurementWithUI(ctx, client, task.KindTraceroute, spec, cmd.Probe.transport(), func(created task.Task) measurementRenderer {
 		return newTraceRenderer(out, created)
-	})
+	}, ui)
 }
 
-func (cmd *TaskMTRCmd) Run(root *TaskCLICmd) error {
+func (cmd *TaskMTRCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedContext) error {
+	ui := &cliUI{out: os.Stdout}
+	ui.banner(sharedCtx.BuildVersion)
 	client, err := root.newClient()
 	if err != nil {
 		return err
 	}
 	return runWithSignals(func(ctx context.Context) error {
-		return root.withDynamicSource(ctx, cmd.Probe, func(probe probeFlags) error {
+		return root.withDynamicSourceProgress(ctx, cmd.Probe, func(probe probeFlags) error {
 			updated := *cmd
 			updated.Probe = probe
-			return updated.RunWithClient(ctx, client, os.Stdout)
-		})
+			return updated.runWithClientUI(ctx, client, os.Stdout, ui)
+		}, ui)
 	})
 }
 
 func (cmd *TaskMTRCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
+	return cmd.runWithClientUI(ctx, client, out, nil)
+}
+
+func (cmd *TaskMTRCmd) runWithClientUI(ctx context.Context, client TaskAPIClient, out io.Writer, ui *cliUI) error {
 	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, cmd.Count)
 	if err != nil {
 		return err
 	}
 	spec.FirstTTL, spec.MaxHops = cmd.FirstTTL, cmd.MaxHops
-	return runMeasurement(ctx, client, task.KindTraceroute, spec, cmd.Probe.transport(), func(created task.Task) measurementRenderer {
+	return runMeasurementWithUI(ctx, client, task.KindTraceroute, spec, cmd.Probe.transport(), func(created task.Task) measurementRenderer {
 		return newMTRRenderer(out, created)
-	})
+	}, ui)
 }
 
 type measurementRenderer interface {
@@ -294,12 +313,35 @@ type measurementRenderer interface {
 }
 
 func runMeasurement(ctx context.Context, client TaskAPIClient, kind task.Kind, spec task.Spec, transport taskclient.Transport, factory func(task.Task) measurementRenderer) error {
+	return runMeasurementWithUI(ctx, client, kind, spec, transport, factory, nil)
+}
+
+func runMeasurementWithUI(ctx context.Context, client TaskAPIClient, kind task.Kind, spec task.Spec, transport taskclient.Transport, factory func(task.Task) measurementRenderer, ui *cliUI) error {
 	created, err := client.CreateTask(ctx, kind, spec)
 	if err != nil {
 		return err
 	}
 	renderer := factory(created)
-	_, subscribeErr := client.Subscribe(ctx, created.TaskID, transport, renderer.Handle)
+	defer func() {
+		if interactive, ok := renderer.(interface{ restoreCursor() }); ok {
+			interactive.restoreCursor()
+		}
+	}()
+	progress := taskclient.SubscribeProgress{}
+	if ui != nil {
+		progress.OnStart = ui.transportStart
+		progress.OnReady = ui.transportReady
+	}
+	_, subscribeErr := client.SubscribeWithProgress(ctx, created.TaskID, transport, renderer.Handle, progress)
+	if ui != nil && ui.active {
+		if subscribeErr == nil {
+			ui.finish("ok")
+		} else if ctx.Err() != nil {
+			ui.finish("interrupted")
+		} else {
+			ui.finish("failed")
+		}
+	}
 	if ctx.Err() != nil && (subscribeErr == nil || errors.Is(subscribeErr, context.Canceled)) {
 		if interrupted, ok := renderer.(interface{ ignoreCancellation() }); ok {
 			interrupted.ignoreCancellation()
