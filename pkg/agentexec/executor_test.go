@@ -32,7 +32,7 @@ func loopbackConfig() backhaul.Config {
 	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-	return backhaul.Config{WebRTCAPI: webrtc.NewAPI(webrtc.WithSettingEngine(settings)), SignalingTimeout: 5 * time.Second}
+	return backhaul.Config{SettingEngine: settings, SignalingTimeout: 5 * time.Second}
 }
 
 func newMockAgent(t *testing.T, registry *nodereg.ConnRegistry, name string, serve mockRunnerFunc) *mockAgent {

@@ -78,6 +78,21 @@ func (root *TaskCLICmd) token() string {
 	return os.Getenv(name)
 }
 
+func (root *TaskCLICmd) loadBackhaulConfig(ctx context.Context) (backhaul.Config, error) {
+	config := root.backhaulConfig
+	client, err := root.newClient()
+	if err != nil {
+		return backhaul.Config{}, err
+	}
+	servers, err := client.ICEServers(ctx)
+	if err != nil {
+		return backhaul.Config{}, fmt.Errorf("load dynamic agent ICE configuration: %w", err)
+	}
+	config.Configuration.ICEServers = servers
+	config.SignalingTimeout = root.BackhaulTimeout
+	return config, nil
+}
+
 func (root *TaskCLICmd) startDynamicAgentWithRunner(ctx context.Context, runner backhaul.ProbeRunner) (dynamicAgentHandle, error) {
 	token := root.token()
 	if token == "" {
@@ -96,8 +111,10 @@ func (root *TaskCLICmd) startDynamicAgentWithRunner(ctx context.Context, runner 
 	}
 	name := "cli-" + uuid.NewString()
 	attributes := agentpkg.DefaultAttributes(name)
-	rtcConfig := root.backhaulConfig
-	rtcConfig.SignalingTimeout = root.BackhaulTimeout
+	rtcConfig, err := root.loadBackhaulConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
 	agent := &pkgnodereg.NodeRegistrationAgent{
 		ServerAddress: controlURL, QUICServerAddress: root.BackhaulQUICAddress, NodeName: name,
 		ServerName: root.BackhaulServerName, CustomCertPool: customCAs, Token: &token, Ephemeral: true,

@@ -47,11 +47,16 @@ func (validator dynamicTestJWTValidator) ValidateToken(ctx context.Context, toke
 	return err == nil, "", err
 }
 
-func dynamicTestWebRTCAPI() *webrtc.API {
+func dynamicTestSettingEngine() webrtc.SettingEngine {
 	settings := webrtc.SettingEngine{}
 	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	return settings
+}
+
+func dynamicTestWebRTCAPI() *webrtc.API {
+	settings := dynamicTestSettingEngine()
 	return webrtc.NewAPI(webrtc.WithSettingEngine(settings))
 }
 
@@ -88,7 +93,7 @@ func TestDynamicAgentUsesHubTaskPipelineAndOwnerIsolation(t *testing.T) {
 	t.Setenv("CLOUDPING_TEST_DYNAMIC_AGENT_TOKEN", "test-token")
 	registry := nodereg.NewConnRegistry(safemap.NewSafeMap())
 	rtcAPI := dynamicTestWebRTCAPI()
-	backhaulHub := backhaul.NewHub(backhaul.Config{WebRTCAPI: rtcAPI, SignalingTimeout: 5 * time.Second})
+	backhaulHub := backhaul.NewHub(backhaul.Config{SettingEngine: dynamicTestSettingEngine(), SignalingTimeout: 5 * time.Second})
 	validator := dynamicTestJWTValidator{}
 	control := &nodereg.ControlServer{Registry: registry, Backhaul: backhaulHub, ShouldValidateJWT: true, JWTValidator: validator}
 	upgrader := &websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
@@ -105,7 +110,7 @@ func TestDynamicAgentUsesHubTaskPipelineAndOwnerIsolation(t *testing.T) {
 	defer tasks.Close()
 
 	root := &TaskCLICmd{HubURL: server.URL, TokenFromEnv: "CLOUDPING_TEST_DYNAMIC_AGENT_TOKEN", BackhaulTimeout: 5 * time.Second}
-	root.backhaulConfig = backhaul.Config{WebRTCAPI: rtcAPI, SignalingTimeout: 5 * time.Second}
+	root.backhaulConfig = backhaul.Config{SettingEngine: dynamicTestSettingEngine(), SignalingTimeout: 5 * time.Second}
 	runner := &dynamicTestRunner{}
 	root.dynamicAgentFactory = func(ctx context.Context, root *TaskCLICmd) (dynamicAgentHandle, error) {
 		return root.startDynamicAgentWithRunner(ctx, runner)
@@ -207,5 +212,29 @@ func TestDynamicAgentDerivesControlURLWithoutChangingDataPath(t *testing.T) {
 	root.BackhaulURL = "https://hub.example/not-websocket"
 	if _, err := root.controlWebSocketURL(); err == nil {
 		t.Fatal("HTTP backhaul URL was accepted as WebSocket control")
+	}
+}
+
+func TestDynamicAgentLoadsOrderedClientICEConfiguration(t *testing.T) {
+	t.Setenv("CLOUDPING_TEST_DYNAMIC_AGENT_TOKEN", "test-token")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/rtc/ice-servers" || r.Header.Get("Authorization") != "Bearer test-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ice_servers":[{"urls":["stun:stun.example.com:3478"]},{"urls":["turn:turn.example.com:3478?transport=udp"],"username":"test-user","credential":"test-password","credentialType":"password"}]}`))
+	}))
+	defer server.Close()
+	root := &TaskCLICmd{HubURL: server.URL, TokenFromEnv: "CLOUDPING_TEST_DYNAMIC_AGENT_TOKEN", BackhaulTimeout: 5 * time.Second}
+	config, err := root.loadBackhaulConfig(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(config.Configuration.ICEServers) != 2 || config.Configuration.ICEServers[0].URLs[0] != "stun:stun.example.com:3478" || config.Configuration.ICEServers[1].URLs[0] != "turn:turn.example.com:3478?transport=udp" {
+		t.Fatalf("client ICE order = %+v", config.Configuration.ICEServers)
+	}
+	if config.Configuration.ICEServers[1].Username != "test-user" || config.Configuration.ICEServers[1].Credential != "test-password" || config.SignalingTimeout != 5*time.Second {
+		t.Fatalf("client ICE conversion = %+v", config.Configuration.ICEServers)
 	}
 }

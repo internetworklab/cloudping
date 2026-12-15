@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -30,6 +31,7 @@ type ICEServer struct {
 	Username       string   `json:"username,omitempty" bson:"username,omitempty"`
 	Credential     string   `json:"credential,omitempty" bson:"credential,omitempty"`
 	CredentialType string   `json:"credentialType,omitempty" bson:"credential_type,omitempty"`
+	Priority       int      `json:"priority,omitempty" bson:"priority,omitempty"`
 	Origins        []string `json:"origins,omitempty" bson:"origins,omitempty"`
 }
 
@@ -39,6 +41,7 @@ func (s *ICEServer) UnmarshalJSON(data []byte) error {
 		Username       string          `json:"username"`
 		Credential     string          `json:"credential"`
 		CredentialType string          `json:"credentialType"`
+		Priority       int             `json:"priority"`
 		Origins        []string        `json:"origins"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -57,7 +60,7 @@ func (s *ICEServer) UnmarshalJSON(data []byte) error {
 		}
 		urls = []string{single}
 	}
-	*s = ICEServer{URLs: urls, Username: raw.Username, Credential: raw.Credential, CredentialType: raw.CredentialType, Origins: raw.Origins}
+	*s = ICEServer{URLs: urls, Username: raw.Username, Credential: raw.Credential, CredentialType: raw.CredentialType, Priority: raw.Priority, Origins: raw.Origins}
 	return nil
 }
 
@@ -164,6 +167,8 @@ func NormalizeICEConfig(input ICEConfig) (ICEConfig, error) {
 			}
 		}
 	}
+	sort.SliceStable(output.Server, func(i, j int) bool { return output.Server[i].Priority < output.Server[j].Priority })
+	sort.SliceStable(output.Client, func(i, j int) bool { return output.Client[i].Priority < output.Client[j].Priority })
 	return output, nil
 }
 
@@ -206,7 +211,14 @@ func normalizeICEServer(input ICEServer) (ICEServer, error) {
 	if credentialType != CredentialTypePassword {
 		return ICEServer{}, fmt.Errorf("only credentialType password is supported")
 	}
-	output := ICEServer{Username: input.Username, Credential: input.Credential, CredentialType: credentialType, URLs: make([]string, 0, len(input.URLs)), Origins: make([]string, 0, len(input.Origins))}
+	priority := input.Priority
+	if priority == 0 {
+		priority = 100
+	}
+	if priority < 1 || priority > 65535 {
+		return ICEServer{}, fmt.Errorf("priority must be between 1 and 65535")
+	}
+	output := ICEServer{Username: input.Username, Credential: input.Credential, CredentialType: credentialType, Priority: priority, URLs: make([]string, 0, len(input.URLs)), Origins: make([]string, 0, len(input.Origins))}
 	seenURLs := make(map[string]struct{}, len(input.URLs))
 	hasTurn := false
 	for _, rawURL := range input.URLs {

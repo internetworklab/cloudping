@@ -71,7 +71,9 @@ maxPacketLifeTime = unset
 negotiated = false
 ```
 
-agent 是唯一初始 offerer，因此没有双 offerer glare，也不需要 Perfect Negotiation。
+agent 是唯一初始 offerer，因此没有双 offerer glare，也不需要 Perfect Negotiation。DTLS 角色固定为 client/agent offer 携带 `a=setup:actpass`，hub answerer 通过 Pion `SetAnsweringDTLSRole(DTLSRoleServer)` 回复 `a=setup:passive`；测试直接检查 SDP，而不只检查连接状态。
+
+client/agent 可通过已认证的 `/v1/rtc/ice-servers` 获取 client-side STUN/TURN。数据库条目的 `priority` 缺省为 100，按数值升序稳定排序；典型配置是 STUN 使用小 priority、TURN 使用大 priority。数组顺序不是严格串行重试，host/srflx/relay 的最终选择仍由 ICE candidate priority 和 connectivity checks 决定。动态 CLI 自动获取该配置，常驻 agent 通过 `--hub-url` 使用同一路径，凭据不写入 shell profile 或代码。
 
 ## 5. 控制面信令
 

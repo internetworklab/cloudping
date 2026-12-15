@@ -135,3 +135,31 @@ func TestICEConfigLimits(t *testing.T) {
 		t.Fatal("unbounded origin list accepted")
 	}
 }
+
+func TestICEConfigPriorityUsesStableAscendingOrder(t *testing.T) {
+	config, err := NormalizeICEConfig(ICEConfig{Client: []ICEServer{
+		{URLs: []string{"turn:fallback.example.com:3478"}, Username: "user", Credential: "secret", Priority: 200},
+		{URLs: []string{"stun:first.example.com:3478"}, Priority: 10},
+		{URLs: []string{"stun:second.example.com:3478"}, Priority: 10},
+		{URLs: []string{"stun:default.example.com:3478"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"stun:first.example.com:3478", "stun:second.example.com:3478", "stun:default.example.com:3478", "turn:fallback.example.com:3478"}
+	if len(config.Client) != len(want) {
+		t.Fatalf("client entries = %+v", config.Client)
+	}
+	for index, expected := range want {
+		if config.Client[index].URLs[0] != expected {
+			t.Errorf("entry %d = %q, want %q", index, config.Client[index].URLs[0], expected)
+		}
+	}
+	if config.Client[0].Priority != 10 || config.Client[2].Priority != 100 || config.Client[3].Priority != 200 {
+		t.Fatalf("priorities were not normalized: %+v", config.Client)
+	}
+	config, err = NormalizeICEConfig(ICEConfig{Client: []ICEServer{{URLs: []string{"stun:example.com"}, Priority: 65536}}})
+	if err == nil {
+		t.Fatal("out-of-range priority accepted")
+	}
+}

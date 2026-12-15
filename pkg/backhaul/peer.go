@@ -42,7 +42,11 @@ func (hub *Hub) Answer(ctx context.Context, offer Signal) (*Peer, *Signal, error
 	config := hub.snapshot()
 	ctx, cancel := signalingContext(ctx, config)
 	defer cancel()
-	pc, err := config.api().NewPeerConnection(config.Configuration)
+	api, err := config.api(true)
+	if err != nil {
+		return nil, nil, err
+	}
+	pc, err := api.NewPeerConnection(config.Configuration)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create hub backhaul peer: %w", err)
 	}

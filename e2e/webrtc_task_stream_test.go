@@ -40,11 +40,16 @@ func loopbackWebRTCAPI() *webrtc.API {
 	return filteredWebRTCAPI(nil)
 }
 
-func filteredWebRTCAPI(additionalIP net.IP) *webrtc.API {
+func filteredWebRTCSettingEngine(additionalIP net.IP) webrtc.SettingEngine {
 	settings := webrtc.SettingEngine{}
 	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() || (additionalIP != nil && ip.Equal(additionalIP)) })
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	return settings
+}
+
+func filteredWebRTCAPI(additionalIP net.IP) *webrtc.API {
+	settings := filteredWebRTCSettingEngine(additionalIP)
 	return webrtc.NewAPI(webrtc.WithSettingEngine(settings))
 }
 

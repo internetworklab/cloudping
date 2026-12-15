@@ -31,7 +31,11 @@ func NewAgent(ctx context.Context, config Config, nodeName string, runner ProbeR
 	}
 	ctx, cancel := signalingContext(ctx, config)
 	defer cancel()
-	pc, err := config.api().NewPeerConnection(config.Configuration)
+	api, err := config.api(false)
+	if err != nil {
+		return nil, nil, err
+	}
+	pc, err := api.NewPeerConnection(config.Configuration)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create agent backhaul peer: %w", err)
 	}

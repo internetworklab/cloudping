@@ -99,3 +99,33 @@ func TestInvalidConfigDoesNotCreateMongoDocument(t *testing.T) {
 		t.Fatalf("invalid replace mutated MongoDB: %+v, %v", loaded, err)
 	}
 }
+
+func TestICEConfigMongoPreservesPriorityOrder(t *testing.T) {
+	store := newConfigStore(t)
+	ctx := context.Background()
+	config, err := hubconfig.DecodeICEConfig([]byte(`{
+		"server":[
+			{"urls":"turn:fallback.example.com:3478","username":"test-user","credential":"test-password","priority":200},
+			{"urls":"stun:preferred.example.com:3478","priority":10}
+		],
+		"client":[
+			{"urls":"turn:fallback.example.com:3478","username":"test-user","credential":"test-password","priority":200},
+			{"urls":"stun:preferred.example.com:3478","priority":10}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Replace(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for side, entries := range map[string][]hubconfig.ICEServer{"server": loaded.Server, "client": loaded.Client} {
+		if len(entries) != 2 || entries[0].URLs[0] != "stun:preferred.example.com:3478" || entries[0].Priority != 10 || entries[1].Priority != 200 {
+			t.Fatalf("%s priority order = %+v", side, entries)
+		}
+	}
+}

@@ -12,16 +12,19 @@ import (
 
 type Config struct {
 	Configuration               webrtc.Configuration
-	WebRTCAPI                   *webrtc.API
+	SettingEngine               webrtc.SettingEngine
 	SignalingTimeout            time.Duration
 	BufferedAmountHighWatermark uint64
 }
 
-func (config Config) api() *webrtc.API {
-	if config.WebRTCAPI != nil {
-		return config.WebRTCAPI
+func (config Config) api(hubAnswerer bool) (*webrtc.API, error) {
+	settings := config.SettingEngine
+	if hubAnswerer {
+		if err := settings.SetAnsweringDTLSRole(webrtc.DTLSRoleServer); err != nil {
+			return nil, fmt.Errorf("configure hub DTLS server role: %w", err)
+		}
 	}
-	return webrtc.NewAPI()
+	return webrtc.NewAPI(webrtc.WithSettingEngine(settings)), nil
 }
 
 func (config Config) signalingTimeout() time.Duration {

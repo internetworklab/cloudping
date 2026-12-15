@@ -55,7 +55,7 @@ func TestProductionAgentExecutorWithMongoAndCLI(t *testing.T) {
 		close(output)
 		return output
 	})
-	config := backhaul.Config{WebRTCAPI: loopbackWebRTCAPI(), SignalingTimeout: 5 * time.Second}
+	config := backhaul.Config{SettingEngine: filteredWebRTCSettingEngine(nil), SignalingTimeout: 5 * time.Second}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	agent, offer, err := backhaul.NewAgent(ctx, config, "agent-e2e", runner)

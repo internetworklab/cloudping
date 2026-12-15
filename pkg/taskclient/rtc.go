@@ -29,13 +29,23 @@ func notifyRTCError(errs chan<- error, err error) {
 }
 
 func (c *Client) subscribeWebRTC(ctx context.Context, taskID string, consumer *streamConsumer) error {
+	signalingTimeout := c.SignalingTimeout
+	if signalingTimeout <= 0 {
+		signalingTimeout = 15 * time.Second
+	}
+	signalingCtx, cancelSignaling := context.WithTimeout(ctx, signalingTimeout)
+	defer cancelSignaling()
+	iceServers, err := c.ICEServers(signalingCtx)
+	if err != nil {
+		return err
+	}
 	api := c.WebRTCAPI
 	if api == nil {
 		api = webrtc.NewAPI()
 	}
-	// The CLI is the active offerer and normally needs no client-side ICE servers.
-	// Reachability of the hub answer is provided by the hub's own deployment/ICE configuration.
-	peer, err := api.NewPeerConnection(webrtc.Configuration{})
+	// The CLI is the active offerer. Client-side ICE servers come from the
+	// authenticated hub response and remain in memory only.
+	peer, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: iceServers})
 	if err != nil {
 		return fmt.Errorf("create WebRTC peer: %w", err)
 	}
@@ -76,12 +86,6 @@ func (c *Client) subscribeWebRTC(ctx context.Context, taskID string, consumer *s
 	if err := peer.SetLocalDescription(offer); err != nil {
 		return fmt.Errorf("set local WebRTC offer: %w", err)
 	}
-	signalingTimeout := c.SignalingTimeout
-	if signalingTimeout <= 0 {
-		signalingTimeout = 15 * time.Second
-	}
-	signalingCtx, cancelSignaling := context.WithTimeout(ctx, signalingTimeout)
-	defer cancelSignaling()
 	select {
 	case <-gathered:
 	case <-signalingCtx.Done():

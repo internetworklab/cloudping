@@ -3,6 +3,7 @@ package backhaul
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,7 +38,7 @@ func testRTCConfig() Config {
 	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-	return Config{WebRTCAPI: webrtc.NewAPI(webrtc.WithSettingEngine(settings)), SignalingTimeout: 5 * time.Second}
+	return Config{SettingEngine: settings, SignalingTimeout: 5 * time.Second}
 }
 
 func TestPeerCancelReusesChannelAndCloseFailsOutstandingCall(t *testing.T) {
@@ -100,5 +101,43 @@ func TestPeerCancelReusesChannelAndCloseFailsOutstandingCall(t *testing.T) {
 	event, ok = <-events
 	if !ok || event.Error == nil {
 		t.Fatal("closing backhaul did not fail the outstanding call")
+	}
+}
+
+func TestSDPRolesUseClientOfferAndHubPassiveWithEmptyClientICE(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	config := testRTCConfig()
+	if len(config.Configuration.ICEServers) != 0 {
+		t.Fatal("test client unexpectedly has ICE servers")
+	}
+	runner := &cancelRunner{started: make(chan string, 1), canceled: make(chan string, 1)}
+	agent, offer, err := NewAgent(ctx, config, "agent-a", runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+	if !strings.Contains(offer.Description.SDP, "a=setup:actpass") {
+		t.Fatal("agent SDP offer is not a=setup:actpass")
+	}
+	peer, answer, err := NewHub(config).Answer(ctx, *offer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if !strings.Contains(answer.Description.SDP, "a=setup:passive") {
+		t.Fatal("hub SDP answer is not a=setup:passive")
+	}
+	if strings.Contains(answer.Description.SDP, "a=setup:active") {
+		t.Fatal("hub SDP answer selected the DTLS client role")
+	}
+	if err := agent.AcceptAnswer(*answer); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.WaitReady(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
