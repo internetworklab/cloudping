@@ -201,7 +201,7 @@ JWT_TOKEN="$(cat "$DEBUG_DIR/agent.jwt")" ./bin/globalping ipinfo register \
   --dn42-ip2location-api-endpoint=
 ```
 
-When MongoDB-backed client ICE configuration is available, also set `--hub-url=http://127.0.0.1:8084` (or the deployment's Hub URL). The provider then fetches the same client-side ICE servers used by CLI agents; the hub continues using its separate server-side ICE configuration.
+The provider and CLI agents use empty ICE client configurations. A hub with a public UDPMux host candidate learns the actual peer address during ICE connectivity checks; CloudPing does not require a STUN/TURN server or distribute TURN credentials.
 
 ### 4. Start one agent
 

@@ -20,7 +20,7 @@ import (
 	"github.com/internetworklab/cloudping/pkg/backhaul"
 	"github.com/internetworklab/cloudping/pkg/enrichment"
 	pkghandler "github.com/internetworklab/cloudping/pkg/handler"
-	"github.com/internetworklab/cloudping/pkg/hubconfigmongo"
+	"github.com/internetworklab/cloudping/pkg/hubrtc"
 	pkgipinfo "github.com/internetworklab/cloudping/pkg/ipinfo"
 	"github.com/internetworklab/cloudping/pkg/ipinfobackhaul"
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
@@ -89,6 +89,9 @@ type HubCmd struct {
 
 	IPInfoProviderName      string        `name:"ipinfo-provider-name" help:"Logical dynamic IPInfo provider used for probe enrichment" default:"auto"`
 	IPInfoEnrichmentTimeout time.Duration `name:"ipinfo-enrichment-timeout" help:"Total best-effort IPInfo enrichment budget for each probe event" default:"1s"`
+
+	WebRTCUDPMuxListenAddress string   `name:"webrtc-udp-mux-listen-address" help:"Fixed UDP listen address shared by all hub WebRTC sessions; requires at least one public IP"`
+	WebRTCPublicIPs           []string `name:"webrtc-public-ip" help:"Public IPv4 or IPv6 address advertised as the hub host candidate; repeat for dual stack"`
 
 	MongoDBURIFromEnv string   `name:"mongodb-uri-from-env" help:"Name of the environment variable containing the MongoDB URI; enables persistent Task and WebRTC APIs when set" default:"CLOUDPING_MONGODB_URI"`
 	MongoDBDatabase   string   `name:"mongodb-database" help:"MongoDB database used by persistent Task APIs" default:"cloudping"`
@@ -193,11 +196,28 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 
+	hubSettings := webrtc.SettingEngine{}
+	if err := hubSettings.SetAnsweringDTLSRole(webrtc.DTLSRoleServer); err != nil {
+		return fmt.Errorf("configure hub DTLS server role: %w", err)
+	}
+	if hubCmd.WebRTCUDPMuxListenAddress == "" && len(hubCmd.WebRTCPublicIPs) > 0 {
+		return fmt.Errorf("WebRTC public IPs require --webrtc-udp-mux-listen-address")
+	}
+	if hubCmd.WebRTCUDPMuxListenAddress != "" {
+		settings, mux, err := hubrtc.NewUDPMux(hubCmd.WebRTCUDPMuxListenAddress, hubCmd.WebRTCPublicIPs)
+		if err != nil {
+			return fmt.Errorf("configure hub WebRTC UDP mux: %w", err)
+		}
+		hubSettings = settings
+		defer mux.Close()
+		log.Printf("WebRTC UDP mux listening on %s with %d public addresses", mux.LocalAddr(), len(hubCmd.WebRTCPublicIPs))
+	}
+
 	sm := pkgsafemap.NewSafeMap()
 	cr := pkgnodereg.NewConnRegistry(sm)
 	ipInfoRegistry := ipinfobackhaul.NewRegistry()
-	ipInfoBackhaul := ipinfobackhaul.NewHub(ipinfobackhaul.Config{})
-	backhaulHub := backhaul.NewHub(backhaul.Config{})
+	ipInfoBackhaul := ipinfobackhaul.NewHub(ipinfobackhaul.Config{SettingEngine: hubSettings})
+	backhaulHub := backhaul.NewHub(backhaul.Config{SettingEngine: hubSettings})
 	providerAdapter, err := ipInfoRegistry.GetAdapter(hubCmd.IPInfoProviderName)
 	if err != nil {
 		return fmt.Errorf("select IPInfo provider: %w", err)
@@ -324,16 +344,7 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			_ = store.Close(context.Background())
 			return fmt.Errorf("ensure persistent Task indexes: %w", err)
 		}
-		iceDocument, err := hubconfigmongo.NewStore(store.Client(), hubCmd.MongoDBDatabase).Load(mongoCtx)
-		if err != nil {
-			cancelMongo()
-			_ = store.Close(context.Background())
-			return fmt.Errorf("load ICE server configuration: %w", err)
-		}
 		cancelMongo()
-		serverICE := webrtc.Configuration{ICEServers: taskapi.ToPionICEServers(iceDocument.Server)}
-		backhaulHub.SetConfiguration(serverICE)
-		ipInfoBackhaul.SetConfiguration(serverICE)
 		var sourceProvider source.Provider = &source.RegistryProvider{Registry: cr, RequireLivenessCheck: hubCmd.RequireLivenessCheck}
 		var executor task.Executor
 		switch executorName {
@@ -364,8 +375,8 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			log.Printf("WARNING: running explicit mock Task executor with %d mock sources; results are not real network measurements", len(mockSources))
 		}
 		taskHub := taskapi.New(store, taskapi.Config{
-			ICEServers: taskapi.ToPionICEServers(iceDocument.Server), ClientICEServers: iceDocument.Client,
 			Sources: sourceProvider, Executor: executor,
+			WebRTCAPI: webrtc.NewAPI(webrtc.WithSettingEngine(hubSettings)),
 		})
 		muxerPublic.Handle("/v1/", taskHub)
 		defer func() {
@@ -375,7 +386,6 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			_ = store.Close(closeCtx)
 		}()
 		log.Printf("Registered persistent Task, NDJSON and WebRTC APIs using database %s with %s executor", hubCmd.MongoDBDatabase, executorName)
-		log.Printf("Loaded ICE server configuration revision %d: server=%d client=%d", iceDocument.Revision, len(iceDocument.Server), len(iceDocument.Client))
 	}
 
 	ctx := context.Background()

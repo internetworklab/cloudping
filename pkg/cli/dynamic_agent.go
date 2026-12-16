@@ -82,17 +82,9 @@ func (root *TaskCLICmd) token() string {
 	return os.Getenv(name)
 }
 
-func (root *TaskCLICmd) loadBackhaulConfig(ctx context.Context) (backhaul.Config, error) {
+func (root *TaskCLICmd) loadBackhaulConfig(context.Context) (backhaul.Config, error) {
 	config := root.backhaulConfig
-	client, err := root.newClient()
-	if err != nil {
-		return backhaul.Config{}, err
-	}
-	servers, err := client.ICEServers(ctx)
-	if err != nil {
-		return backhaul.Config{}, fmt.Errorf("load dynamic agent ICE configuration: %w", err)
-	}
-	config.Configuration.ICEServers = servers
+	config.Configuration.ICEServers = nil
 	config.SignalingTimeout = root.BackhaulTimeout
 	return config, nil
 }

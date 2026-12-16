@@ -5,16 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/internetworklab/cloudping/pkg/hubconfig"
 	"github.com/internetworklab/cloudping/pkg/task"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
-	"github.com/pion/webrtc/v4"
 )
 
 func testHTTPHub(t *testing.T) (*httptest.Server, task.Store) {
@@ -175,98 +172,5 @@ func TestHTTPNDJSONAndKeyframeShareCommittedEvents(t *testing.T) {
 	response.Body.Close()
 	if frame.AsOfStreamSeq != 2 || len(frame.Cells) != 1 || frame.Cells[0].Event.StreamSeq != 2 {
 		t.Fatalf("historical keyframe = %+v", frame)
-	}
-}
-
-func TestICEserversHTTPFiltersClientSideByOrigin(t *testing.T) {
-	clientConfig, err := hubconfig.NormalizeICEConfig(hubconfig.ICEConfig{Client: []hubconfig.ICEServer{
-		{URLs: []string{"stun:global.example.com:3478"}},
-		{URLs: []string{"turn:scoped.example.com:3478"}, Username: "client-user", Credential: "client-test-password", Origins: []string{"https://app.example.com"}},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	server, _ := testHTTPHubWithConfig(t, Config{
-		ICEServers:       []webrtc.ICEServer{{URLs: []string{"turn:server-only.example.com:3478"}, Username: "server-user", Credential: "server-test-password"}},
-		ClientICEServers: clientConfig.Client,
-	})
-	tests := []struct {
-		name       string
-		origin     string
-		wantStatus int
-		wantURLs   []string
-	}{
-		{"missing origin receives global only", "", http.StatusOK, []string{"stun:global.example.com:3478"}},
-		{"null origin receives global only", "null", http.StatusOK, []string{"stun:global.example.com:3478"}},
-		{"default port matches", "https://app.example.com:443", http.StatusOK, []string{"stun:global.example.com:3478", "turn:scoped.example.com:3478"}},
-		{"wrong port does not match", "https://app.example.com:444", http.StatusOK, []string{"stun:global.example.com:3478"}},
-		{"wrong scheme does not match", "http://app.example.com", http.StatusOK, []string{"stun:global.example.com:3478"}},
-		{"path is not an origin", "https://app.example.com/path", http.StatusBadRequest, nil},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			req, _ := http.NewRequest(http.MethodGet, server.URL+"/v1/rtc/ice-servers", nil)
-			req.Header.Set("X-Test-Subject", "owner")
-			if tt.origin != "" {
-				req.Header.Set("Origin", tt.origin)
-			}
-			response, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			body, _ := io.ReadAll(response.Body)
-			response.Body.Close()
-			if response.StatusCode != tt.wantStatus {
-				t.Fatalf("status=%d body=%s", response.StatusCode, body)
-			}
-			if response.Header.Get("Cache-Control") != "no-store" || response.Header.Get("Vary") != "Origin" {
-				t.Fatalf("cache headers = %v", response.Header)
-			}
-			if strings.Contains(string(body), "server-test-password") || strings.Contains(string(body), "server-only") || strings.Contains(string(body), "origins") {
-				t.Fatalf("response leaked server-side or internal fields: %s", body)
-			}
-			if tt.wantStatus != http.StatusOK {
-				return
-			}
-			var decoded struct {
-				ICEServers []hubconfig.PublicICEServer `json:"ice_servers"`
-			}
-			if err := json.Unmarshal(body, &decoded); err != nil {
-				t.Fatal(err)
-			}
-			if len(decoded.ICEServers) != len(tt.wantURLs) {
-				t.Fatalf("ICE servers = %+v", decoded.ICEServers)
-			}
-			for i, want := range tt.wantURLs {
-				if decoded.ICEServers[i].URLs[0] != want || decoded.ICEServers[i].CredentialType != hubconfig.CredentialTypePassword {
-					t.Fatalf("entry %d = %+v, want URL %s", i, decoded.ICEServers[i], want)
-				}
-			}
-		})
-	}
-}
-
-func TestICEserversHTTPRejectsAnonymousAndMultipleOrigins(t *testing.T) {
-	server, _ := testHTTPHub(t)
-	req, _ := http.NewRequest(http.MethodGet, server.URL+"/v1/rtc/ice-servers", nil)
-	response, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("anonymous ICE config = %d", response.StatusCode)
-	}
-	req, _ = http.NewRequest(http.MethodGet, server.URL+"/v1/rtc/ice-servers", nil)
-	req.Header.Set("X-Test-Subject", "owner")
-	req.Header.Add("Origin", "https://a.example.com")
-	req.Header.Add("Origin", "https://b.example.com")
-	response, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if response.StatusCode != http.StatusBadRequest {
-		t.Fatalf("multiple origins = %d", response.StatusCode)
 	}
 }

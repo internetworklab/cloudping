@@ -35,17 +35,13 @@ func (c *Client) subscribeWebRTC(ctx context.Context, taskID string, consumer *s
 	}
 	signalingCtx, cancelSignaling := context.WithTimeout(ctx, signalingTimeout)
 	defer cancelSignaling()
-	iceServers, err := c.ICEServers(signalingCtx)
-	if err != nil {
-		return err
-	}
 	api := c.WebRTCAPI
 	if api == nil {
 		api = webrtc.NewAPI()
 	}
-	// The CLI is the active offerer. Client-side ICE servers come from the
-	// authenticated hub response and remain in memory only.
-	peer, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: iceServers})
+	// The CLI is the active offerer. The hub advertises its public UDPMux host
+	// candidates, so the client needs no STUN or TURN configuration.
+	peer, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return fmt.Errorf("create WebRTC peer: %w", err)
 	}

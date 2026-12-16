@@ -91,7 +91,7 @@ func (h *Hub) createRTCSession(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, fmt.Errorf("%w: cursor exceeds committed watermark", task.ErrConflict))
 		return
 	}
-	pc, err := h.webrtcAPI.NewPeerConnection(webrtc.Configuration{ICEServers: h.config.ICEServers, ICETransportPolicy: h.config.ICETransportPolicy})
+	pc, err := h.webrtcAPI.NewPeerConnection(webrtc.Configuration{ICETransportPolicy: h.config.ICETransportPolicy})
 	if err != nil {
 		writeProblem(w, r, fmt.Errorf("create WebRTC peer: %w", err))
 		return

@@ -84,7 +84,7 @@ func collectMessages(messages *[]task.StreamMessage) func(task.StreamMessage) er
 	}
 }
 
-func TestWebRTCSubscriptionLoadsClientICEServers(t *testing.T) {
+func TestWebRTCSubscriptionUsesEmptyClientICE(t *testing.T) {
 	environment := newClientTestEnvironment(t, false)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -128,7 +128,7 @@ func TestWebRTCSubscriptionLoadsClientICEServers(t *testing.T) {
 	if probes != 2 || !completed {
 		t.Fatalf("WebRTC messages probes=%d completed=%v", probes, completed)
 	}
-	if environment.iceRequests.Load() != 1 || environment.rtcRequests.Load() != 1 {
+	if environment.iceRequests.Load() != 0 || environment.rtcRequests.Load() != 1 {
 		t.Fatalf("client ICE GETs=%d RTC posts=%d", environment.iceRequests.Load(), environment.rtcRequests.Load())
 	}
 }

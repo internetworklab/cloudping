@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -20,14 +19,12 @@ import (
 	pkgmyprom "github.com/internetworklab/cloudping/pkg/myprom"
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
 	pkgratelimit "github.com/internetworklab/cloudping/pkg/ratelimit"
-	"github.com/internetworklab/cloudping/pkg/taskclient"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 type AgentCmd struct {
 	NodeName            string `help:"Nodename to advertise to the hub, leave it empty for not advertising itself to the hub"`
-	HubURL              string `name:"hub-url" env:"CLOUDPING_HUB_URL" help:"Hub HTTP(S) root URL used to fetch client ICE configuration"`
 	ExactLocationLatLon string `help:"The exact geographic location to advertise to the hub, when present. Format: <latitude>,<longitude>"`
 	CountryCode         string `help:"The country code to advertise to the hub, when present. Format: <iso3166-alpha2-country-code>"`
 	CityName            string `help:"The city name to advertise to the hub, when present. Format: <name-of-the-city>"`
@@ -80,23 +77,6 @@ type AgentCmd struct {
 	DomainRespondRange                     []string `help:"A domain respond range, when present, is a list of domain patterns that defines what queries will be responded in terms of domain name."`
 
 	SupportLivenessCheck bool `name:"support-liveness-check" help:"Declare its ability of doing livenss check from the hub-to-agent communication channel" default:"true"`
-}
-
-func (agentCmd *AgentCmd) backhaulConfig(ctx context.Context) (backhaul.Config, error) {
-	config := backhaul.Config{}
-	if agentCmd.HubURL == "" {
-		return config, nil
-	}
-	client, err := taskclient.New(agentCmd.HubURL, agentCmd.getJWTToken(), nil)
-	if err != nil {
-		return config, err
-	}
-	servers, err := client.ICEServers(ctx)
-	if err != nil {
-		return config, fmt.Errorf("load agent client ICE configuration: %w", err)
-	}
-	config.Configuration.ICEServers = servers
-	return config, nil
 }
 
 func (agentCmd *AgentCmd) getJWTToken() string {
@@ -289,10 +269,7 @@ func (agentCmd *AgentCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 
 			versionJ, _ := json.Marshal(sharedCtx.BuildVersion)
 			attributes[pkgnodereg.AttributeKeyVersion] = string(versionJ)
-			rtcConfig, err := agentCmd.backhaulConfig(ctx)
-			if err != nil {
-				return err
-			}
+			rtcConfig := backhaul.Config{}
 
 			agent := &pkgnodereg.NodeRegistrationAgent{
 				ProbeRunner:       probeRunner,

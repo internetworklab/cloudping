@@ -16,14 +16,13 @@ import (
 	"github.com/internetworklab/cloudping/pkg/ipinfoprovider"
 	"github.com/internetworklab/cloudping/pkg/nodereg"
 	"github.com/internetworklab/cloudping/pkg/routing"
-	"github.com/internetworklab/cloudping/pkg/taskclient"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 )
 
 type IPInfoRegisterCmd struct {
 	NodeName          string        `help:"Unique provider instance name; generated when empty"`
 	ProviderName      string        `name:"provider-name" help:"Logical provider group used by Hub query routing" default:"auto"`
-	HubURL            string        `name:"hub-url" env:"CLOUDPING_HUB_URL" help:"Hub HTTP(S) root URL used for control derivation and client ICE"`
+	HubURL            string        `name:"hub-url" env:"CLOUDPING_HUB_URL" help:"Hub HTTP(S) root URL used for control derivation"`
 	ServerAddress     string        `help:"Explicit WebSocket endpoint of the hub"`
 	QUICServerAddress string        `help:"Explicit QUIC endpoint of the hub"`
 	PeerCA            []string      `name:"peer-ca" help:"Custom CA used to verify the hub; repeat as needed"`
@@ -176,21 +175,10 @@ func (cmd *IPInfoRegisterCmd) buildService(ctx context.Context) (*ipinfoprovider
 	return &ipinfoprovider.Service{Adapter: selected, Resolver: resolver}, nil
 }
 
-func (cmd *IPInfoRegisterCmd) rtcConfiguration(ctx context.Context) (ipinfobackhaul.Config, error) {
+func (cmd *IPInfoRegisterCmd) rtcConfiguration(context.Context) (ipinfobackhaul.Config, error) {
 	config := cmd.rtcConfig
+	config.Configuration.ICEServers = nil
 	config.SignalingTimeout = cmd.SignalingTimeout
-	if cmd.HubURL == "" {
-		return config, nil
-	}
-	client, err := taskclient.New(cmd.HubURL, cmd.getJWTToken(), nil)
-	if err != nil {
-		return config, err
-	}
-	servers, err := client.ICEServers(ctx)
-	if err != nil {
-		return config, fmt.Errorf("load IPInfo client ICE configuration: %w", err)
-	}
-	config.Configuration.ICEServers = servers
 	return config, nil
 }
 

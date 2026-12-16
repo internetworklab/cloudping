@@ -279,26 +279,13 @@ func TestDynamicAgentDerivesControlURLWithoutChangingDataPath(t *testing.T) {
 	}
 }
 
-func TestDynamicAgentLoadsOrderedClientICEConfiguration(t *testing.T) {
-	t.Setenv("CLOUDPING_TEST_DYNAMIC_AGENT_TOKEN", "test-token")
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/rtc/ice-servers" || r.Header.Get("Authorization") != "Bearer test-token" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ice_servers":[{"urls":["stun:stun.example.com:3478"]},{"urls":["turn:turn.example.com:3478?transport=udp"],"username":"test-user","credential":"test-password","credentialType":"password"}]}`))
-	}))
-	defer server.Close()
-	root := &TaskCLICmd{HubURL: server.URL, TokenFromEnv: "CLOUDPING_TEST_DYNAMIC_AGENT_TOKEN", BackhaulTimeout: 5 * time.Second}
+func TestDynamicAgentUsesEmptyClientICE(t *testing.T) {
+	root := &TaskCLICmd{BackhaulTimeout: 5 * time.Second}
 	config, err := root.loadBackhaulConfig(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(config.Configuration.ICEServers) != 2 || config.Configuration.ICEServers[0].URLs[0] != "stun:stun.example.com:3478" || config.Configuration.ICEServers[1].URLs[0] != "turn:turn.example.com:3478?transport=udp" {
-		t.Fatalf("client ICE order = %+v", config.Configuration.ICEServers)
-	}
-	if config.Configuration.ICEServers[1].Username != "test-user" || config.Configuration.ICEServers[1].Credential != "test-password" || config.SignalingTimeout != 5*time.Second {
-		t.Fatalf("client ICE conversion = %+v", config.Configuration.ICEServers)
+	if len(config.Configuration.ICEServers) != 0 || config.SignalingTimeout != 5*time.Second {
+		t.Fatalf("dynamic agent config = %+v", config)
 	}
 }

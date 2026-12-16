@@ -1,6 +1,6 @@
 # Backhaul WebRTC 数据面与动态 Agent 设计
 
-> 状态：已实现并通过单元、race、MongoDB／coturn E2E 与本地真实 QUIC 进程验收；具体命令和未覆盖边界见 `.ai/memories/17.md`
+> 状态：已实现并通过单元、race、MongoDB E2E 与本地真实 QUIC 进程验收；公网部署改为双栈 UDPMux host candidate，具体验收以最新工作笔记为准
 > 日期：2026-12-15
 > 适用范围：hub ↔ agent backhaul、常驻 agent、任务型 CLI 动态 agent
 
@@ -11,7 +11,7 @@
 - **控制面**：hub 暴露公共 WSS 或 QUIC 端点，agent 主动出站连接；承载注册、能力、心跳和 WebRTC SDP 信令。
 - **数据面**：agent 创建 WebRTC offer 和 ordered reliable DataChannel，hub answer；探测请求、探测事件、结束与取消都走 DataChannel。
 
-agent／CLI 位于 NAT 后是默认场景。任何实现都不得要求 agent 暴露公共 HTTP／HTTPS 探测端点，也不得在控制面 QUIC 连接上反向启动 HTTP 服务。WebRTC 的候选收集与连通性检查由 ICE 完成，必要时使用 hub 侧 STUN／TURN 配置。
+agent／CLI 位于 NAT 后是默认场景。任何实现都不得要求 agent 暴露公共 HTTP／HTTPS 探测端点，也不得在控制面 QUIC 连接上反向启动 HTTP 服务。WebRTC 的候选收集与连通性检查由 ICE 完成；Hub 通过固定公网 UDPMux host candidate 接收检查并学习客户端 prflx 地址，客户端不需要 STUN／TURN 配置。
 
 本次不要求 hub 与 agent 向后兼容，二者必须成对升级。CLI／Web 的 Task 事件订阅是另一条通道：它继续使用现有 REST SDP 和 `cloudping.task-events.v1`，不与 backhaul 共用 DataChannel label、消息或生命周期。
 
@@ -47,7 +47,7 @@ agent DataChannel  ⇄ probe messages  ⇄ hub DataChannel
 - WSS 可位于 hub 直连 HTTP 服务或反向代理的 WebSocket path。mTLS WSS 与公共 JWT WSS 使用同一消息处理器。
 - 公共 JWT WSS 在 upgrade 和 register 时都要求有效身份；agent 不在 URL query 中携带 token。
 - agent 使用同一个已验证控制连接发送 offer。offer 未注册、版本不符或 DataChannel 参数不符时拒绝并清理 PeerConnection。
-- SDP、ICE ufrag/pwd、TURN credential 和 JWT 不进入业务日志、TaskEvent 或 source DTO。
+- SDP、ICE ufrag/pwd 和 JWT 不进入业务日志、TaskEvent 或 source DTO。
 
 ## 4. SDP 与 DataChannel 建立
 
@@ -73,7 +73,7 @@ negotiated = false
 
 agent 是唯一初始 offerer，因此没有双 offerer glare，也不需要 Perfect Negotiation。DTLS 角色固定为 client/agent offer 携带 `a=setup:actpass`，hub answerer 通过 Pion `SetAnsweringDTLSRole(DTLSRoleServer)` 回复 `a=setup:passive`；测试直接检查 SDP，而不只检查连接状态。
 
-client/agent 可通过已认证的 `/v1/rtc/ice-servers` 获取 client-side STUN/TURN。数据库条目的 `priority` 缺省为 100，按数值升序稳定排序；典型配置是 STUN 使用小 priority、TURN 使用大 priority。数组顺序不是严格串行重试，host/srflx/relay 的最终选择仍由 ICE candidate priority 和 connectivity checks 决定。动态 CLI 自动获取该配置，常驻 agent 通过 `--hub-url` 使用同一路径，凭据不写入 shell profile 或代码。
+client/agent 使用空 ICE 配置。Hub 在固定 UDP 端口运行 Universal UDPMux，通过同端口 hostPort 和公网地址重写发布双栈 host candidate；Pod 保持普通网络，不使用 hostNetwork。Task、backhaul 与 Provider 共用 Hub 侧 UDPMux。旧 `/v1/rtc/ice-servers`、Mongo ICE 配置和 CloudPing coturn 已移除。
 
 ## 5. 控制面信令
 
@@ -222,6 +222,6 @@ hub/agent 成对升级，因此不保留旧 `/simpleping`、HTTP endpoint fallba
 3. **executor 测试**：以真实 backhaul mock runner 替代 HTTP mock agent，覆盖 Ping、重复快照、Traceroute、多 source、错误脱敏、提前 end、seq 缺口和 respond-range。
 4. **CLI 闭环测试**：无 `--source` 启动临时 agent，经公共 WSS 注册和真实 DataChannel 执行；Task API 订阅返回结果；同 owner 可见、异 owner 不可见/不可调度；关闭后 source 消失。
 5. **控制面测试**：WSS 与 QUIC 共用信令处理器；JWT 必填；offer answer session 匹配；agent 没有任何公共探测 HTTP listener。
-6. **回归**：Task WebRTC/NDJSON 订阅、MongoDB E2E、TURN relay-only、race、全仓测试与二进制构建。
+6. **回归**：Task WebRTC/NDJSON 订阅、MongoDB E2E、UDPMux 双栈 candidate 与 DTLS 角色、race、全仓测试和二进制构建。
 
-公网 NAT/TURN、真实 raw socket 权限和多操作系统部署仍需单独实测，不能仅由 loopback Pion 测试推断通过。
+公网 NAT、双栈 hostPort 源地址保持、真实 raw socket 权限和多操作系统部署仍需单独实测，不能仅由 loopback Pion 测试推断通过。

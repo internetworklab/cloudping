@@ -25,3 +25,11 @@ web/node_modules
 web/.next
 web/out/*
 !web/out/.gitkeep
+
+# Agent notes, deployment work copies and diagnostics never enter image builds.
+.ai
+.ai/
+
+# Local binaries are rebuilt inside the image.
+bin
+bin/

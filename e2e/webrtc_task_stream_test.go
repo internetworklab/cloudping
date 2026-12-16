@@ -15,8 +15,6 @@ import (
 	"time"
 
 	"github.com/internetworklab/cloudping/pkg/agentexec"
-	"github.com/internetworklab/cloudping/pkg/hubconfig"
-	"github.com/internetworklab/cloudping/pkg/hubconfigmongo"
 	"github.com/internetworklab/cloudping/pkg/nodereg"
 	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
@@ -54,9 +52,6 @@ func filteredWebRTCAPI(additionalIP net.IP) *webrtc.API {
 }
 
 type testEnvironmentOptions struct {
-	iceConfig     *hubconfig.ICEConfig
-	relayOnly     bool
-	turnIP        net.IP
 	mockTasks     bool
 	agentRegistry *nodereg.ConnRegistry
 }
@@ -83,22 +78,8 @@ func newTestEnvironmentWithOptions(t *testing.T, environmentOptions testEnvironm
 	if err := store.EnsureIndexes(ctx); err != nil {
 		t.Fatal(err)
 	}
-	configStore := hubconfigmongo.NewStore(client, databaseName)
-	if environmentOptions.iceConfig != nil {
-		if _, err := configStore.Replace(ctx, *environmentOptions.iceConfig); err != nil {
-			t.Fatal(err)
-		}
-	}
-	iceDocument, err := configStore.Load(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	hubConfig := taskapi.Config{
-		SignalingTimeout: 10 * time.Second, HeartbeatInterval: time.Hour, WebRTCAPI: filteredWebRTCAPI(environmentOptions.turnIP),
-		ICEServers: taskapi.ToPionICEServers(iceDocument.Server), ClientICEServers: iceDocument.Client,
-	}
-	if environmentOptions.relayOnly {
-		hubConfig.ICETransportPolicy = webrtc.ICETransportPolicyRelay
+		SignalingTimeout: 10 * time.Second, HeartbeatInterval: time.Hour, WebRTCAPI: filteredWebRTCAPI(nil),
 	}
 	if environmentOptions.mockTasks {
 		hubConfig.Sources = source.StaticProvider{{SourceID: "mock-source", NodeName: "mock-source", CountryCode: "US", City: "Test City", Capabilities: []string{"ping", "udp"}}}
@@ -473,73 +454,3 @@ func assertHistoricalKeyframe(t *testing.T, environment *testEnvironment, taskID
 }
 
 func int64Pointer(value int64) *int64 { return &value }
-
-func getClientICEServers(t *testing.T, environment *testEnvironment, origin string) []webrtc.ICEServer {
-	t.Helper()
-	request, _ := http.NewRequest(http.MethodGet, environment.server.URL+"/v1/rtc/ice-servers", nil)
-	request.Header.Set("X-Test-Subject", "owner")
-	request.Header.Set("Origin", origin)
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("get ICE servers = %d", response.StatusCode)
-	}
-	var decoded struct {
-		ICEServers []hubconfig.PublicICEServer `json:"ice_servers"`
-	}
-	if err := json.NewDecoder(response.Body).Decode(&decoded); err != nil {
-		t.Fatal(err)
-	}
-	servers := make([]webrtc.ICEServer, 0, len(decoded.ICEServers))
-	for _, server := range decoded.ICEServers {
-		servers = append(servers, webrtc.ICEServer{URLs: server.URLs, Username: server.Username, Credential: server.Credential, CredentialType: webrtc.ICECredentialTypePassword})
-	}
-	return servers
-}
-
-func TestMongoICEServersEstablishRelayOnlyDataChannel(t *testing.T) {
-	turnURL := os.Getenv("CLOUDPING_TEST_TURN_URL")
-	username := os.Getenv("CLOUDPING_TEST_TURN_USERNAME")
-	credential := os.Getenv("CLOUDPING_TEST_TURN_CREDENTIAL")
-	if turnURL == "" || username == "" || credential == "" {
-		t.Skip("start e2e coturn and set CLOUDPING_TEST_TURN_URL/USERNAME/CREDENTIAL")
-	}
-	origin := "https://app.example.com"
-	authority := strings.TrimPrefix(turnURL, "turn:")
-	authority, _, _ = strings.Cut(authority, "?")
-	turnHost, _, err := net.SplitHostPort(authority)
-	if err != nil {
-		t.Fatalf("TURN test URL must include host and port: %v", err)
-	}
-	turnIP := net.ParseIP(turnHost)
-	if turnIP == nil {
-		t.Fatal("TURN test currently requires an explicit IP address")
-	}
-	config := hubconfig.ICEConfig{
-		Server: []hubconfig.ICEServer{{URLs: []string{turnURL}, Username: username, Credential: credential}},
-		Client: []hubconfig.ICEServer{{URLs: []string{turnURL}, Username: username, Credential: credential, Origins: []string{origin}}},
-	}
-	environment := newTestEnvironmentWithOptions(t, testEnvironmentOptions{iceConfig: &config, relayOnly: true, turnIP: turnIP})
-	created := createTask(t, environment)
-	mockProbeExecutor(t, environment.store, created, 1)
-	clientServers := getClientICEServers(t, environment, origin)
-	if len(clientServers) != 1 || len(clientServers[0].URLs) != 1 || clientServers[0].URLs[0] != turnURL {
-		t.Fatalf("client TURN config = %+v", clientServers)
-	}
-	ua := connectMockUAWithAPI(t, environment, created.TaskID, 0, filteredWebRTCAPI(turnIP), webrtc.Configuration{ICEServers: clientServers, ICETransportPolicy: webrtc.ICETransportPolicyRelay})
-	defer ua.close()
-	if ready := ua.next(t); ready.MessageType != "stream.ready.v1" {
-		t.Fatalf("TURN ready = %+v", ready)
-	}
-	expectEvent(t, ua, 1)
-	pair, err := ua.pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pair == nil || pair.Local == nil || pair.Remote == nil || pair.Local.Typ != webrtc.ICECandidateTypeRelay || pair.Remote.Typ != webrtc.ICECandidateTypeRelay {
-		t.Fatalf("selected candidate pair is not relay-to-relay: %+v", pair)
-	}
-}

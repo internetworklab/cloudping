@@ -4,7 +4,7 @@
 
 本目录验证持久化 Task 的最小垂直切片，不启动 Web，不运行真实 probe agent，也不依赖公网 STUN/TURN。被测服务端是 `taskapi.Hub` 的真实 HTTP 与 Pion WebRTC 路由；同一 handler 可由 `globalping hub` 在配置 `CLOUDPING_MONGODB_URI` 后挂载。mock executor 直接调用与生产 hub 相同的 Store 接口，因此测试重点是持久化事件、订阅协议、CLI 和恢复语义，而不是 agent 探测本身。
 
-除 Pion mock UA 外，`task_cli_test.go` 还运行真实 `globalping cli` 命令实现：默认/强制 WebRTC DataChannel 优先，NDJSON 使用同一 Task 和游标回退。CLI 作为主动 offerer，client-side ICE servers 为空；hub answer 使用自身 server-side ICE 配置。测试不会把文档地址上的 mock 结果描述为真实网络测量。
+除 Pion mock UA 外，`task_cli_test.go` 还运行真实 `globalping cli` 命令实现：默认/强制 WebRTC DataChannel 优先，NDJSON 使用同一 Task 和游标回退。CLI 作为主动 offerer，client-side ICE servers 为空；生产 hub 使用公网 UDPMux host candidate，本目录则只使用 loopback candidate。测试不会把文档地址上的 mock 结果描述为真实网络测量。
 
 ## 拓扑
 
@@ -29,7 +29,7 @@ Pion mock UA ── HTTP offer/answer ──> taskapi.Hub ── MongoDB 事务/
 ./e2e/run.sh
 ```
 
-统一脚本会启动 MongoDB 与本地 coturn，设置一次性测试 TURN 配置，并运行核心实体、配置仓库、hub API、配置命令和全部 E2E。coturn 使用局域网 external/internal 地址映射；可用 `TURN_EXTERNAL_IP` 指定本机测试地址。普通用例仍只允许 loopback，TURN 用例只允许 loopback 加该测试地址。
+统一脚本会启动 MongoDB，并运行核心实体、hub API、UDPMux 配置和全部 E2E。CloudPing 不再部署或依赖 coturn；普通 WebRTC 用例只允许 loopback，`pkg/hubrtc` 单独验证公网双栈 host candidate 的生成。
 
 也可以分步执行：
 
@@ -44,7 +44,6 @@ go test -v ./e2e
 
 ```bash
 ./e2e/start-mongodb.sh --stop
-./e2e/start-turn.sh --stop
 ```
 
 如需完全清理测试数据卷，可在本目录对应 Compose 配置上执行 `docker compose -p cloudping-e2e-mongodb -f e2e/mongodb.compose.yaml down -v`。
@@ -89,8 +88,8 @@ go test -v ./e2e
 ### Pion mock UA
 
 - 完整 offer/answer、loopback ICE/DTLS、ordered reliable DataChannel、ready/replay/live。
-- MongoDB server/client ICE 配置分别用于 hub 和 UA；本地 coturn 下双方 relay-only 建连，并检查 selected candidate pair 为 relay-to-relay。
-- client ICE 按 Origin 的 scheme/host/port 过滤，全局项、默认端口、null/missing Origin、server-side 防泄漏和缓存头均有测试。
+- `pkg/hubrtc` 使用真实 Pion answer 验证公网 IPv4/IPv6 host candidate、固定 UDPMux 端口和 Hub `setup:passive`；不把该生成测试描述为公网连通性验收。
+- client 不请求或加载 ICE server 配置；本目录的 UA 与 hub 仅使用 loopback host candidate。
 - `stream.ack.v1`、`stream.ping.v1`/`stream.pong.v1`。
 - 第一个 UA 收到并 ack seq 2 后关闭；无订阅期间 mock executor 继续提交 seq 3/4。
 - 新 UA 以 after=2 重连，只收到 seq 3/4，不重复创建 Task，不依赖旧 PeerConnection。
@@ -134,8 +133,8 @@ export CLOUDPING_HUB_URL='http://127.0.0.1:8082'
 
 ## 明确未覆盖
 
-- 真实公网 NAT/TURN、raw socket 权限和新版 WebRTC backhaul 部署验收；当前协议测试使用真实 Pion DataChannel＋可编程 runner。`pkg/cli` 另有动态 agent 闭环，验证无 `--source` 注册、owner 隔离、Task 持久化和退出注销。完整 controller lease/failover、desired-state 与 tombstone API 仍未实现。
-- 浏览器、公网 NAT、TURN UDP/TCP/TLS、Trickle ICE、多 hub change-stream resume token 恢复。
+- 真实公网 NAT、双栈 UDPMux hostPort、raw socket 权限和新版 WebRTC backhaul 部署验收；当前协议测试使用真实 Pion DataChannel＋可编程 runner。`pkg/cli` 另有动态 agent 闭环，验证无 `--source` 注册、owner 隔离、Task 持久化和退出注销。完整 controller lease/failover、desired-state 与 tombstone API 仍未实现。
+- 浏览器、公网 NAT、ICE-TCP、Trickle ICE、多 hub change-stream resume token 恢复。
 - 前端 snapshot/live 双 map；其比较函数已有 Go 单元测试，但尚未接入 Web。
 - 生产级背压暂停/恢复、多订阅压力、hub 重启与 MongoDB 故障注入。
 - exactly-once：协议明确是 at-least-once delivery + 客户端按 event_id/stream_seq 幂等。

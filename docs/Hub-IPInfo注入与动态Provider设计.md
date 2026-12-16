@@ -1,6 +1,6 @@
 # Hub IPInfo 注入与软件化动态 Provider 设计
 
-> 状态：已实现并通过单元、race、MongoDB／coturn E2E 与独立 WSS／QUIC 进程验收；未覆盖边界见第 13 节
+> 状态：已实现并通过单元、race、MongoDB E2E 与独立 WSS／QUIC 进程验收；公网数据面改用 Hub 双栈 UDPMux，未覆盖边界见第 13 节
 > 日期：2026-12-16
 > 适用范围：hub ↔ agent 探测事件 enrichment、hub ↔ IPInfo Provider 控制面与 WebRTC 数据面、`globalping ipinfo register/query`
 > 前置文档：`Backhaul-WebRTC数据面与动态Agent设计.md`、`核心模块无状态化和热重载支持.md`
@@ -37,8 +37,8 @@ Agent 是网络观测执行器，不应同时承担 GeoIP、IPInfo 或 rDNS 数�
 - 每个事件都有独立且有界的 enrichment 预算，默认 `1s`，由 Hub 配置；
 - 单次查询不重试，不因未命中、超时、未注册、ICE／DTLS／DataChannel 状态异常而注销 Provider；
 - Agent 请求不再携带 `IPInfoProviderName`，Agent 构造也不再接收 IPInfo registry；
-- Provider 复用 client-side ICE，Hub answerer 复用 server-side ICE，二者不得互换；
-- 不在事件、笔记或普通日志中写入 JWT、上游 API key、TURN credential、SDP／ICE 临时凭据。
+- Provider 使用空 ICE，Hub answerer 复用公网双栈 UDPMux host candidate；
+- 不在事件、笔记或普通日志中写入 JWT、上游 API key 或 SDP／ICE 临时凭据。
 
 ## 3. 总体拓扑
 
@@ -269,7 +269,7 @@ Hub 配置：
 - 本地 rDNS resolver；
 - `provider_name`（默认 `auto`）与实例 `node_name`；
 - WSS／QUIC、JWT／mTLS、server name／CA、heartbeat；
-- client ICE 获取与 IPInfo offerer。
+- 空 ICE 配置与 IPInfo offerer。
 
 运行方式：
 
@@ -320,16 +320,16 @@ Hub 的 `/ip-query/` 改用动态 Provider registry；`/proxy/maxmind`、`/proxy
 ## 12. 验证矩阵
 
 1. **Agent 纯洁性**：构造 Agent 不需要 IPInfo；请求 DTO 不含 Provider；原始事件不触发 adapter／rDNS。
-2. **共享 SDP**：Provider offer=`a=setup:actpass`、Hub answer=`a=setup:passive`，label／ordered／reliable 参数正确，client／server ICE 分别注入。
+2. **共享 SDP**：Provider offer=`a=setup:actpass`、Hub answer=`a=setup:passive`，label／ordered／reliable 参数正确，Provider 空 ICE、Hub 使用共享 UDPMux。
 3. **真实 Pion RPC**：WSS 与 QUIC register → offer／answer → DataChannel query → result；空结果与 Provider error 正确区分。
 4. **Hub enrichment**：完整字段、部分字段、null、无 Provider、未 ready、deadline、通道关闭均交付原事件；仅 provider_error 产生每个事件至多一条日志。
 5. **事件模型**：旧 NDJSON 与 TaskEvent 都包含 rDNS／location／lat／lon；Agent 原始数据不被 enrichment 覆盖。
 6. **多实例均衡**：同组两个及以上实例同时查询均被选中；同 IP 稳定；无可用实例快速失败；失败不重试、不注销。
 7. **生命周期**：未注册查询、offer 前查询、DataChannel 关闭后查询、替换 offer、真实控制连接注销。
 8. **CLI**：`ipinfo query` 参数、认证和多 IP 输出；`ipinfo register` 独立进程真实注册与查询闭环。
-9. **回归**：backhaul、Task、旧 `/ping`、动态 Agent、race、vet、全仓测试与二进制构建；可行时运行 MongoDB／coturn E2E。
+9. **回归**：backhaul、Task、旧 `/ping`、动态 Agent、race、vet、全仓测试与二进制构建；可行时运行 MongoDB 与公网 UDPMux E2E。
 
-公网 NAT／TURN、真实外部 GeoIP 服务和生产水平扩容需要另行部署验收，不能由 loopback 测试推断已经通过。
+公网 NAT／双栈 UDPMux、真实外部 GeoIP 服务和生产水平扩容需要另行部署验收，不能由 loopback 测试推断已经通过。
 
 ## 13. 实现结果与验证记录
 
@@ -339,7 +339,7 @@ Hub 的 `/ip-query/` 改用动态 Provider registry；`/proxy/maxmind`、`/proxy
 - Agent、动态 Agent 与前端均不再传递 Provider 名称；本地 Pinger 不再调用 IPInfo／rDNS。
 - Hub 在 backhaul 事件交付前执行 enrichment，先移除 Agent 自带的 enrichment 字段，防止旧实现或伪造数据绕过 Hub。超时返回不含 enrichment 的原始观测，而不是部分写入结果。
 - 动态 Registry 按逻辑名称管理多个实例，rendezvous hashing 仅在 connected 集合内选择；真实控制连接关闭才注销实例。
-- `ipinfo register` 支持 MaxMind、IPInfo Lite、IP2Location、IPRegistry、DN42、auto、并发安全缓存、rDNS、WSS／QUIC、JWT／mTLS 和 client ICE；`ipinfo query` 经 Hub 输出结构化 NDJSON。
+- `ipinfo register` 支持 MaxMind、IPInfo Lite、IP2Location、IPRegistry、DN42、auto、并发安全缓存、rDNS、WSS／QUIC、JWT／mTLS 和空 ICE WebRTC；`ipinfo query` 经 Hub 输出结构化 NDJSON。
 - Task `ProbeReply` 已补齐 rDNS、ASN／ISP、location、region、city、country、country code、latitude 和 longitude。
 
 ### 13.2 已执行验证
@@ -350,14 +350,14 @@ Hub 的 `/ip-query/` 改用动态 Provider registry；`/proxy/maxmind`、`/proxy
 - QUIC 独立进程：`HUB_PUBLIC_PORT=18084 HUB_QUIC_PORT=18459 FAKE_DNS_PORT=15359 ./scripts/integration/run_integration_demo.sh`，结果为 **5 passed／0 failed／4 skipped**。`ipinfo register` 和 `ipinfo query` 实际通过；4 个跳过项均为本机未提权的 raw-socket 测试。
 - `go test -race -count=1` 覆盖 datachannel、backhaul、IPInfo、Provider、enrichment、nodereg、handler、agentexec 与 CLI，全部通过；仅有既有 macOS 链接器警告。
 - `go test -vet=off -count=1 ./...` 与相关包 `go vet` 全部通过。
-- `./e2e/run.sh` 在真实 MongoDB replica set 和 coturn 环境下全部通过，包括 backhaul、Task、Mongo store、CLI 与 E2E。
+- `./e2e/run.sh` 在真实 MongoDB replica set 环境下验证 backhaul、Task、Mongo store、CLI 与 E2E；CloudPing coturn 已移除。
 - `npm run build`、`go build -o bin/globalping ./cmd/globalping` 通过；`globalping ipinfo --help` 与 `globalping ipinfo query --help` 确认命令名和参数。
 - 四个 Compose profile 的 `config --quiet`、相关脚本 `bash -n`、`git diff --check` 全部通过。
 
 ### 13.3 未覆盖边界
 
 - 未提权执行 raw-socket ICMP／TCP 集成测试，因此脚本中的 ICMP enrichment 断言已加入但未在本机实际运行；真实 Pion、WSS Task 和内存事件 enrichment 已覆盖该写入逻辑。
-- 未做公网 NAT／TURN 下的 Provider 专项验收，也未注入真实 ICE restart 或 DTLS 丢包；已用未 ready、查询超时和 DataChannel 关闭验证尽力降级。既有 coturn E2E 不等同于公网 Provider 验收。
+- 未做公网双栈 UDPMux 下的 Provider 专项验收，也未注入真实 ICE restart 或 DTLS 丢包；已用未 ready、查询超时和 DataChannel 关闭验证尽力降级。loopback E2E 不等同于公网 Provider 验收。
 - 未对真实第三方 GeoIP 服务做凭据计费或可用性测试；集成使用本地 MaxMind 和可控 Provider。
 - 未部署生产，也未做跨机器多实例容量测试。Compose 已支持 `--scale ipinfo=N`，但水平扩容结果需在实际部署中复核。
 - 当前仍是 non-trickle、控制客户端断线重连模式，不承诺 ICE restart 期间零中断；失败查询不重试，也不承诺 exactly-once。

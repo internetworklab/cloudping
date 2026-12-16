@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/internetworklab/cloudping/pkg/hubconfig"
 	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
@@ -22,9 +21,6 @@ import (
 )
 
 type Config struct {
-	// ICEServers is server-side only; ClientICEServers is filtered by Origin.
-	ICEServers                  []webrtc.ICEServer
-	ClientICEServers            []hubconfig.ICEServer
 	ICETransportPolicy          webrtc.ICETransportPolicy
 	SignalingTimeout            time.Duration
 	HeartbeatInterval           time.Duration
@@ -83,7 +79,6 @@ func (h *Hub) routes() {
 	h.mux.Handle("GET /v1/tasks/{taskID}/events", http.HandlerFunc(h.getEvents))
 	h.mux.Handle("GET /v1/tasks/{taskID}/events/stream", http.HandlerFunc(h.getEventStream))
 	h.mux.Handle("GET /v1/tasks/{taskID}/keyframe", http.HandlerFunc(h.getKeyframe))
-	h.mux.Handle("GET /v1/rtc/ice-servers", http.HandlerFunc(h.getICEServers))
 	h.mux.Handle("POST /v1/tasks/{taskID}/rtc-sessions", http.HandlerFunc(h.createRTCSession))
 	h.mux.Handle("DELETE /v1/rtc-sessions/{sessionID}", http.HandlerFunc(h.deleteRTCSession))
 }
@@ -492,42 +487,4 @@ func (h *Hub) getEventStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
-}
-
-func (h *Hub) getICEServers(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireOwner(w, r); !ok {
-		return
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Vary", "Origin")
-	originValues := r.Header.Values("Origin")
-	if len(originValues) > 1 {
-		writeOriginProblem(w, r, "multiple Origin headers are not allowed")
-		return
-	}
-	var origin *hubconfig.Origin
-	if len(originValues) == 1 && originValues[0] != "" && originValues[0] != "null" {
-		parsed, err := hubconfig.ParseOrigin(originValues[0])
-		if err != nil {
-			writeOriginProblem(w, r, "Origin must be one valid http(s) scheme/host/port origin")
-			return
-		}
-		origin = &parsed
-	}
-	filtered, err := hubconfig.FilterClientICEServers(h.config.ClientICEServers, origin)
-	if err != nil {
-		writeProblem(w, r, err)
-		return
-	}
-	public := make([]hubconfig.PublicICEServer, 0, len(filtered))
-	for _, server := range filtered {
-		public = append(public, server.Public())
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ice_servers": public})
-}
-
-func writeOriginProblem(w http.ResponseWriter, r *http.Request, detail string) {
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(http.StatusBadRequest)
-	_ = json.NewEncoder(w).Encode(problem{Type: "about:blank", Title: "Bad Request", Status: http.StatusBadRequest, Detail: detail, Instance: r.URL.Path, Code: "invalid_origin"})
 }

@@ -2,11 +2,13 @@ package backhaul
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/internetworklab/cloudping/pkg/hubrtc"
 	"github.com/internetworklab/cloudping/pkg/pinger"
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
@@ -131,6 +133,51 @@ func TestSDPRolesUseClientOfferAndHubPassiveWithEmptyClientICE(t *testing.T) {
 	if strings.Contains(answer.Description.SDP, "a=setup:active") {
 		t.Fatal("hub SDP answer selected the DTLS client role")
 	}
+	if err := agent.AcceptAnswer(*answer); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPeerUsesHubUDPMuxWithEmptyClientICE(t *testing.T) {
+	listener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.LocalAddr().(*net.UDPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	hubSettings, mux, err := hubrtc.NewUDPMux(fmt.Sprintf("127.0.0.1:%d", port), []string{"127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mux.Close()
+	hubConfig := testRTCConfig()
+	hubConfig.SettingEngine = hubSettings
+	clientConfig := testRTCConfig()
+	if len(clientConfig.Configuration.ICEServers) != 0 {
+		t.Fatal("test client unexpectedly has ICE servers")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	runner := &cancelRunner{started: make(chan string, 1), canceled: make(chan string, 1)}
+	agent, offer, err := NewAgent(ctx, clientConfig, "agent-a", runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+	peer, answer, err := NewHub(hubConfig).Answer(ctx, *offer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
 	if err := agent.AcceptAnswer(*answer); err != nil {
 		t.Fatal(err)
 	}
