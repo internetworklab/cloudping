@@ -53,7 +53,8 @@ Notes are part of the deliverable, not an optional postscript. Keep them factual
 - Distinguish **JWT-over-QUIC** from **mTLS-over-QUIC**. The example JWT listener on `:18448` uses server TLS plus agent JWT, not mutual TLS. Listener ports are configurable.
 - The mTLS certificate pairs are dual-use (server-auth + client-auth). Do not generate separate client certs unless explicitly requested.
 - Browser probe results use **HTTP NDJSON streams**, not WebSocket. Keep proxy buffering disabled on `/api` streaming routes; do not add polling fallbacks.
-- Ping, Traceroute, TCP Ping, DNS, and HTTP share hub `/ping` and the `cloudping.backhaul.v1` WebRTC DataChannel; parameters such as `l4PacketType`, `l7PacketType`, `ttl`, `dnsTarget`, and `httpTarget` select execution. Hub/agent NDJSON and reverse HTTP callback paths have been removed.
+- Hub `/ping` and `/conns` are deprecated and planned for removal; existing legacy adapters may still use them during migration, but new clients should target the `/v1` Task/Source APIs. Until that migration finishes, Ping, Traceroute, TCP Ping, DNS, and HTTP share legacy hub `/ping` and the `cloudping.backhaul.v1` WebRTC DataChannel; parameters such as `l4PacketType`, `l7PacketType`, `ttl`, `dnsTarget`, and `httpTarget` select execution. Hub/agent NDJSON and reverse HTTP callback paths have been removed.
+- MongoDB is currently conditional on the configured URI for `/v1`, but it is intended to become a required Hub startup dependency rather than an optional Task/CLI add-on; do not introduce new no-MongoDB deployment assumptions.
 - DNS probes support UDP, TCP, DoT (RFC 7858), and DoH (RFC 8484). Prefer DoH only when the user explicitly asks for secure DNS.
 - `globalping web` serves embedded static assets when `--default-backend` is empty and reverse-proxies when it is non-empty. Preserve both modes deliberately.
 - nginx/Caddy may remain the TLS/HTTP3/ACME or routing edge. Embedded assets replace the static backend behind the auth proxy, not necessarily the edge gateway itself.
@@ -92,7 +93,7 @@ Notes are part of the deliverable, not an optional postscript. Keep them factual
 - `web/out/.gitkeep` permits Go compilation but is not a usable frontend; heed the runtime `no web assets embedded` warning.
 - Use focused tests first, then broader checks as confidence requires. Existing Web integration coverage is under `scripts/integration/`.
 - Debugging scripts may require JWT secrets/tokens and MaxMind MMDB files. Check the scripts rather than assuming a clean checkout is sufficient.
-- For deployment archaeology and verified current architecture, see `docs/项目的功能和部署方式考古调研.md`; source code remains authoritative.
+- For current architecture, deployment, and migration direction, see `docs/项目的功能和部署方式_基于v0.9.x.md`; source code remains authoritative.
 
 ## Formatting and efficiency
 
