@@ -30,10 +30,10 @@ func (handler *QUICHandler) Serve() {
 }
 
 func (handler *QUICHandler) Handle(connection *quicGo.Conn, remoteKey string) {
-	handler.Control.Registry.OpenConnection(remoteKey)
+	handler.Control.OpenConnection(remoteKey)
 	defer func() {
 		_ = connection.CloseWithError(quicGo.ApplicationErrorCode(quicGo.NoError), "hub closed control connection")
-		handler.Control.Registry.CloseConnection(remoteKey)
+		handler.Control.CloseConnection(remoteKey)
 	}()
 	streamErrors := make(chan error, 1)
 	for {

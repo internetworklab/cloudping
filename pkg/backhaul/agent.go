@@ -4,8 +4,9 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
-	"github.com/google/uuid"
+	"github.com/internetworklab/cloudping/pkg/datachannel"
 	"github.com/internetworklab/cloudping/pkg/pinger"
 	"github.com/pion/webrtc/v4"
 )
@@ -17,10 +18,9 @@ type ProbeRunner interface {
 }
 
 type Agent struct {
-	connection *connection
+	connection *datachannel.Channel
 	runner     ProbeRunner
 	nodeName   string
-	sessionID  string
 	mu         sync.Mutex
 	requests   map[string]context.CancelFunc
 }
@@ -29,60 +29,29 @@ func NewAgent(ctx context.Context, config Config, nodeName string, runner ProbeR
 	if nodeName == "" || runner == nil {
 		return nil, nil, fmt.Errorf("backhaul node name and probe runner are required")
 	}
-	ctx, cancel := signalingContext(ctx, config)
-	defer cancel()
-	api, err := config.api(false)
+	var dispatcher atomic.Pointer[Agent]
+	connection, offer, err := datachannel.NewOffer(ctx, config, ProtocolVersion, DataChannelLabel, func(raw webrtc.DataChannelMessage) {
+		if agent := dispatcher.Load(); agent != nil {
+			agent.handleRawMessage(raw)
+		}
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-	pc, err := api.NewPeerConnection(config.Configuration)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create agent backhaul peer: %w", err)
-	}
-	agent := &Agent{connection: newConnection(pc, config.highWatermark()), runner: runner, nodeName: nodeName, sessionID: uuid.NewString(), requests: make(map[string]context.CancelFunc)}
-	agent.connection.onClose = agent.cancelAll
-	keep := false
-	defer func() {
-		if !keep {
-			agent.Close()
-		}
-	}()
-	channel, err := pc.CreateDataChannel(DataChannelLabel, nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create backhaul DataChannel: %w", err)
-	}
-	if !validChannel(channel) {
-		return nil, nil, fmt.Errorf("agent created an invalid backhaul DataChannel")
-	}
-	agent.connection.attach(channel, agent.handleRawMessage)
-	offer, err := pc.CreateOffer(nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create backhaul offer: %w", err)
-	}
-	if err := pc.SetLocalDescription(offer); err != nil {
-		return nil, nil, fmt.Errorf("set backhaul local offer: %w", err)
-	}
-	if err := gatheringComplete(ctx, pc); err != nil {
-		return nil, nil, fmt.Errorf("gather agent backhaul candidates: %w", err)
-	}
-	keep = true
-	return agent, &Signal{ProtocolVersion: ProtocolVersion, SessionID: agent.sessionID, Description: *pc.LocalDescription()}, nil
+	agent := &Agent{connection: connection, runner: runner, nodeName: nodeName, requests: make(map[string]context.CancelFunc)}
+	agent.connection.SetOnClose(agent.cancelAll)
+	dispatcher.Store(agent)
+	return agent, offer, nil
 }
 
-func (agent *Agent) SessionID() string                   { return agent.sessionID }
-func (agent *Agent) WaitReady(ctx context.Context) error { return agent.connection.waitReady(ctx) }
-func (agent *Agent) Connected() bool                     { return agent.connection.connected.Load() }
-func (agent *Agent) Done() <-chan struct{}               { return agent.connection.done }
-func (agent *Agent) Close()                              { agent.connection.close() }
+func (agent *Agent) SessionID() string                   { return agent.connection.SessionID() }
+func (agent *Agent) WaitReady(ctx context.Context) error { return agent.connection.WaitReady(ctx) }
+func (agent *Agent) Connected() bool                     { return agent.connection.Connected() }
+func (agent *Agent) Done() <-chan struct{}               { return agent.connection.Done() }
+func (agent *Agent) Close()                              { agent.connection.Close() }
 
 func (agent *Agent) AcceptAnswer(answer Signal) error {
-	if answer.ProtocolVersion != ProtocolVersion || answer.SessionID != agent.sessionID || answer.Description.Type != webrtc.SDPTypeAnswer || answer.Description.SDP == "" {
-		return fmt.Errorf("received an invalid or stale backhaul answer")
-	}
-	if err := agent.connection.pc.SetRemoteDescription(answer.Description); err != nil {
-		return fmt.Errorf("set backhaul remote answer: %w", err)
-	}
-	return nil
+	return agent.connection.AcceptAnswer(answer)
 }
 
 func (agent *Agent) handleRawMessage(raw webrtc.DataChannelMessage) {
@@ -142,18 +111,18 @@ func (agent *Agent) runRequest(ctx context.Context, cancel context.CancelFunc, r
 		return
 	}
 	for event := range events {
-		if err := agent.connection.send(Message{ProtocolVersion: ProtocolVersion, MessageType: MessageProbeEvent, RequestID: requestID, Event: &event}); err != nil {
+		if err := sendMessage(agent.connection, Message{ProtocolVersion: ProtocolVersion, MessageType: MessageProbeEvent, RequestID: requestID, Event: &event}); err != nil {
 			agent.Close()
 			return
 		}
 	}
-	if err := agent.connection.send(Message{ProtocolVersion: ProtocolVersion, MessageType: MessageProbeEnd, RequestID: requestID}); err != nil {
+	if err := sendMessage(agent.connection, Message{ProtocolVersion: ProtocolVersion, MessageType: MessageProbeEnd, RequestID: requestID}); err != nil {
 		agent.Close()
 	}
 }
 
 func (agent *Agent) finishWithError(requestID, code, message string) {
-	_ = agent.connection.send(Message{
+	_ = sendMessage(agent.connection, Message{
 		ProtocolVersion: ProtocolVersion, MessageType: MessageProbeEnd, RequestID: requestID,
 		Error: &MessageError{Code: code, Message: message},
 	})

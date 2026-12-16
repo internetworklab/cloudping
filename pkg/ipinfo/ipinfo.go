@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strings"
 )
 
 type IPInfoLiteResponse struct {
@@ -22,78 +24,73 @@ type IPInfoAdapter struct {
 	Name      string
 }
 
-// IPInfoLite adapter
 func NewIPInfoAdapter(token *string, apiPrefix string, name string) (GeneralIPInfoAdapter, error) {
-	adapter := &IPInfoAdapter{
-		Token:     token,
-		APIPrefix: apiPrefix,
-		Name:      name,
-	}
-
-	return adapter, nil
+	return &IPInfoAdapter{Token: token, APIPrefix: apiPrefix, Name: name}, nil
 }
 
-func (ia *IPInfoAdapter) getAPIPrefix() string {
-	if s := ia.APIPrefix; s != "" {
-		return s
+func (adapter *IPInfoAdapter) getAPIPrefix() string {
+	if adapter.APIPrefix != "" {
+		return adapter.APIPrefix
 	}
 	return "https://api.ipinfo.io/lite"
 }
 
-func (ia *IPInfoAdapter) GetIPInfo(ctx context.Context, ip string) (*BasicIPInfo, error) {
-	urlObj, err := url.Parse(ia.getAPIPrefix() + "/" + ip)
+func (adapter *IPInfoAdapter) GetIPInfo(ctx context.Context, ip string) (*BasicIPInfo, error) {
+	address, err := netip.ParseAddr(ip)
 	if err != nil {
-		return nil, fmt.Errorf("invalid ip: %s", ip)
+		return nil, fmt.Errorf("invalid IPInfo query address: %w", err)
 	}
-
-	if ia.Token != nil && *ia.Token != "" {
-		urlValues := url.Values{}
-		urlValues.Add("token", *ia.Token)
-		urlObj.RawQuery = urlValues.Encode()
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", urlObj.String(), nil)
+	urlObj, err := url.Parse(strings.TrimRight(adapter.getAPIPrefix(), "/") + "/" + address.String())
 	if err != nil {
-		// err might have sensitive info, so we don't return it as-is, the admin can just review the logs however.
-		log.Printf("failed to create request for ipinfo query %s: %v", ip, err)
-		return nil, fmt.Errorf("failed to create request for ipinfo query %s", ip)
+		return nil, fmt.Errorf("invalid IPInfo API prefix")
 	}
-
-	resp, err := http.DefaultClient.Do(req)
+	if adapter.Token != nil && *adapter.Token != "" {
+		values := url.Values{}
+		values.Set("token", *adapter.Token)
+		urlObj.RawQuery = values.Encode()
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, urlObj.String(), nil)
 	if err != nil {
-		// err might have sensitive info, so we don't return it as-is, the admin can just review the logs however.
-		log.Printf("failed to invoke ipinfo query for %s: %v", ip, err)
-		return nil, fmt.Errorf("failed to invoke ipinfo query for %s", ip)
+		return nil, fmt.Errorf("failed to create IPInfo request")
 	}
-
-	respObj := new(IPInfoLiteResponse)
-	if err := json.NewDecoder(resp.Body).Decode(respObj); err != nil {
-		return nil, fmt.Errorf("failed to decode ipinfo response for %s: %v", ip, err)
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		// The URL may contain an API token; do not expose the transport error.
+		return nil, fmt.Errorf("failed to invoke IPInfo query")
 	}
-
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, fmt.Errorf("IPInfo returned HTTP %d", response.StatusCode)
+	}
+	responseObject := new(IPInfoLiteResponse)
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1024*1024)).Decode(responseObject); err != nil {
+		return nil, fmt.Errorf("failed to decode IPInfo response: %w", err)
+	}
 	basicInfo := new(BasicIPInfo)
-	if respObj.ASN != nil && *respObj.ASN != "" {
-		basicInfo.ASN = *respObj.ASN
+	if responseObject.ASN != nil {
+		basicInfo.ASN = *responseObject.ASN
 	}
-	if respObj.ASName != nil && *respObj.ASName != "" {
-		basicInfo.ISP = *respObj.ASName
+	if responseObject.ASName != nil {
+		basicInfo.ISP = *responseObject.ASName
 	}
-	if respObj.Country != nil && *respObj.Country != "" {
-		basicInfo.Location = *respObj.Country
+	if responseObject.Country != nil && *responseObject.Country != "" {
+		basicInfo.Location = *responseObject.Country
 		basicInfo.Country = new(string)
-		*basicInfo.Country = *respObj.Country
+		*basicInfo.Country = *responseObject.Country
 	}
-	if respObj.CountryCode != nil && *respObj.CountryCode != "" {
+	if responseObject.CountryCode != nil && *responseObject.CountryCode != "" {
 		basicInfo.ISO3166Alpha2 = new(string)
-		*basicInfo.ISO3166Alpha2 = *respObj.CountryCode
+		*basicInfo.ISO3166Alpha2 = *responseObject.CountryCode
 	}
-
 	return basicInfo, nil
 }
 
-func (ia *IPInfoAdapter) GetName() string {
-	if name := ia.Name; name != "" {
-		return name
+func (adapter *IPInfoAdapter) GetName() string {
+	if adapter.Name != "" {
+		return adapter.Name
 	}
 	return "ipinfo"
 }

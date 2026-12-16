@@ -3,7 +3,7 @@
 # run_integration_demo.sh — self-contained integration test for CloudPing.
 #
 # Builds the binary (unless SKIP_BUILD=1), generates throwaway mTLS certs if
-# missing, spins up a hub + one demo agent + a fake local DNS server, then runs
+# missing, spins up a hub + one demo agent + one software IPInfo provider + a fake local DNS server, then runs
 # a series of API tests against the hub (ICMP/ICMPv6 ping, TCP ping, DNS probe,
 # HTTP probe) dispatched through a WebRTC DataChannel negotiated over the
 # agent's outbound QUIC control connection.
@@ -45,6 +45,7 @@ HUB_API="http://127.0.0.1:${HUB_PUBLIC_PORT}"
 WORKDIR="$(mktemp -d /tmp/cloudping-itest.XXXXXX)"
 HUB_LOG="$WORKDIR/hub.log"
 AGENT_LOG="$WORKDIR/agent.log"
+PROVIDER_LOG="$WORKDIR/ipinfo-provider.log"
 DNS_LOG="$WORKDIR/dns.log"
 
 N_PASS=0; N_FAIL=0; N_SKIP=0
@@ -56,13 +57,13 @@ pass() { N_PASS=$((N_PASS+1)); printf '  %sPASS%s %s\n' "$c_green" "$c_reset" "$
 fail() { N_FAIL=$((N_FAIL+1)); FAILED_TESTS+=("$1"); printf '  %sFAIL%s %s\n' "$c_red" "$c_reset" "$1"; }
 skip() { N_SKIP=$((N_SKIP+1)); printf '  %sSKIP%s %s (%s)\n' "$c_yellow" "$c_reset" "$1" "$2"; }
 
-HUB_PID=""; AGENT_PID=""; DNS_PID=""
+HUB_PID=""; AGENT_PID=""; PROVIDER_PID=""; DNS_PID=""
 cleanup() {
   if [ "${KEEP_RUNNING:-0}" = "1" ]; then
     log "KEEP_RUNNING=1, leaving processes up (logs in $WORKDIR)"
     return
   fi
-  for pid in "$AGENT_PID" "$HUB_PID" "$DNS_PID"; do
+  for pid in "$AGENT_PID" "$PROVIDER_PID" "$HUB_PID" "$DNS_PID"; do
     [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
   done
   wait 2>/dev/null || true
@@ -191,6 +192,23 @@ for i in $(seq 1 30); do
   [ "$i" = "30" ] && { echo "hub failed to start; log:" >&2; tail -20 "$HUB_LOG" >&2; exit 2; }
 done
 
+log "starting software IPInfo provider ..."
+nohup "$BIN" ipinfo register \
+  --quic-server-address="127.0.0.1:${HUB_QUIC_PORT}" \
+  --server-name=cloudping-hub.example.com \
+  --peer-ca="$CA_PEM" \
+  --node-name=ipinfo-itest-1 \
+  --provider-name=auto \
+  --maxmind-city-mmdb=GeoLite2-City.mmdb \
+  --maxmind-asn-mmdb=GeoLite2-ASN.mmdb \
+  --ipregistry-api-endpoint= \
+  --ip2location-api-endpoint= \
+  --ipinfo-lite-api-endpoint= \
+  --ipinfo-provider-search-order=maxmind \
+  --dn42-ip2location-api-endpoint= \
+  > "$PROVIDER_LOG" 2>&1 &
+PROVIDER_PID=$!
+
 log "starting agent '$NODE_NAME' ..."
 nohup "$BIN" agent \
   --quic-server-address="127.0.0.1:${HUB_QUIC_PORT}" \
@@ -199,13 +217,6 @@ nohup "$BIN" agent \
   --node-name="$NODE_NAME" \
   --exact-location-lat-lon="34.0200392,-118.7413874" \
   --country-code=US --city-name="Los Angeles" --asn=AS12345 --isp="Example LLC" \
-  --maxmind-city-mmdb=GeoLite2-City.mmdb \
-  --maxmind-asn-mmdb=GeoLite2-ASN.mmdb \
-  --ipregistry-api-endpoint= \
-  --ip2location-api-endpoint= \
-  --ipinfo-lite-api-endpoint= \
-  --ipinfo-provider-search-order=maxmind \
-  --dn42-ip2location-api-endpoint= \
   > "$AGENT_LOG" 2>&1 &
 AGENT_PID=$!
 
@@ -218,6 +229,22 @@ for i in $(seq 1 40); do
   [ "$i" = "40" ] && { echo "agent failed to register; logs:" >&2; tail -20 "$AGENT_LOG" >&2; exit 2; }
 done
 log "agent registered with hub"
+
+PROVIDER_READY=0
+for i in $(seq 1 40); do
+  if "$BIN" ipinfo query --hub-url="$HUB_API" --provider=auto 1.1.1.1 > "$WORKDIR/ipinfo-query.ndjson" 2>/dev/null \
+      && jq -se 'length == 1 and .[0].err == null and .[0].result != null' "$WORKDIR/ipinfo-query.ndjson" >/dev/null 2>&1; then
+    PROVIDER_READY=1
+    break
+  fi
+  sleep 0.5
+done
+if [ "$PROVIDER_READY" = "1" ]; then
+  pass "ipinfo register over QUIC and ipinfo query through hub"
+else
+  fail "software IPInfo provider failed to register or answer"
+  tail -20 "$PROVIDER_LOG" >&2
+fi
 
 # ------------------------------------------------------------------ helpers
 # stream_ping <name> <query-string> <jq-assertion> [expected-min-events]
@@ -267,7 +294,7 @@ fi
 if [ "$RAW_OK" = "1" ]; then
   stream_ping "icmp-ping-127.0.0.1" \
     "from=${NODE_NAME}&targets=127.0.0.1&count=3&intervalMs=100&pktTimeoutMs=1500" \
-    "length == 3 and all(.[]; .data.Raw[0].LastHop == true) and $NO_ERR" 3
+    "length == 3 and all(.[]; .data.Raw[0].LastHop == true and .data.Raw[0].PeerIPInfo != null) and $NO_ERR" 3
 
   # 4. large-payload ping: 8000B payload must NOT be truncated by the 65535
   #    initial PMTU guess / MTUCap -> reply size = 8000 + 8 (icmp) + 20 (ipv4)
@@ -348,5 +375,6 @@ if [ "$N_FAIL" -gt 0 ]; then
   printf '  failed tests: %s\n' "${FAILED_TESTS[*]}"
   echo "  hub log:    $HUB_LOG"
   echo "  agent log:  $AGENT_LOG"
+  echo "  ipinfo log: $PROVIDER_LOG"
   exit 1
 fi

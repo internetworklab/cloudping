@@ -138,8 +138,6 @@ func (e *Executor) remotePinger(ctx context.Context, created task.Task, cell tas
 		value := true
 		request.PreferV6 = &value
 	}
-	ipInfoProvider := "auto"
-	request.IPInfoProviderName = &ipInfoProvider
 	remote, usable := handler.NewRemotePinger(registration, request)
 	if !usable {
 		return nil, false, e.appendCellError(ctx, created, cell, cellError(

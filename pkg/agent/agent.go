@@ -10,7 +10,6 @@ import (
 
 	"github.com/internetworklab/cloudping/pkg/backhaul"
 	pkghandler "github.com/internetworklab/cloudping/pkg/handler"
-	pkgipinfo "github.com/internetworklab/cloudping/pkg/ipinfo"
 	pkgmyprom "github.com/internetworklab/cloudping/pkg/myprom"
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
 	pkgratelimit "github.com/internetworklab/cloudping/pkg/ratelimit"
@@ -59,7 +58,6 @@ func New(registration *pkgnodereg.NodeRegistrationAgent) (*pkgnodereg.NodeRegist
 }
 
 type LocalProbeConfig struct {
-	IPInfoReg             *pkgipinfo.IPInfoProviderRegistry
 	RespondRange          []net.IPNet
 	DomainRespondRange    []regexp.Regexp
 	HTTPProbeAdditionalCA []string
@@ -68,14 +66,11 @@ type LocalProbeConfig struct {
 }
 
 func NewLocalProbeRunner(config LocalProbeConfig) backhaul.ProbeRunner {
-	if config.IPInfoReg == nil {
-		config.IPInfoReg = pkgipinfo.NewIPInfoProviderRegistry()
-	}
 	if config.CounterStore == nil {
 		config.CounterStore = pkgmyprom.NewCounterStore()
 	}
 	return &pkghandler.PingHandler{
-		IPInfoReg: config.IPInfoReg, RespondRange: config.RespondRange, DomainRespondRange: config.DomainRespondRange,
+		RespondRange: config.RespondRange, DomainRespondRange: config.DomainRespondRange,
 		HTTPProbeAdditionalCA: config.HTTPProbeAdditionalCA, RateLimiter: config.RateLimiter, CounterStore: config.CounterStore,
 	}
 }

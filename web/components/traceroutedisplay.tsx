@@ -368,7 +368,6 @@ function useTraceEventsRead(task: PendingTask): {
       pktTimeoutMs: 3000,
       ttl: "auto",
       resolver: defaultResolver,
-      ipInfoProviderName: "auto",
       preferV4: task.preferV4,
       preferV6: task.preferV6,
       l4PacketType: !!task.useUDP ? "udp" : "icmp",

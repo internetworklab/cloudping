@@ -18,9 +18,11 @@ import (
 	"github.com/internetworklab/cloudping/pkg/agentexec"
 	pkgauth "github.com/internetworklab/cloudping/pkg/auth"
 	"github.com/internetworklab/cloudping/pkg/backhaul"
+	"github.com/internetworklab/cloudping/pkg/enrichment"
 	pkghandler "github.com/internetworklab/cloudping/pkg/handler"
 	"github.com/internetworklab/cloudping/pkg/hubconfigmongo"
 	pkgipinfo "github.com/internetworklab/cloudping/pkg/ipinfo"
+	"github.com/internetworklab/cloudping/pkg/ipinfobackhaul"
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
 	pkgproxy "github.com/internetworklab/cloudping/pkg/proxy"
 	pkgsafemap "github.com/internetworklab/cloudping/pkg/safemap"
@@ -70,8 +72,6 @@ type HubCmd struct {
 	UpstreamIPRegistryAPIEndpoint string `name:"upstream-ipregistry-apiendpoint" help:"The upstream IPRegistry APIEndpoint, it's needed when the hub also act as a IPRegistry proxy" default:"https://api.ipregistry.co"`
 	UpstreamIpRegistryAPIKeyEnv   string `name:"upstream-ipregistry-apikey-env" help:"The env that stores the apikey for accessing the upstream IPRegistry API, it's needed when the hub also act as a IPRegistry proxy" default:"IPREGISTRY_API_KEY"`
 
-	DN42IP2LocationAPIEndpoint string `name:"dn42-ip2location-api-endpoint" help:"APIEndpoint of DN42 IP2Location provider, e.g. https://api.example.com/v1/ip2location , note that this has higher priority than DN42IPInfoProvider, so it would be used first once provided." default:"https://regquery.ping2.sh/ip2location/v1/query"`
-
 	MaxMindCityMMDBFile string `name:"maxmind-city-mmdb" help:"Path to the MaxMind GeoLite2-City MMDB file for the MaxMind proxy service"`
 	MaxMindASNMMDBFile  string `name:"maxmind-asn-mmdb" help:"Path to the MaxMind GeoLite2-ASN MMDB file for the MaxMind proxy service"`
 
@@ -87,8 +87,8 @@ type HubCmd struct {
 	MRTQueryServiceCFAccessClientIdEnv     string `name:"mrt-query-service-cf-access-client-id" help:"Env of the Cloudflare Access client ID for the MRT query service backend, only needed when the backend is secured by Cloudflare ZeroTrust and aceepting Cloudflare Service Token as authentication" default:""`
 	MRTQueryServiceCFAccessClientSecretEnv string `name:"mrt-query-service-cf-access-client-secret" help:"Env of the Cloudflare Access client secret for the MRT query service backend, only needed when the backend is secured by Cloudflare ZeroTrust and aceepting Cloudflare Service Token as authentication" default:""`
 
-	// General GeoIP/IPInfoLike setting
-	GeneralIPInfoCacheValidity time.Duration `name:"ipinfo-cache-validity-secs" help:"The validity of the IPInfo cache in seconds" default:"600s"`
+	IPInfoProviderName      string        `name:"ipinfo-provider-name" help:"Logical dynamic IPInfo provider used for probe enrichment" default:"auto"`
+	IPInfoEnrichmentTimeout time.Duration `name:"ipinfo-enrichment-timeout" help:"Total best-effort IPInfo enrichment budget for each probe event" default:"1s"`
 
 	MongoDBURIFromEnv string   `name:"mongodb-uri-from-env" help:"Name of the environment variable containing the MongoDB URI; enables persistent Task and WebRTC APIs when set" default:"CLOUDPING_MONGODB_URI"`
 	MongoDBDatabase   string   `name:"mongodb-database" help:"MongoDB database used by persistent Task APIs" default:"cloudping"`
@@ -101,46 +101,6 @@ func (hubCmd *HubCmd) getJWTSecret() ([]byte, error) {
 }
 
 const defaultWebSocketTimeout = 60 * time.Second
-
-func (hubCmd *HubCmd) getIPInfoProvidersRegistry(ctx context.Context) (*pkgipinfo.IPInfoProviderRegistry, error) {
-	registry := pkgipinfo.NewIPInfoProviderRegistry()
-
-	if endpoint := hubCmd.UpstreamIP2LocationAPIEndpoint; endpoint != "" {
-		apiKey := ""
-		if envName := hubCmd.UpstreamIP2LocationAPIKeyEnv; envName != "" {
-			apiKey = os.Getenv(envName)
-		}
-		adapter := pkgipinfo.NewIP2LocationIPInfoAdapter(endpoint, apiKey, "ip2location", nil)
-		registry.RegisterAdapter(pkgipinfo.WithCache(ctx, adapter, hubCmd.GeneralIPInfoCacheValidity, nil))
-	}
-
-	if endpoint := hubCmd.UpstreamIPRegistryAPIEndpoint; endpoint != "" {
-		adapter := &pkgipinfo.IPRegistryAdapter{
-			APIEndpoint: endpoint,
-			Name:        "ipregistry",
-		}
-		if envName := hubCmd.UpstreamIpRegistryAPIKeyEnv; envName != "" {
-			adapter.APIKey = os.Getenv(envName)
-		}
-		registry.RegisterAdapter(pkgipinfo.WithCache(ctx, adapter, hubCmd.GeneralIPInfoCacheValidity, nil))
-	}
-
-	if hubCmd.MaxMindCityMMDBFile != "" || hubCmd.MaxMindASNMMDBFile != "" {
-		adapter, err := pkgipinfo.NewMaxMindMMDBAdapter("maxmind", hubCmd.MaxMindCityMMDBFile, hubCmd.MaxMindASNMMDBFile)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create MaxMind MMDB adapter: %w", err)
-		}
-		adapter.Run(ctx)
-		registry.RegisterAdapter(pkgipinfo.WithCache(ctx, adapter, hubCmd.GeneralIPInfoCacheValidity, nil))
-	}
-
-	if endpoint := hubCmd.DN42IP2LocationAPIEndpoint; endpoint != "" {
-		adapter := pkgipinfo.NewIP2LocationIPInfoAdapter(endpoint, "", "dn42", nil)
-		registry.RegisterAdapter(pkgipinfo.WithCache(ctx, adapter, hubCmd.GeneralIPInfoCacheValidity, nil))
-	}
-
-	return registry, nil
-}
 
 func (hubCmd *HubCmd) tryRegisterMRTProxyService(muxerPublic *http.ServeMux) error {
 	if mrtURL := hubCmd.MRTQueryServiceBackendURL; mrtURL != "" {
@@ -195,6 +155,12 @@ func (hubCmd *HubCmd) tryRegisterMaxMindMMDBProxyService(ctx context.Context, mu
 func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	var minPktInterval *time.Duration
 	var maxPktTimeout *time.Duration
+	if hubCmd.IPInfoEnrichmentTimeout <= 0 {
+		return fmt.Errorf("IPInfo enrichment timeout must be positive")
+	}
+	if hubCmd.IPInfoProviderName == "" {
+		hubCmd.IPInfoProviderName = autoProviderName
+	}
 
 	if hubCmd.MinPktInterval != "" {
 		intv, err := time.ParseDuration(hubCmd.MinPktInterval)
@@ -229,9 +195,20 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 
 	sm := pkgsafemap.NewSafeMap()
 	cr := pkgnodereg.NewConnRegistry(sm)
+	ipInfoRegistry := ipinfobackhaul.NewRegistry()
+	ipInfoBackhaul := ipinfobackhaul.NewHub(ipinfobackhaul.Config{})
 	backhaulHub := backhaul.NewHub(backhaul.Config{})
-	controlMTLS := &pkgnodereg.ControlServer{Registry: cr, Backhaul: backhaulHub}
+	providerAdapter, err := ipInfoRegistry.GetAdapter(hubCmd.IPInfoProviderName)
+	if err != nil {
+		return fmt.Errorf("select IPInfo provider: %w", err)
+	}
+	eventEnricher := &enrichment.Enricher{Provider: providerAdapter, Timeout: hubCmd.IPInfoEnrichmentTimeout}
+	backhaulHub.SetEventEnricher(eventEnricher.Enrich)
+	controlMTLS := &pkgnodereg.ControlServer{
+		Registry: cr, Backhaul: backhaulHub, IPInfoRegistry: ipInfoRegistry, IPInfoBackhaul: ipInfoBackhaul,
+	}
 	defer cr.Shutdown(context.Background())
+	defer ipInfoRegistry.Shutdown()
 
 	wsTimeout := defaultWebSocketTimeout
 	if timeout, err := time.ParseDuration(hubCmd.WebSocketTimeout); err == nil && int64(timeout) >= 0 {
@@ -354,7 +331,9 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			return fmt.Errorf("load ICE server configuration: %w", err)
 		}
 		cancelMongo()
-		backhaulHub.SetConfiguration(webrtc.Configuration{ICEServers: taskapi.ToPionICEServers(iceDocument.Server)})
+		serverICE := webrtc.Configuration{ICEServers: taskapi.ToPionICEServers(iceDocument.Server)}
+		backhaulHub.SetConfiguration(serverICE)
+		ipInfoBackhaul.SetConfiguration(serverICE)
 		var sourceProvider source.Provider = &source.RegistryProvider{Registry: cr, RequireLivenessCheck: hubCmd.RequireLivenessCheck}
 		var executor task.Executor
 		switch executorName {
@@ -403,12 +382,8 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	ipInfoProvidersRegistry, err := hubCmd.getIPInfoProvidersRegistry(ctx)
-	if err != nil {
-		return err
-	}
 	ipQueryDirectoryHandler := &pkgproxy.IPQueryDirectoryHandler{
-		IPInfoProvidersRegistry: ipInfoProvidersRegistry,
+		IPInfoProvidersRegistry: ipInfoRegistry,
 	}
 	muxerPublic.Handle("/ip-query/", ipQueryDirectoryHandler)
 
@@ -436,7 +411,10 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		blProvider = pkgauth.NewNullBlackListProvider()
 	}
 	jwtValidator := pkgauth.NewStaticKeyJWTValidator(keyProvider, blProvider, hubCmd.RejectVisitor)
-	controlJWT := &pkgnodereg.ControlServer{Registry: cr, Backhaul: backhaulHub, ShouldValidateJWT: true, JWTValidator: jwtValidator}
+	controlJWT := &pkgnodereg.ControlServer{
+		Registry: cr, Backhaul: backhaulHub, IPInfoRegistry: ipInfoRegistry, IPInfoBackhaul: ipInfoBackhaul,
+		ShouldValidateJWT: true, JWTValidator: jwtValidator,
+	}
 	publicWS := pkghandler.NewWebsocketHandler(&upgrader, controlJWT, wsTimeout)
 	muxerPublic.Handle(hubCmd.WebSocketPath, pkghandler.WithJWTAuth(publicWS, jwtValidator, nil))
 

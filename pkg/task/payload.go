@@ -12,8 +12,13 @@ type ProbeReply struct {
 	ReceivedAt  *time.Time `json:"received_at,omitempty"`
 	ASN         string     `json:"asn,omitempty"`
 	ISP         string     `json:"isp,omitempty"`
+	Location    string     `json:"location,omitempty"`
+	Region      string     `json:"region,omitempty"`
 	City        string     `json:"city,omitempty"`
+	Country     string     `json:"country,omitempty"`
 	CountryCode string     `json:"country_code,omitempty"`
+	Latitude    *float64   `json:"latitude,omitempty"`
+	Longitude   *float64   `json:"longitude,omitempty"`
 	INetFamily  int        `json:"inet_family,omitempty"`
 	ICMPType    *int       `json:"icmp_type,omitempty"`
 	ICMPCode    *int       `json:"icmp_code,omitempty"`

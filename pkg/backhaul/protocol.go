@@ -5,10 +5,10 @@ package backhaul
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 
+	"github.com/internetworklab/cloudping/pkg/datachannel"
 	"github.com/internetworklab/cloudping/pkg/pinger"
 	"github.com/pion/webrtc/v4"
 )
@@ -16,8 +16,8 @@ import (
 const (
 	ProtocolVersion                    = "1.0"
 	DataChannelLabel                   = "cloudping.backhaul.v1"
-	MaxMessageBytes                    = 4 * 1024 * 1024
-	DefaultBufferedAmountHighWatermark = 4 * 1024 * 1024
+	MaxMessageBytes                    = datachannel.DefaultMaxMessageBytes
+	DefaultBufferedAmountHighWatermark = datachannel.DefaultBufferedAmountHighWatermark
 )
 
 type MessageType string
@@ -29,20 +29,10 @@ const (
 	MessageProbeEnd     MessageType = "probe.end.v1"
 )
 
-var ErrBackpressure = errors.New("backhaul DataChannel backpressure exceeded")
+var ErrBackpressure = datachannel.ErrBackpressure
 
-type Signal struct {
-	ProtocolVersion string                    `json:"protocol_version"`
-	SessionID       string                    `json:"session_id"`
-	Description     webrtc.SessionDescription `json:"description"`
-}
-
-type SignalError struct {
-	ProtocolVersion string `json:"protocol_version"`
-	SessionID       string `json:"session_id"`
-	Code            string `json:"code"`
-	Message         string `json:"message"`
-}
+type Signal = datachannel.Signal
+type SignalError = datachannel.SignalError
 
 type MessageError struct {
 	Code    string `json:"code"`
@@ -70,6 +60,14 @@ func encodeMessage(message Message) ([]byte, error) {
 		return nil, fmt.Errorf("backhaul message exceeds %d bytes", MaxMessageBytes)
 	}
 	return encoded, nil
+}
+
+func sendMessage(channel *datachannel.Channel, message Message) error {
+	encoded, err := encodeMessage(message)
+	if err != nil {
+		return err
+	}
+	return channel.SendText(encoded)
 }
 
 func decodeMessage(raw webrtc.DataChannelMessage) (Message, error) {

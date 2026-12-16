@@ -1,11 +1,12 @@
-# CloudPing profile-0: local hub + agent + curl
+# CloudPing profile-0: local hub + agent + IPInfo provider + curl
 
-This profile starts exactly two containers on one Docker host:
+This profile starts exactly three containers on one Docker host:
 
 - one `globalping hub`, with its HTTP API published only on host loopback;
-- one `globalping agent`, registered to the hub with **JWT-over-QUIC** and local MaxMind MMDB lookups.
+- one `globalping agent`, registered to the hub with **JWT-over-QUIC** and responsible only for raw probes;
+- one scalable `globalping ipinfo register` provider, using local MaxMind MMDB lookups and performing enrichment through the hub.
 
-There is no Web, Caddy, TUI, MCP, Telegram bot, mTLS agent registration, or external IPInfo provider. The root CloudPing image is built locally by Compose in the `hub` service and reused by `agent`.
+There is no Web, Caddy, TUI, MCP, Telegram bot, mTLS agent registration, or external IPInfo API. The root CloudPing image is built locally by Compose in the `hub` service and reused by `agent` and `ipinfo`.
 
 ## Prerequisites
 
@@ -26,7 +27,7 @@ mmdb/GeoLite2-City.mmdb
 mmdb/GeoLite2-ASN.mmdb
 ```
 
-Both databases are required, and both hub and agent mount `./mmdb` read-only at `/mmdb`. The adapter also requires both files to be in the same directory.
+Both databases are required, and both hub (for the explicit MaxMind proxy) and `ipinfo` (for probe enrichment) mount `./mmdb` read-only at `/mmdb`. The agent no longer mounts or reads them. The adapter also requires both files to be in the same directory.
 
 ## 2. Configure secrets and node metadata
 
@@ -66,7 +67,7 @@ docker compose up --build -d
 docker compose ps
 ```
 
-Only the hub service has a `build:` section. Both application services use `cloudping-profile-0-root:local` with `pull_policy: never`, so Compose does not pull a CloudPing image from GHCR or another registry. The hub HTTP port defaults to `127.0.0.1:8082`; change `HUB_HTTP_PORT` in `.env` if needed. The hub listens for agent QUIC registration on container port `18448/udp`, and the agent connects to `hub:18448` over the private Compose network. No host QUIC port is required for this same-host profile.
+Only the hub service has a `build:` section. All three application services use `cloudping-profile-0-root:local` with `pull_policy: never`, so Compose does not pull a CloudPing image from GHCR or another registry. The hub HTTP port defaults to `127.0.0.1:8082`; change `HUB_HTTP_PORT` in `.env` if needed. The hub listens for agent QUIC registration on container port `18448/udp`, and the agent connects to `hub:18448` over the private Compose network. No host QUIC port is required for this same-host profile.
 
 ## 5. Smoke test
 
@@ -88,9 +89,12 @@ curl -fsS \
   "${HUB_API}/conns" | jq .
 ```
 
-Wait until `/conns` contains `NODE_NAME` with `"authentication":"jwt"`, then send an ICMP Ping. `from` must equal the configured `NODE_NAME`:
+Wait until `/conns` contains `NODE_NAME` with `"authentication":"jwt"`. Verify the independently registered provider through the same Hub query path used for enrichment, then send an ICMP Ping. `from` must equal the configured `NODE_NAME`:
 
 ```bash
+docker compose exec -T ipinfo /usr/local/bin/globalping ipinfo query \
+  --hub-url=http://hub:8082 --provider=auto 1.1.1.1 | jq .
+
 curl -sS -N -G \
   -H "Authorization: Bearer ${API_JWT_TOKEN}" \
   "${HUB_API}/ping" \
@@ -99,8 +103,7 @@ curl -sS -N -G \
   --data-urlencode "l4PacketType=icmp" \
   --data-urlencode "count=3" \
   --data-urlencode "intervalMs=100" \
-  --data-urlencode "pktTimeoutMs=1500" \
-  --data-urlencode "ipInfoProviderName=maxmind"
+  --data-urlencode "pktTimeoutMs=1500"
 ```
 
 The response is an NDJSON event stream. Multiple sources or targets are comma-separated, for example `targets=1.1.1.1,8.8.8.8`.
@@ -118,6 +121,7 @@ Useful diagnostics:
 ```bash
 docker compose logs --tail=100 hub
 docker compose logs --tail=100 agent
+docker compose logs --tail=100 ipinfo
 ```
 
 ## Renew tokens

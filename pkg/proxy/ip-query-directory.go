@@ -31,10 +31,15 @@ type QueryResultEntry struct {
 	Result *pkgipinfo.BasicIPInfo `json:"result,omitempty"`
 }
 
+type IPInfoProviderRegistry interface {
+	GetAdapter(name string) (pkgipinfo.GeneralIPInfoAdapter, error)
+	GetRegisteredAdapterNames() []string
+}
+
 // IPQueryDirectoryHandler is an http.Handler that serves as a directory
 // for IP information query endpoints.
 type IPQueryDirectoryHandler struct {
-	IPInfoProvidersRegistry *pkgipinfo.IPInfoProviderRegistry
+	IPInfoProvidersRegistry IPInfoProviderRegistry
 }
 
 func (h *IPQueryDirectoryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

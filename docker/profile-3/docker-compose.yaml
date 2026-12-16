@@ -41,7 +41,6 @@ services:
       - --maxmind-asn-mmdb=/mmdb/GeoLite2-ASN.mmdb
       - --upstream-ip2loc-api-endpoint=
       - --upstream-ipregistry-apiendpoint=
-      - --dn42-ip2location-api-endpoint=
       # Draft integration point only; no MRT service is provided here.
       - --mrt-query-service-backend-url=${MRT_QUERY_SERVICE_BACKEND_URL:-}
       - --mrt-query-service-bearer-token=MRT_QUERY_SVC_JWT
@@ -58,7 +57,6 @@ services:
       JWT_TOKEN: "${AGENT_JWT_TOKEN:-}"
     volumes:
       - "./certs/ca.pem:/certs/ca.pem:ro"
-      - "./mmdb:/mmdb:ro"
     command:
       - /usr/local/bin/globalping
       - agent
@@ -73,6 +71,27 @@ services:
       - --isp=${ISP:-Example LLC}
       - --dn42-asn=${DN42_ASN:-AS4242421234}
       - --dn42-isp=${DN42_ISP:-Example DN42}
+
+
+  ipinfo:
+    image: cloudping-profile-3:local
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      - hub
+    environment:
+      JWT_TOKEN: "${AGENT_JWT_TOKEN:-}"
+    volumes:
+      - "./certs/ca.pem:/certs/ca.pem:ro"
+      - "./mmdb:/mmdb:ro"
+    command:
+      - /usr/local/bin/globalping
+      - ipinfo
+      - register
+      - --quic-server-address=hub:18448
+      - --server-name=cloudping-hub.internal
+      - --peer-ca=/certs/ca.pem
+      - --provider-name=auto
       - --maxmind-city-mmdb=/mmdb/GeoLite2-City.mmdb
       - --maxmind-asn-mmdb=/mmdb/GeoLite2-ASN.mmdb
       - --ipinfo-provider-search-order=maxmind

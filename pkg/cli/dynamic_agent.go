@@ -40,20 +40,20 @@ func (agent *runningDynamicAgent) Close() error {
 	}
 }
 
-func (root *TaskCLICmd) controlWebSocketURL() (string, error) {
-	if root.BackhaulURL != "" {
-		parsed, err := url.Parse(root.BackhaulURL)
+func deriveControlWebSocketURL(hubURL, override string) (string, error) {
+	if override != "" {
+		parsed, err := url.Parse(override)
 		if err != nil || (parsed.Scheme != "ws" && parsed.Scheme != "wss") || parsed.Host == "" {
-			return "", fmt.Errorf("backhaul URL must be an absolute ws:// or wss:// URL")
+			return "", fmt.Errorf("control URL must be an absolute ws:// or wss:// URL")
 		}
 		return parsed.String(), nil
 	}
-	parsed, err := url.Parse(root.resolvedHubURL())
+	parsed, err := url.Parse(hubURL)
 	if err != nil {
-		return "", fmt.Errorf("derive backhaul URL from hub URL: %w", err)
+		return "", fmt.Errorf("derive control URL from hub URL: %w", err)
 	}
 	if parsed.Host == "" {
-		return "", fmt.Errorf("hub URL must be absolute to derive backhaul control")
+		return "", fmt.Errorf("hub URL must be absolute to derive control")
 	}
 	switch parsed.Scheme {
 	case "http":
@@ -61,13 +61,17 @@ func (root *TaskCLICmd) controlWebSocketURL() (string, error) {
 	case "https":
 		parsed.Scheme = "wss"
 	default:
-		return "", fmt.Errorf("hub URL must use http or https to derive a backhaul WebSocket URL")
+		return "", fmt.Errorf("hub URL must use http or https to derive a WebSocket control URL")
 	}
 	if parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", fmt.Errorf("hub URL cannot contain query or fragment for dynamic agent control")
+		return "", fmt.Errorf("hub URL cannot contain query or fragment for control")
 	}
 	parsed.Path = strings.TrimSuffix(parsed.Path, "/") + "/ws"
 	return parsed.String(), nil
+}
+
+func (root *TaskCLICmd) controlWebSocketURL() (string, error) {
+	return deriveControlWebSocketURL(root.resolvedHubURL(), root.BackhaulURL)
 }
 
 func (root *TaskCLICmd) token() string {

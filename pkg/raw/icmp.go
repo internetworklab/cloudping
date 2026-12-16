@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
-	pkgipinfo "github.com/internetworklab/cloudping/pkg/ipinfo"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
@@ -36,42 +35,6 @@ type ICMP4TransceiverConfig struct {
 // add this udpbaseport with seq to get the actual udp dst port,
 // e.g. seq = 1, base port = 33433, then real udp dst port = 33433 + 1 = 33434
 const defaultUDPBasePort int = 33433
-
-func (icmpReply *ICMPReceiveReply) ResolveIPInfo(ctx context.Context, ipinfoAdapter pkgipinfo.GeneralIPInfoAdapter) (*ICMPReceiveReply, error) {
-	clonedICMPReply := new(ICMPReceiveReply)
-	*clonedICMPReply = *icmpReply
-	ipInfo, err := ipinfoAdapter.GetIPInfo(ctx, clonedICMPReply.Peer)
-	if err != nil {
-		return nil, err
-	}
-	if ipInfo == nil {
-		return clonedICMPReply, nil
-	}
-	clonedICMPReply.PeerIPInfo = ipInfo
-	if ipInfo.ASN != "" {
-		clonedICMPReply.PeerASN = &ipInfo.ASN
-	}
-	if ipInfo.Location != "" {
-		clonedICMPReply.PeerLocation = &ipInfo.Location
-	}
-	if ipInfo.ISP != "" {
-		clonedICMPReply.PeerISP = &ipInfo.ISP
-	}
-	if ipInfo.Exact != nil {
-		clonedICMPReply.PeerExactLocation = ipInfo.Exact
-	}
-	return clonedICMPReply, nil
-}
-
-func (icmpReply *ICMPReceiveReply) ResolveRDNS(ctx context.Context, resolver *net.Resolver) (*ICMPReceiveReply, error) {
-	clonedICMPReply := new(ICMPReceiveReply)
-	*clonedICMPReply = *icmpReply
-	ptrAnswers, err := resolver.LookupAddr(ctx, clonedICMPReply.Peer)
-	if err == nil {
-		clonedICMPReply.PeerRDNS = ptrAnswers
-	}
-	return clonedICMPReply, err
-}
 
 type ICMP4Transceiver struct {
 	useUDP bool

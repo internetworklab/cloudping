@@ -44,7 +44,6 @@ type SimplePingRequest struct {
 	TTL                        TTLGenerator
 	RandomPayloadSize          *int
 	ResolveTimeoutMilliseconds *int
-	IPInfoProviderName         *string
 
 	L4PacketType *L4PacketTypeOption
 	L7PacketType *L7PacketTypeOption
@@ -104,7 +103,6 @@ const ParamRandomPayloadSize = "randomPayloadSize"
 const ParamDestination = "destination"
 
 const ParamResolveTimeoutMilliseconds = "resolveTimeoutMilliseconds"
-const ParamsIPInfoProviderName = "ipInfoProviderName"
 const ParamL4PacketType = "l4PacketType"
 const ParamL7PacketType = "l7PacketType"
 const ParamDNSTarget = "dnsTarget"
@@ -174,10 +172,6 @@ func ParseSimplePingRequest(r *http.Request) (*SimplePingRequest, error) {
 			return nil, fmt.Errorf("failed to parse udp dst port: %v", err)
 		}
 		result.UDPDstPort = &udpDstPortInt
-	}
-
-	if ipInfoProviderName := r.URL.Query().Get(ParamsIPInfoProviderName); ipInfoProviderName != "" {
-		result.IPInfoProviderName = &ipInfoProviderName
 	}
 
 	if randomPayloadSize := r.URL.Query().Get(ParamRandomPayloadSize); randomPayloadSize != "" {
@@ -311,9 +305,6 @@ func (pr *SimplePingRequest) ToURLValues() url.Values {
 	}
 	if pr.RandomPayloadSize != nil {
 		vals.Add(ParamRandomPayloadSize, strconv.Itoa(*pr.RandomPayloadSize))
-	}
-	if pr.IPInfoProviderName != nil && *pr.IPInfoProviderName != "" {
-		vals.Add(ParamsIPInfoProviderName, *pr.IPInfoProviderName)
 	}
 	if pr.L4PacketType != nil && *pr.L4PacketType != "" {
 		vals.Add(ParamL3PacketType, string(*pr.L4PacketType))

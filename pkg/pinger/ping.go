@@ -12,7 +12,6 @@ import (
 
 	cryptoRand "crypto/rand"
 
-	pkgipinfo "github.com/internetworklab/cloudping/pkg/ipinfo"
 	pkgratelimit "github.com/internetworklab/cloudping/pkg/ratelimit"
 	pkgraw "github.com/internetworklab/cloudping/pkg/raw"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
@@ -52,14 +51,13 @@ type pingTransceiver interface {
 type pingTransceiverFactory func(dst net.IPAddr, useUDP bool, udpPort *int) (pingTransceiver, error)
 
 type SimplePinger struct {
-	PingRequest   *SimplePingRequest
-	IPInfoAdapter pkgipinfo.GeneralIPInfoAdapter
-	RespondRange  []net.IPNet
-	OnSent        pkgraw.ICMPTransceiverHook
-	OnReceived    pkgraw.ICMPTransceiverHook
-	RateLimiter   pkgratelimit.RateLimiter
-	CommonLabels  *prometheus.Labels
-	CounterStore  *pkgmyprom.CounterStore
+	PingRequest  *SimplePingRequest
+	RespondRange []net.IPNet
+	OnSent       pkgraw.ICMPTransceiverHook
+	OnReceived   pkgraw.ICMPTransceiverHook
+	RateLimiter  pkgratelimit.RateLimiter
+	CommonLabels *prometheus.Labels
+	CounterStore *pkgmyprom.CounterStore
 
 	newTransceiver pingTransceiverFactory
 }
@@ -237,20 +235,6 @@ func (sp *SimplePinger) Ping(ctx context.Context) <-chan PingEvent {
 									// to probe the PMTU of other paths as well as the next packet will start at TTL=1
 									*pmtu = initialMTUGuess
 								}
-							}
-
-							if sp.IPInfoAdapter != nil {
-								wrappedEV, err = wrappedEV.ResolveIPInfo(ctx, sp.IPInfoAdapter)
-								if err != nil {
-									log.Printf("failed to resolve IP info: %v", err)
-									err = nil
-								}
-							}
-
-							wrappedEV, err = wrappedEV.ResolveRDNS(ctx, resolver)
-							if err != nil {
-								log.Printf("failed to resolve RDNS: %v", err)
-								err = nil
 							}
 
 							nextTTL := pingRequest.TTL.Get()

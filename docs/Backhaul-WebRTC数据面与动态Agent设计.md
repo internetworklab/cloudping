@@ -127,7 +127,7 @@ client/agent 可通过已认证的 `/v1/rtc/ice-servers` 获取 client-side STUN
 
 `probe.request.v1` 使用显式 snake_case DTO，不序列化 Go interface 或 HTTP URL query。字段覆盖现有 `SimplePingRequest`：from、targets、count、interval、timeout、TTL 表达式、地址族、resolver、L4/L7、DNS/HTTP target、payload 和 IPInfo provider 等。
 
-TTL 在线上是字符串，例如 `64`、`1,2,3` 或 `auto(1)`；agent 使用与旧请求解析相同的 TTL parser 恢复具体 generator。HTTP target 中敏感 header 的保护规则不因更换传输而放松。
+TTL 在线上是字符串，例如 `64`、`1,2,3` 或 `auto(1)`；agent 使用与旧请求解析相同的 TTL parser 恢复具体 generator。HTTP target 中敏感 header 的保护规则不因更换传输而放松。请求不再携带 IPInfo Provider；rDNS／IPInfo 由 hub 在事件回流后通过独立动态 Provider 尽力补充，详见 `Hub-IPInfo注入与动态Provider设计.md`。
 
 agent 校验 request 的 `from` 与当前注册 node name 一致，防止错误路由或一个软件实体冒充另一 source。并发 request 通过 `request_id` 隔离，结束消息只结束对应调用。
 
@@ -155,7 +155,7 @@ hub context 取消时发送 `probe.cancel.v1` 并停止向调用方交付事件�
 
 ## 7. 常驻 agent 的变化
 
-常驻 agent 仍负责真实 L3—L7 探测、目标范围、速率限制、IPInfo 和可选 Prometheus 指标，但不再启动 `/simpleping` HTTP 服务。以下启动方式与代码路径删除：
+常驻 agent 仍负责真实 L3—L7 探测、目标范围、速率限制和可选 Prometheus 指标，但不再启动 `/simpleping` HTTP 服务，也不再查询或注入 rDNS／IPInfo。Hub 在事件回流后通过独立动态 Provider 尽力 enrichment，详见 `Hub-IPInfo注入与动态Provider设计.md`。以下启动方式与代码路径删除：
 
 - `--http-endpoint`、`--http-listen-address`、`--tls-listen-address`；
 - agent 的 HTTP server certificate/listener 装配；

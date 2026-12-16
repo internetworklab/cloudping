@@ -16,6 +16,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/internetworklab/cloudping/pkg/backhaul"
+	"github.com/internetworklab/cloudping/pkg/datachannel"
+	"github.com/internetworklab/cloudping/pkg/ipinfobackhaul"
 	pkgsafemap "github.com/internetworklab/cloudping/pkg/safemap"
 	quicGo "github.com/quic-go/quic-go"
 )
@@ -42,8 +44,15 @@ const (
 	AttributeKeyLivenessCheck       = "LivenessCheck"
 )
 
+type controlDataPlane interface {
+	WaitReady(ctx context.Context) error
+	Done() <-chan struct{}
+	Close()
+	AcceptAnswer(answer datachannel.Signal) error
+}
+
 // NodeRegistrationAgent owns an outbound control connection. It never starts
-// an HTTP server; business probes use the WebRTC Agent created for each attempt.
+// an HTTP server; business probes or IPInfo queries use a WebRTC data plane.
 type NodeRegistrationAgent struct {
 	ClientCert        string
 	ClientCertKey     string
@@ -62,6 +71,9 @@ type NodeRegistrationAgent struct {
 	Ephemeral         bool
 	ProbeRunner       backhaul.ProbeRunner
 	BackhaulConfig    backhaul.Config
+	IPInfoHandler     ipinfobackhaul.LookupHandler
+	IPInfoConfig      ipinfobackhaul.Config
+	ProviderName      string
 
 	initialized bool
 	wsConn      *websocket.Conn
@@ -80,8 +92,11 @@ func (agent *NodeRegistrationAgent) Init() error {
 	if agent.NodeName == "" {
 		return fmt.Errorf("node name is required")
 	}
-	if agent.ProbeRunner == nil {
-		return fmt.Errorf("probe runner is required")
+	if agent.ProbeRunner == nil && agent.IPInfoHandler == nil {
+		return fmt.Errorf("probe runner or IPInfo lookup handler is required")
+	}
+	if agent.ProbeRunner != nil && agent.IPInfoHandler != nil {
+		return fmt.Errorf("one control client cannot serve both probes and IPInfo")
 	}
 	if agent.CorrelationID == nil {
 		correlationID := uuid.NewString()
@@ -159,7 +174,11 @@ func (agent *NodeRegistrationAgent) connectWs(ctx context.Context, tlsConfig *tl
 }
 
 func (agent *NodeRegistrationAgent) getRegisterPayload() MessagePayload {
-	registerPayload := RegisterPayload{NodeName: agent.NodeName, Token: agent.Token, Ephemeral: agent.Ephemeral}
+	registerPayload := RegisterPayload{NodeName: agent.NodeName, Token: agent.Token, Ephemeral: agent.Ephemeral, Role: RoleAgent}
+	if agent.IPInfoHandler != nil {
+		registerPayload.Role = RoleIPInfoProvider
+		registerPayload.ProviderName = agent.ProviderName
+	}
 	message := MessagePayload{Register: &registerPayload}
 	if agent.NodeAttributes != nil {
 		message.AttributesAnnouncement = &AttributesAnnouncementPayload{Attributes: agent.NodeAttributes}
@@ -213,13 +232,23 @@ func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct
 	if err := agent.sendMsgPayload(&register); err != nil {
 		return fmt.Errorf("send agent registration: %w", err)
 	}
-	dataPlane, offer, err := backhaul.NewAgent(ctx, agent.BackhaulConfig, agent.NodeName, agent.ProbeRunner)
+	var dataPlane controlDataPlane
+	var offer *datachannel.Signal
+	if agent.IPInfoHandler != nil {
+		dataPlane, offer, err = ipinfobackhaul.NewProvider(ctx, agent.IPInfoConfig, agent.IPInfoHandler)
+	} else {
+		dataPlane, offer, err = backhaul.NewAgent(ctx, agent.BackhaulConfig, agent.NodeName, agent.ProbeRunner)
+	}
 	if err != nil {
 		return err
 	}
 	defer dataPlane.Close()
-	if err := agent.sendMsgPayload(&MessagePayload{BackhaulOffer: offer}); err != nil {
-		return fmt.Errorf("send backhaul offer: %w", err)
+	offerMessage := &MessagePayload{BackhaulOffer: offer}
+	if agent.IPInfoHandler != nil {
+		offerMessage = &MessagePayload{IPInfoOffer: offer}
+	}
+	if err := agent.sendMsgPayload(offerMessage); err != nil {
+		return fmt.Errorf("send data channel offer: %w", err)
 	}
 
 	receiverExit := make(chan error, 1)
@@ -232,7 +261,7 @@ func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct
 		}
 		close(ready)
 		<-dataPlane.Done()
-		dataPlaneExit <- fmt.Errorf("backhaul DataChannel closed")
+		dataPlaneExit <- fmt.Errorf("data channel closed")
 	}()
 
 	ticker := time.NewTicker(agent.TickInterval)
@@ -258,7 +287,7 @@ func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct
 	}
 }
 
-func (agent *NodeRegistrationAgent) runReceiver(dataPlane *backhaul.Agent) error {
+func (agent *NodeRegistrationAgent) runReceiver(dataPlane controlDataPlane) error {
 	for {
 		payload, err := agent.recvMsgPayload()
 		if err != nil {
@@ -270,13 +299,23 @@ func (agent *NodeRegistrationAgent) runReceiver(dataPlane *backhaul.Agent) error
 				log.Printf("Received echo reply: Seq: %d, RTT: %d ms, On-trip: %d ms, Back-trip: %d ms", payload.Echo.SeqID, rtt.Milliseconds(), onTrip.Milliseconds(), backTrip.Milliseconds())
 			}
 		}
+		var answer *datachannel.Signal
 		if payload.BackhaulAnswer != nil {
-			if err := dataPlane.AcceptAnswer(*payload.BackhaulAnswer); err != nil {
+			answer = payload.BackhaulAnswer
+		}
+		if payload.IPInfoAnswer != nil {
+			answer = payload.IPInfoAnswer
+		}
+		if answer != nil {
+			if err := dataPlane.AcceptAnswer(*answer); err != nil {
 				return err
 			}
 		}
 		if payload.BackhaulError != nil {
 			return fmt.Errorf("hub rejected backhaul session: %s", payload.BackhaulError.Code)
+		}
+		if payload.IPInfoError != nil {
+			return fmt.Errorf("hub rejected IPInfo session: %s", payload.IPInfoError.Code)
 		}
 	}
 }
@@ -323,12 +362,17 @@ type MessagePayload struct {
 	BackhaulOffer          *backhaul.Signal               `json:"backhaul_offer,omitempty"`
 	BackhaulAnswer         *backhaul.Signal               `json:"backhaul_answer,omitempty"`
 	BackhaulError          *backhaul.SignalError          `json:"backhaul_error,omitempty"`
+	IPInfoOffer            *ipinfobackhaul.Signal         `json:"ipinfo_offer,omitempty"`
+	IPInfoAnswer           *ipinfobackhaul.Signal         `json:"ipinfo_answer,omitempty"`
+	IPInfoError            *ipinfobackhaul.SignalError    `json:"ipinfo_error,omitempty"`
 }
 
 type RegisterPayload struct {
-	NodeName  string  `json:"node_name"`
-	Token     *string `json:"token,omitempty"`
-	Ephemeral bool    `json:"ephemeral,omitempty"`
+	NodeName     string  `json:"node_name"`
+	Token        *string `json:"token,omitempty"`
+	Ephemeral    bool    `json:"ephemeral,omitempty"`
+	Role         string  `json:"role,omitempty"`
+	ProviderName string  `json:"provider_name,omitempty"`
 }
 
 type EchoDirection string

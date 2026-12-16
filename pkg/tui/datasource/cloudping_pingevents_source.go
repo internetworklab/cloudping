@@ -33,7 +33,6 @@ const defaultPingIntv time.Duration = 1000 * time.Millisecond
 const minPktIntvAllowed time.Duration = 50 * time.Millisecond
 const defaultProbeIntv time.Duration = 50 * time.Millisecond
 const defaultPktTiemoutMs int = 3000
-const defaultIPInfoProviderName string = "auto"
 const maxPktCountAllowed int = 128
 
 func (provider *CloudPingEventsProvider) GetAuthorizationHeader() string {
@@ -82,8 +81,6 @@ func (provider *CloudPingEventsProvider) getPingURL(pingRequestDesc *pkgtui.Ping
 	}
 
 	pingRequest.PktTimeoutMilliseconds = defaultPktTiemoutMs
-	ipInfoPr := defaultIPInfoProviderName
-	pingRequest.IPInfoProviderName = &ipInfoPr
 
 	if pingRequestDesc.Traceroute {
 		ttl, _ := pkgpinger.ParseToAutoTTL("auto")

@@ -27,10 +27,10 @@ func (handler *WebsocketHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	remoteKey := uuid.NewString()
-	handler.control.Registry.OpenConnection(remoteKey)
+	handler.control.OpenConnection(remoteKey)
 	defer func() {
 		_ = connection.Close()
-		handler.control.Registry.CloseConnection(remoteKey)
+		handler.control.CloseConnection(remoteKey)
 	}()
 	for {
 		if handler.timeout > 0 {

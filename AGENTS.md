@@ -5,7 +5,8 @@
 CloudPing is a distributed network diagnostic and looking-glass platform. It provides Ping, Traceroute, TCP Ping, DNS, HTTP, BGP MRT route lookup, and IP/GeoIP query through a hub-agent architecture.
 
 - **Hub**: `globalping hub`; maintains the agent registry, exposes the public HTTP API, routes probes, and optionally proxies MRT/IPInfo services.
-- **Agent**: `globalping agent`; executes measurements at remote locations and registers through outbound QUIC using JWT or mTLS, or through an explicit WebSocket control path. Probe requests/results use a WebRTC DataChannel negotiated over that control connection; agents do not expose HTTP(S) callback endpoints.
+- **Agent**: `globalping agent`; executes measurements at remote locations and registers through outbound QUIC using JWT or mTLS, or through an explicit WebSocket control path. Probe requests/results use a WebRTC DataChannel negotiated over that control connection; agents do not expose HTTP(S) callback endpoints or perform rDNS/IPInfo enrichment.
+- **IPInfo Provider**: `globalping ipinfo register`; independently scalable software provider using the same control transports and the `cloudping.ipinfo.v1` DataChannel. The hub balances connected instances and best-effort enriches returned probe events. `globalping ipinfo query` is the manual debugging path.
 - **Web**: Next.js/React/TypeScript static export in `web/`. `globalping web` can serve embedded assets or act as an auth reverse proxy.
 - **Access adapters**: Telegram bot, TUI `/cli` and `/mail`, MCP server, and Cloudflare Email Worker.
 - **MRT backend**: optional independent `mrtparse-stream` deployment with PostgreSQL and periodic ingestion; it is not an agent.

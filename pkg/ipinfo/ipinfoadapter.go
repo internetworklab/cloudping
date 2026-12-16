@@ -2,9 +2,23 @@ package ipinfo
 
 import (
 	"context"
+	"errors"
 	"log"
 	"math/rand"
 )
+
+var ErrUnavailable = errors.New("IPInfo provider is unavailable")
+
+// ProviderError is returned only when a provider explicitly reports that its
+// own lookup failed. Transport, deadline and not-found outcomes use other types.
+type ProviderError struct{}
+
+func (ProviderError) Error() string { return "IPInfo provider lookup failed" }
+
+func IsProviderError(err error) bool {
+	var providerErr ProviderError
+	return errors.As(err, &providerErr)
+}
 
 type IPInfoProviderRegistry struct {
 	registeredAdapters map[string]GeneralIPInfoAdapter
@@ -69,6 +83,9 @@ type BasicIPInfo struct {
 
 	// iso3166 alpha2 country code is optional
 	ISO3166Alpha2 *string
+
+	// RDNS is optional and is populated by the software Provider, never by agents.
+	RDNS []string `json:"RDNS,omitempty"`
 }
 
 type GeneralIPInfoAdapter interface {

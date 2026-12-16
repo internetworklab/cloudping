@@ -29,6 +29,7 @@ func embeddedBuildVersionText() []byte {
 var CLI struct {
 	Agent  pkgcli.AgentCmd        `cmd:"agent"`
 	Hub    pkgcli.HubCmd          `cmd:"hub"`
+	IPInfo pkgcli.IPInfoCmd       `cmd:"ipinfo" name:"ipinfo" help:"Register or query software IPInfo providers"`
 	Config pkgcli.ConfigCmd       `cmd:"config" help:"Manage MongoDB-backed hub configuration"`
 	CLI    pkgcli.TaskCLICmd      `cmd:"cli" help:"Run familiar network tools backed by persistent CloudPing tasks"`
 	Bot    pkgcli.BotCmd          `cmd:"bot" help:"Serve as a Telegram bot to respond user's requests"`

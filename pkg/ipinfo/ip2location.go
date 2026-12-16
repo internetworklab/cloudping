@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -74,13 +75,16 @@ func (ia *IP2LocationIPInfoAdapter) GetIPInfo(ctx context.Context, ip string) (*
 	if err != nil {
 		return nil, fmt.Errorf("failed to perform http request: %v", err)
 	}
-
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("http request failed with status code: %d", resp.StatusCode)
 	}
 
 	respObj := new(IP2LocationIPInfoResponse)
-	if err := json.NewDecoder(resp.Body).Decode(respObj); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(respObj); err != nil {
 		return nil, fmt.Errorf("failed to decode ip2location http response: %v", err)
 	}
 

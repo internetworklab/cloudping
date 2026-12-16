@@ -22,7 +22,6 @@ type ProbeRequest struct {
 	TTL                string                     `json:"ttl"`
 	RandomPayloadSize  *int                       `json:"random_payload_size,omitempty"`
 	ResolveTimeoutMS   *int                       `json:"resolve_timeout_ms,omitempty"`
-	IPInfoProviderName *string                    `json:"ip_info_provider_name,omitempty"`
 	L4PacketType       *pinger.L4PacketTypeOption `json:"l4_packet_type,omitempty"`
 	L7PacketType       *pinger.L7PacketTypeOption `json:"l7_packet_type,omitempty"`
 	DNSTargets         []dnsprobe.LookupParameter `json:"dns_targets,omitempty"`
@@ -40,8 +39,8 @@ func NewProbeRequest(request pinger.SimplePingRequest) ProbeRequest {
 		IntervalMS: request.IntvMilliseconds, PacketTimeoutMS: request.PktTimeoutMilliseconds,
 		PreferV4: request.PreferV4, PreferV6: request.PreferV6, TotalPackets: request.TotalPkts,
 		Resolver: request.Resolver, TTL: ttl, RandomPayloadSize: request.RandomPayloadSize,
-		ResolveTimeoutMS: request.ResolveTimeoutMilliseconds, IPInfoProviderName: request.IPInfoProviderName,
-		L4PacketType: request.L4PacketType, L7PacketType: request.L7PacketType,
+		ResolveTimeoutMS: request.ResolveTimeoutMilliseconds,
+		L4PacketType:     request.L4PacketType, L7PacketType: request.L7PacketType,
 		DNSTargets:  append([]dnsprobe.LookupParameter(nil), request.DNSTargets...),
 		HTTPTargets: append([]httpprobe.HTTPProbe(nil), request.HTTPTargets...), UDPDestinationPort: request.UDPDstPort,
 	}
@@ -66,8 +65,8 @@ func (request ProbeRequest) SimplePingRequest() (*pinger.SimplePingRequest, erro
 		IntvMilliseconds: request.IntervalMS, PktTimeoutMilliseconds: request.PacketTimeoutMS,
 		PreferV4: request.PreferV4, PreferV6: request.PreferV6, TotalPkts: request.TotalPackets,
 		Resolver: request.Resolver, TTL: ttl, RandomPayloadSize: request.RandomPayloadSize,
-		ResolveTimeoutMilliseconds: request.ResolveTimeoutMS, IPInfoProviderName: request.IPInfoProviderName,
-		L4PacketType: request.L4PacketType, L7PacketType: request.L7PacketType,
+		ResolveTimeoutMilliseconds: request.ResolveTimeoutMS,
+		L4PacketType:               request.L4PacketType, L7PacketType: request.L7PacketType,
 		DNSTargets:  append([]dnsprobe.LookupParameter(nil), request.DNSTargets...),
 		HTTPTargets: append([]httpprobe.HTTPProbe(nil), request.HTTPTargets...), UDPDstPort: request.UDPDestinationPort,
 	}, nil

@@ -55,6 +55,13 @@ func convertReply(reply raw.ICMPReceiveReply) task.ProbeReply {
 	if reply.PeerISP != nil {
 		converted.ISP = *reply.PeerISP
 	}
+	if reply.PeerLocation != nil {
+		converted.Location = *reply.PeerLocation
+	}
+	if reply.PeerExactLocation != nil {
+		latitude, longitude := reply.PeerExactLocation.Latitude, reply.PeerExactLocation.Longitude
+		converted.Latitude, converted.Longitude = &latitude, &longitude
+	}
 	if info := reply.PeerIPInfo; info != nil {
 		if converted.ASN == "" {
 			converted.ASN = info.ASN
@@ -62,11 +69,24 @@ func convertReply(reply raw.ICMPReceiveReply) task.ProbeReply {
 		if converted.ISP == "" {
 			converted.ISP = info.ISP
 		}
+		if converted.Location == "" {
+			converted.Location = info.Location
+		}
+		if info.Region != nil {
+			converted.Region = *info.Region
+		}
 		if info.City != nil {
 			converted.City = *info.City
 		}
+		if info.Country != nil {
+			converted.Country = *info.Country
+		}
 		if info.ISO3166Alpha2 != nil {
 			converted.CountryCode = *info.ISO3166Alpha2
+		}
+		if info.Exact != nil {
+			latitude, longitude := info.Exact.Latitude, info.Exact.Longitude
+			converted.Latitude, converted.Longitude = &latitude, &longitude
 		}
 	}
 	return converted

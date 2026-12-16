@@ -51,63 +51,6 @@ type PacketInfo struct {
 	PeerIPInfo        *pkgipinfo.BasicIPInfo
 }
 
-func (pktInfo *PacketInfo) ResolveIPInfo(ctx context.Context, ipinfoAdapter pkgipinfo.GeneralIPInfoAdapter) (*PacketInfo, error) {
-	if pktInfo == nil || pktInfo.SrcIP == nil {
-		return nil, nil
-	}
-
-	clonedPktInfo := new(PacketInfo)
-	*clonedPktInfo = *pktInfo
-
-	ipInfo, err := ipinfoAdapter.GetIPInfo(ctx, pktInfo.SrcIP.String())
-	if err != nil {
-		return clonedPktInfo, err
-	}
-
-	if ipInfo == nil {
-		return clonedPktInfo, nil
-	}
-
-	clonedPktInfo.PeerIPInfo = ipInfo
-
-	if ipInfo.ASN != "" {
-		clonedPktInfo.PeerASN = &ipInfo.ASN
-	}
-
-	if ipInfo.Location != "" {
-		clonedPktInfo.PeerLocation = &ipInfo.Location
-	}
-
-	if ipInfo.ISP != "" {
-		clonedPktInfo.PeerISP = &ipInfo.ISP
-	}
-
-	if ipInfo.Exact != nil {
-		clonedPktInfo.PeerExactLocation = ipInfo.Exact
-	}
-
-	return clonedPktInfo, nil
-}
-
-func (pktInfo *PacketInfo) ResolveRDNS(ctx context.Context, resolver *net.Resolver) (*PacketInfo, error) {
-	if pktInfo == nil || pktInfo.SrcIP == nil {
-		return nil, nil
-	}
-	clonedPktInfo := new(PacketInfo)
-	*clonedPktInfo = *pktInfo
-
-	ptrAnswers, err := resolver.LookupAddr(ctx, pktInfo.SrcIP.String())
-	if err != nil {
-		return clonedPktInfo, err
-	}
-
-	if ptrAnswers != nil {
-		clonedPktInfo.PeerRDNS = ptrAnswers
-	}
-
-	return clonedPktInfo, nil
-}
-
 func (pktInfo *PacketInfo) String() string {
 	from := net.JoinHostPort(pktInfo.SrcIP.String(), strconv.Itoa(int(pktInfo.TCP.SrcPort)))
 	to := net.JoinHostPort(pktInfo.DstIP.String(), strconv.Itoa(int(pktInfo.TCP.DstPort)))

@@ -39,10 +39,11 @@ Email Routing → Email Worker ──┤         (Ping, Traceroute, TCP, DNS, HT
                   TUI /mail ───┘
 
 hub → optional /proxy/mrt → independent MRT HTTP service → PostgreSQL + ingest
-hub / agents → configured IPInfo providers or local MaxMind City/ASN MMDB
+hub → dynamic IPInfo providers → configured upstreams or local MaxMind City/ASN MMDB
 ```
 
-- The **hub** maintains the agent registry, authenticates API requests, and routes measurements. Agent registration supports JWT-over-QUIC, mTLS-over-QUIC, and a compatibility mTLS WebSocket path.
+- The **hub** maintains the agent registry, authenticates API requests, and routes measurements. Agent registration supports JWT-over-QUIC, mTLS-over-QUIC, and a compatibility mTLS WebSocket path. Agents emit only raw probe observations; the hub performs best-effort rDNS/IPInfo enrichment with a configurable per-event budget (default `1s`).
+- **IPInfo providers** are independent software components registered with `globalping ipinfo register`. They use the same WSS/QUIC control entries and a dedicated `cloudping.ipinfo.v1` WebRTC DataChannel. Multiple instances can share one logical provider name; the hub distributes queries across connected instances using stable rendezvous hashing. See `docs/Hub-IPInfo注入与动态Provider设计.md`.
 - The **Web gateway** is distinct from the hub: it handles GitHub/other configured SSO and visitor sessions, while the hub independently validates the resulting JWT. Browser probe results use HTTP NDJSON streams, not WebSocket.
 - **TUI** provides `/cli` and `/mail`. CloudPing does not run an SMTP/IMAP server; the optional email chain is Cloudflare Email Routing → `workers/email` → TUI `/mail` → hub.
 - **MRT Route Query** is not an agent-side probe. It requires a separately operated MRT service, PostgreSQL, and ingestion; the hub only provides an optional authenticated proxy. Its Web entry remains hidden by default until that service is restored.
@@ -101,7 +102,7 @@ go build -o bin/globalping ./cmd/globalping
 
 Compiling with only `web/out/.gitkeep` is possible, but does not produce a usable embedded Web UI.
 
-## Debugging: one hub, one agent, and curl
+## Debugging: one hub, one agent, one IPInfo provider, and curl
 
 This walkthrough uses **JWT-over-QUIC**: the agent verifies the hub's server TLS certificate and presents a JWT registration token. It does not use mutual TLS. The hub rejects unauthenticated requests but accepts valid visitor JWTs when they are issued by a Web gateway.
 
@@ -177,22 +178,20 @@ JWT_SECRET="$(cat "$DEBUG_DIR/jwt-secret")" ./bin/globalping hub \
   --maxmind-city-mmdb="$DEBUG_DIR/mmdb/GeoLite2-City.mmdb" \
   --maxmind-asn-mmdb="$DEBUG_DIR/mmdb/GeoLite2-ASN.mmdb" \
   --upstream-ip2loc-api-endpoint= \
-  --upstream-ipregistry-apiendpoint= \
-  --dn42-ip2location-api-endpoint=
+  --upstream-ipregistry-apiendpoint=
 ```
 
-### 3. Start one agent
+### 3. Start one software IPInfo provider
 
-Run this in a second terminal. No client certificate is needed for JWT-over-QUIC. External IPInfo endpoints are cleared so the registration token cannot be forwarded to their defaults; only local MaxMind is enabled.
+Run this in a second terminal. No client certificate is needed for JWT-over-QUIC. External IPInfo endpoints are cleared so the registration token cannot be forwarded to their defaults; only local MaxMind is enabled. Provider credentials and MMDB files are no longer needed by the agent.
 
 ```shell
 export DEBUG_DIR="$PWD/.debug"
-JWT_TOKEN="$(cat "$DEBUG_DIR/agent.jwt")" ./bin/globalping agent \
+JWT_TOKEN="$(cat "$DEBUG_DIR/agent.jwt")" ./bin/globalping ipinfo register \
   --quic-server-address=127.0.0.1:18448 \
   --server-name=cloudping-hub.internal \
   --peer-ca="$DEBUG_DIR/certs/ca.pem" \
-  --node-name=demo-agent-1 \
-  --country-code=US --city-name=Debug --asn=AS65001 --isp=Debug \
+  --provider-name=auto \
   --maxmind-city-mmdb="$DEBUG_DIR/mmdb/GeoLite2-City.mmdb" \
   --maxmind-asn-mmdb="$DEBUG_DIR/mmdb/GeoLite2-ASN.mmdb" \
   --ipinfo-provider-search-order=maxmind \
@@ -202,9 +201,25 @@ JWT_TOKEN="$(cat "$DEBUG_DIR/agent.jwt")" ./bin/globalping agent \
   --dn42-ip2location-api-endpoint=
 ```
 
-### 4. Verify registration and stream a Ping through the hub
+When MongoDB-backed client ICE configuration is available, also set `--hub-url=http://127.0.0.1:8084` (or the deployment's Hub URL). The provider then fetches the same client-side ICE servers used by CLI agents; the hub continues using its separate server-side ICE configuration.
 
-Use a third terminal. `from` must match the agent's `--node-name`; `targets` is comma-separated for multiple targets. The response is incrementally flushed NDJSON, not WebSocket.
+### 4. Start one agent
+
+Run this in a third terminal:
+
+```shell
+export DEBUG_DIR="$PWD/.debug"
+JWT_TOKEN="$(cat "$DEBUG_DIR/agent.jwt")" ./bin/globalping agent \
+  --quic-server-address=127.0.0.1:18448 \
+  --server-name=cloudping-hub.internal \
+  --peer-ca="$DEBUG_DIR/certs/ca.pem" \
+  --node-name=demo-agent-1 \
+  --country-code=US --city-name=Debug --asn=AS65001 --isp=Debug
+```
+
+### 5. Verify registration, query IPInfo, and stream a Ping through the hub
+
+Use a fourth terminal. `from` must match the agent's `--node-name`; `targets` is comma-separated for multiple targets. The response is incrementally flushed NDJSON, not WebSocket.
 
 ```shell
 export DEBUG_DIR="$PWD/.debug"
@@ -216,6 +231,9 @@ curl -fsS -H "Authorization: Bearer $API_JWT" \
   http://127.0.0.1:8084/conns | jq .
 
 # Wait until demo-agent-1 appears with "authentication": "jwt".
+JWT_TOKEN="$API_JWT" ./bin/globalping ipinfo query \
+  --hub-url=http://127.0.0.1:8084 --provider=auto 1.1.1.1 | jq .
+
 curl -sS -N -G \
   -H "Authorization: Bearer $API_JWT" \
   http://127.0.0.1:8084/ping \
@@ -224,17 +242,16 @@ curl -sS -N -G \
   --data-urlencode 'l4PacketType=icmp' \
   --data-urlencode 'count=3' \
   --data-urlencode 'intervalMs=100' \
-  --data-urlencode 'pktTimeoutMs=1500' \
-  --data-urlencode 'ipInfoProviderName=maxmind'
+  --data-urlencode 'pktTimeoutMs=1500'
 
 # Exercise both local MMDB databases through the hub proxy.
 curl -fsS -H "Authorization: Bearer $API_JWT" \
   'http://127.0.0.1:8084/proxy/maxmind?ip=1.1.1.1' | jq .
 ```
 
-The agent does not expose a public or loopback probe HTTP endpoint. It registers over outbound QUIC, exchanges SDP on that control connection, and exchanges probe messages with the hub over a WebRTC DataChannel. The curl request above therefore exercises the complete hub ↔ agent backhaul rather than an agent-local debug server.
+The agent does not expose a public or loopback probe HTTP endpoint. It registers over outbound QUIC, exchanges SDP on that control connection, and exchanges probe messages with the hub over a WebRTC DataChannel. The independent provider registers through the same control entry using `cloudping.ipinfo.v1`; the hub enriches returned probe events before streaming or persisting them. The curl request above therefore exercises the complete hub ↔ agent backhaul rather than an agent-local debug server.
 
-The existing [`scripts/integration/run_integration_demo.sh`](scripts/integration/run_integration_demo.sh) provides a broader automated hub/agent integration test. It has separate `jq`/`python3` prerequisites and expects both MMDB files at the repository root rather than under `.debug/mmdb/`.
+The existing [`scripts/integration/run_integration_demo.sh`](scripts/integration/run_integration_demo.sh) provides a broader automated hub/agent/IPInfo-provider integration test. It has separate `jq`/`python3` prerequisites and expects both MMDB files at the repository root rather than under `.debug/mmdb/`.
 
 ## Screenshots
 
@@ -275,7 +292,7 @@ Parameters are encoded as URL search params. For available parameters and their 
 
 **Example (curl):**
 
-Bring up the debug hub and agent as described in [Debugging](#debugging-one-hub-one-agent-and-curl). The hub example uses the generated API token and the agent's registered node name.
+Bring up the debug hub, agent, and IPInfo provider as described in [Debugging](#debugging-one-hub-one-agent-one-ipinfo-provider-and-curl). The hub example uses the generated API token and the agent's registered node name.
 
 ```shell
 # Hub (requires from=<registered node-name> and authentication)
@@ -384,14 +401,14 @@ The old monolithic deployment example has been replaced by four independent prof
 
 | Profile                          | Components                                                                   | Required user inputs                                                    | Status                |
 | -------------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------- | --------------------- |
-| [`profile-0`](docker/profile-0/) | 1 hub + 1 agent on one host; curl client; MaxMind City/ASN MMDB              | MMDB files from MaxMind                                                 | Available             |
+| [`profile-0`](docker/profile-0/) | 1 hub + 1 agent + 1 scalable IPInfo provider; curl client; MaxMind MMDB     | MMDB files from MaxMind                                                 | Available             |
 | [`profile-1`](docker/profile-1/) | profile-0 + embedded-Web auth gateway + Caddy HTTPS                          | Public Web domain and GitHub OAuth App credentials                      | Available             |
 | [`profile-2`](docker/profile-2/) | profile-1 + 1 TUI + 1 MCP + 1 Telegram bot                                   | Web, bot, and MCP domains; GitHub OAuth credentials; Telegram bot token | Available             |
 | [`profile-3`](docker/profile-3/) | profile-2 + Route Query + Cloudflare Email Routing/Worker integration points | External MRT and Cloudflare resources are not supplied                  | **Unavailable draft** |
 
 Profiles 1 and 2 use GitHub as the only public third-party OAuth provider and retain `/login/as/visitor` as an authenticated visitor fallback. Unauthenticated requests remain disabled. Profile-2 does **not** require Cloudflare Email Routing, a Worker, or any other email-gateway configuration; its loopback TUI `/cli` and `/mail` endpoints remain available for local command-line/HTTP debugging.
 
-All profiles use JWT-over-QUIC rather than mTLS for their local agent. Follow the selected profile's README to prepare MMDB files, generate throwaway TLS material and 30-day tokens, build local images, and run smoke tests. These are single-host starting points, not production security baselines: review target ranges, authorization, rate limits, secret rotation, and public ingress before exposing them. Production agents should run at the networks and locations they are meant to measure.
+All profiles use JWT-over-QUIC rather than mTLS for their local agent and IPInfo provider. Follow the selected profile's README to prepare MMDB files, generate throwaway TLS material and 30-day tokens, build local images, and run smoke tests. Scale enrichment independently with `docker compose up --scale ipinfo=3` after the initial build; provider instance names are generated automatically and the hub balances queries across connected instances. These are single-host starting points, not production security baselines: review target ranges, authorization, rate limits, secret rotation, and public ingress before exposing them. Production agents should run at the networks and locations they are meant to measure.
 
 ## Join Agent
 
@@ -417,7 +434,7 @@ services:
     networks:
       - globalping
     volumes:
-      - "./.env.inside:/app/globalping/.env:ro" # .env.inside has some sensitive data, such as apikeys for invoking third-party services.
+      - "./.env.inside:/app/globalping/.env:ro" # Contains only the agent registration JWT; IPInfo credentials belong to the provider deployment.
     command:
       - "/usr/local/bin/globalping"
       - "agent"

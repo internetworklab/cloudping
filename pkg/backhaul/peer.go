@@ -7,15 +7,21 @@ import (
 	"sync/atomic"
 
 	"github.com/google/uuid"
+	"github.com/internetworklab/cloudping/pkg/datachannel"
 	"github.com/internetworklab/cloudping/pkg/pinger"
 	"github.com/pion/webrtc/v4"
 )
 
 const maxQueuedEventsPerRequest = 256
 
+// EventEnricher runs at the Hub boundary after an Agent event arrives and
+// before either the legacy NDJSON adapter or persistent Task adapter sees it.
+type EventEnricher func(ctx context.Context, event pinger.PingEvent) pinger.PingEvent
+
 type Hub struct {
-	mu     sync.RWMutex
-	config Config
+	mu       sync.RWMutex
+	config   Config
+	enricher EventEnricher
 }
 
 func NewHub(config Config) *Hub {
@@ -29,57 +35,35 @@ func (hub *Hub) SetConfiguration(configuration webrtc.Configuration) {
 	hub.mu.Unlock()
 }
 
-func (hub *Hub) snapshot() Config {
+func (hub *Hub) SetEventEnricher(enricher EventEnricher) {
+	hub.mu.Lock()
+	hub.enricher = enricher
+	hub.mu.Unlock()
+}
+
+func (hub *Hub) snapshot() (Config, EventEnricher) {
 	hub.mu.RLock()
 	defer hub.mu.RUnlock()
-	return hub.config
+	return hub.config, hub.enricher
 }
 
 func (hub *Hub) Answer(ctx context.Context, offer Signal) (*Peer, *Signal, error) {
-	if offer.ProtocolVersion != ProtocolVersion || offer.SessionID == "" || offer.Description.Type != webrtc.SDPTypeOffer || offer.Description.SDP == "" {
+	if offer.ProtocolVersion != ProtocolVersion {
 		return nil, nil, fmt.Errorf("invalid backhaul offer")
 	}
-	config := hub.snapshot()
-	ctx, cancel := signalingContext(ctx, config)
-	defer cancel()
-	api, err := config.api(true)
+	config, enricher := hub.snapshot()
+	var dispatcher atomic.Pointer[Peer]
+	connection, answer, err := datachannel.NewAnswer(ctx, config, offer, DataChannelLabel, func(raw webrtc.DataChannelMessage) {
+		if peer := dispatcher.Load(); peer != nil {
+			peer.handleRawMessage(raw)
+		}
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-	pc, err := api.NewPeerConnection(config.Configuration)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create hub backhaul peer: %w", err)
-	}
-	peer := newPeer(pc, config.highWatermark())
-	keep := false
-	defer func() {
-		if !keep {
-			peer.Close()
-		}
-	}()
-	var channelSeen atomic.Bool
-	pc.OnDataChannel(func(channel *webrtc.DataChannel) {
-		if !channelSeen.CompareAndSwap(false, true) || !validChannel(channel) {
-			peer.Close()
-			return
-		}
-		peer.connection.attach(channel, peer.handleRawMessage)
-	})
-	if err := pc.SetRemoteDescription(offer.Description); err != nil {
-		return nil, nil, fmt.Errorf("set backhaul remote offer: %w", err)
-	}
-	answer, err := pc.CreateAnswer(nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create backhaul answer: %w", err)
-	}
-	if err := pc.SetLocalDescription(answer); err != nil {
-		return nil, nil, fmt.Errorf("set backhaul local answer: %w", err)
-	}
-	if err := gatheringComplete(ctx, pc); err != nil {
-		return nil, nil, fmt.Errorf("gather hub backhaul candidates: %w", err)
-	}
-	keep = true
-	return peer, &Signal{ProtocolVersion: ProtocolVersion, SessionID: offer.SessionID, Description: *pc.LocalDescription()}, nil
+	peer := newPeer(connection, enricher)
+	dispatcher.Store(peer)
+	return peer, answer, nil
 }
 
 type requestCall struct {
@@ -137,14 +121,15 @@ func (call *requestCall) pop() (*pinger.PingEvent, bool, *MessageError) {
 }
 
 type Peer struct {
-	connection *connection
+	connection *datachannel.Channel
+	enricher   EventEnricher
 	mu         sync.Mutex
 	requests   map[string]*requestCall
 }
 
-func newPeer(pc *webrtc.PeerConnection, high uint64) *Peer {
-	peer := &Peer{connection: newConnection(pc, high), requests: make(map[string]*requestCall)}
-	peer.connection.onClose = func() {
+func newPeer(connection *datachannel.Channel, enricher EventEnricher) *Peer {
+	peer := &Peer{connection: connection, enricher: enricher, requests: make(map[string]*requestCall)}
+	peer.connection.SetOnClose(func() {
 		peer.mu.Lock()
 		requests := peer.requests
 		peer.requests = make(map[string]*requestCall)
@@ -152,13 +137,13 @@ func newPeer(pc *webrtc.PeerConnection, high uint64) *Peer {
 		for _, call := range requests {
 			call.end(&MessageError{Code: "backhaul_closed", Message: "the backhaul DataChannel closed"})
 		}
-	}
+	})
 	return peer
 }
 
-func (peer *Peer) WaitReady(ctx context.Context) error { return peer.connection.waitReady(ctx) }
-func (peer *Peer) Connected() bool                     { return peer.connection.connected.Load() }
-func (peer *Peer) Close()                              { peer.connection.close() }
+func (peer *Peer) WaitReady(ctx context.Context) error { return peer.connection.WaitReady(ctx) }
+func (peer *Peer) Connected() bool                     { return peer.connection.Connected() }
+func (peer *Peer) Close()                              { peer.connection.Close() }
 
 func (peer *Peer) handleRawMessage(raw webrtc.DataChannelMessage) {
 	message, err := decodeMessage(raw)
@@ -179,7 +164,7 @@ func (peer *Peer) handleRawMessage(raw webrtc.DataChannelMessage) {
 		}
 		if !call.push(*message.Event) {
 			peer.finishRequest(message.RequestID, &MessageError{Code: "backpressure_exceeded", Message: "the hub request queue overflowed"})
-			_ = peer.connection.send(Message{ProtocolVersion: ProtocolVersion, MessageType: MessageProbeCancel, RequestID: message.RequestID})
+			_ = sendMessage(peer.connection, Message{ProtocolVersion: ProtocolVersion, MessageType: MessageProbeCancel, RequestID: message.RequestID})
 		}
 	case MessageProbeEnd:
 		if call != nil {
@@ -210,8 +195,15 @@ func requestError(messageError *MessageError) error {
 	return fmt.Errorf("backhaul request failed: %s", messageError.Code)
 }
 
-// Ping implements the same streaming shape as the former remote HTTP pinger,
-// while all transport messages remain correlated JSON DataChannel messages.
+func (peer *Peer) enrich(ctx context.Context, event pinger.PingEvent) pinger.PingEvent {
+	if peer.enricher == nil {
+		return event
+	}
+	return peer.enricher(ctx, event)
+}
+
+// Ping implements the streaming probe shape while all transport messages
+// remain correlated JSON DataChannel messages.
 func (peer *Peer) Ping(ctx context.Context, request pinger.SimplePingRequest) <-chan pinger.PingEvent {
 	output := make(chan pinger.PingEvent)
 	go func() {
@@ -233,7 +225,7 @@ func (peer *Peer) Ping(ctx context.Context, request pinger.SimplePingRequest) <-
 		peer.mu.Unlock()
 		defer peer.finishRequest(requestID, nil)
 		wireRequest := NewProbeRequest(request)
-		if err := peer.connection.send(Message{ProtocolVersion: ProtocolVersion, MessageType: MessageProbeRequest, RequestID: requestID, Request: &wireRequest}); err != nil {
+		if err := sendMessage(peer.connection, Message{ProtocolVersion: ProtocolVersion, MessageType: MessageProbeRequest, RequestID: requestID, Request: &wireRequest}); err != nil {
 			peer.finishRequest(requestID, nil)
 			emitError(err)
 			return
@@ -241,10 +233,11 @@ func (peer *Peer) Ping(ctx context.Context, request pinger.SimplePingRequest) <-
 		for {
 			event, ended, messageError := call.pop()
 			if event != nil {
+				enriched := peer.enrich(ctx, *event)
 				select {
-				case output <- *event:
+				case output <- enriched:
 				case <-ctx.Done():
-					_ = peer.connection.send(Message{ProtocolVersion: ProtocolVersion, MessageType: MessageProbeCancel, RequestID: requestID})
+					_ = sendMessage(peer.connection, Message{ProtocolVersion: ProtocolVersion, MessageType: MessageProbeCancel, RequestID: requestID})
 					return
 				}
 				continue
@@ -258,7 +251,7 @@ func (peer *Peer) Ping(ctx context.Context, request pinger.SimplePingRequest) <-
 			select {
 			case <-call.notify:
 			case <-ctx.Done():
-				_ = peer.connection.send(Message{ProtocolVersion: ProtocolVersion, MessageType: MessageProbeCancel, RequestID: requestID})
+				_ = sendMessage(peer.connection, Message{ProtocolVersion: ProtocolVersion, MessageType: MessageProbeCancel, RequestID: requestID})
 				peer.finishRequest(requestID, nil)
 				return
 			}

@@ -517,8 +517,6 @@ export type PingRequest = {
   // (omit): agent will automatically determine the ttl, mostly used in pingging rather that tracerouting
   ttl?: string;
 
-  ipInfoProviderName?: string;
-
   preferV4?: boolean;
   preferV6?: boolean;
 
@@ -535,7 +533,6 @@ export function getPingSampleStreamURL(pingReq: PingRequest): string {
     intervalMs,
     pktTimeoutMs,
     ttl,
-    ipInfoProviderName,
     resolver,
     preferV4,
     preferV6,
@@ -557,10 +554,6 @@ export function getPingSampleStreamURL(pingReq: PingRequest): string {
 
   if (ttl !== undefined && ttl !== null && ttl !== "") {
     urlParams.set("ttl", ttl);
-  }
-
-  if (ipInfoProviderName) {
-    urlParams.set("ipInfoProviderName", ipInfoProviderName);
   }
 
   if (preferV4 !== undefined && preferV4 !== null && preferV4) {

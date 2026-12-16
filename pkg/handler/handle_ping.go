@@ -13,7 +13,6 @@ import (
 	"time"
 
 	pkghttpprobe "github.com/internetworklab/cloudping/pkg/httpprobe"
-	pkgipinfo "github.com/internetworklab/cloudping/pkg/ipinfo"
 	pkgmyprom "github.com/internetworklab/cloudping/pkg/myprom"
 	pkgpinger "github.com/internetworklab/cloudping/pkg/pinger"
 	pkgratelimit "github.com/internetworklab/cloudping/pkg/ratelimit"
@@ -25,7 +24,6 @@ import (
 // PingHandler is the local probe runner shared by resident and dynamic agents.
 // Despite the historical name, it no longer implements http.Handler.
 type PingHandler struct {
-	IPInfoReg             *pkgipinfo.IPInfoProviderRegistry
 	RespondRange          []net.IPNet
 	DomainRespondRange    []regexp.Regexp
 	HTTPProbeAdditionalCA []string
@@ -88,16 +86,6 @@ func (handler *PingHandler) probe(ctx context.Context, pingRequest *pkgpinger.Si
 				return
 			}
 		}
-	}
-
-	var ipinfoAdapter pkgipinfo.GeneralIPInfoAdapter
-	if pingRequest.IPInfoProviderName != nil && *pingRequest.IPInfoProviderName != "" && handler.IPInfoReg != nil {
-		adapter, err := handler.IPInfoReg.GetAdapter(*pingRequest.IPInfoProviderName)
-		if err != nil {
-			emitError(err)
-			return
-		}
-		ipinfoAdapter = adapter
 	}
 
 	ipPreference := "ip"
@@ -204,7 +192,7 @@ func (handler *PingHandler) probe(ctx context.Context, pingRequest *pkgpinger.Si
 		}
 	} else if pingRequest.L4PacketType != nil && *pingRequest.L4PacketType == pkgpinger.L4ProtoTCP {
 		probePinger = &pkgpinger.TCPSYNPinger{
-			PingRequest: pingRequest, IPInfoAdapter: ipinfoAdapter, RespondRange: handler.RespondRange,
+			PingRequest: pingRequest, RespondRange: handler.RespondRange,
 			OnSent: func(ctx context.Context, srcIP net.IP, srcPort int, dstIP net.IP, dstPort int, bytes int) {
 				counterStore.NumBytesSent.With(commonLabels).Add(float64(bytes))
 			},
@@ -233,7 +221,7 @@ func (handler *PingHandler) probe(ctx context.Context, pingRequest *pkgpinger.Si
 			}
 		} else {
 			probePinger = &pkgpinger.SimplePinger{
-				PingRequest: pingRequest, IPInfoAdapter: ipinfoAdapter, RespondRange: handler.RespondRange,
+				PingRequest: pingRequest, RespondRange: handler.RespondRange,
 				OnSent: onSent, OnReceived: onReceived, RateLimiter: handler.RateLimiter,
 				CommonLabels: &commonLabels, CounterStore: counterStore,
 			}

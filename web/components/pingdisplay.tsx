@@ -271,7 +271,6 @@ export function PingResultDisplay(props: {
         : pendingTask.type === "tcpping"
           ? "tcp"
           : "icmp",
-      ipInfoProviderName: "auto",
     });
     const reader = resultStream.getReader();
     const readNext = (props: {

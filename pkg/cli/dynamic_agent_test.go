@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -16,7 +17,11 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/internetworklab/cloudping/pkg/agentexec"
 	"github.com/internetworklab/cloudping/pkg/backhaul"
+	"github.com/internetworklab/cloudping/pkg/enrichment"
 	pkghandler "github.com/internetworklab/cloudping/pkg/handler"
+	"github.com/internetworklab/cloudping/pkg/ipinfo"
+	"github.com/internetworklab/cloudping/pkg/ipinfobackhaul"
+	"github.com/internetworklab/cloudping/pkg/ipinfoprovider"
 	"github.com/internetworklab/cloudping/pkg/nodereg"
 	"github.com/internetworklab/cloudping/pkg/pinger"
 	"github.com/internetworklab/cloudping/pkg/raw"
@@ -77,7 +82,7 @@ func (runner *dynamicTestRunner) Probe(ctx context.Context, request *pinger.Simp
 			now := time.Now().UTC()
 			entry := raw.ICMPTrackerEntry{
 				Seq: sequence, TTL: 64, SentAt: now, RTTNanoSecs: []int64{int64(sequence) * 1000000}, ReceivedAt: []time.Time{now},
-				Raw: []raw.ICMPReceiveReply{{Peer: "192.0.2.1", PeerRDNS: []string{"dynamic-agent.example"}, TTL: 54, Size: 64, LastHop: true, ReceivedAt: now}},
+				Raw: []raw.ICMPReceiveReply{{Peer: "192.0.2.1", TTL: 54, Size: 64, LastHop: true, ReceivedAt: now}},
 			}
 			select {
 			case output <- pinger.PingEvent{Data: entry}:
@@ -91,11 +96,23 @@ func (runner *dynamicTestRunner) Probe(ctx context.Context, request *pinger.Simp
 
 func TestDynamicAgentUsesHubTaskPipelineAndOwnerIsolation(t *testing.T) {
 	t.Setenv("CLOUDPING_TEST_DYNAMIC_AGENT_TOKEN", "test-token")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	registry := nodereg.NewConnRegistry(safemap.NewSafeMap())
 	rtcAPI := dynamicTestWebRTCAPI()
 	backhaulHub := backhaul.NewHub(backhaul.Config{SettingEngine: dynamicTestSettingEngine(), SignalingTimeout: 5 * time.Second})
+	ipInfoRegistry := ipinfobackhaul.NewRegistry()
+	ipInfoBackhaul := ipinfobackhaul.NewHub(ipinfobackhaul.Config{SettingEngine: dynamicTestSettingEngine(), SignalingTimeout: 5 * time.Second})
+	providerAdapter, err := ipInfoRegistry.GetAdapter("auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backhaulHub.SetEventEnricher((&enrichment.Enricher{Provider: providerAdapter, Timeout: time.Second}).Enrich)
 	validator := dynamicTestJWTValidator{}
-	control := &nodereg.ControlServer{Registry: registry, Backhaul: backhaulHub, ShouldValidateJWT: true, JWTValidator: validator}
+	control := &nodereg.ControlServer{
+		Registry: registry, Backhaul: backhaulHub, IPInfoRegistry: ipInfoRegistry, IPInfoBackhaul: ipInfoBackhaul,
+		ShouldValidateJWT: true, JWTValidator: validator,
+	}
 	upgrader := &websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	ws := pkghandler.NewWebsocketHandler(upgrader, control, 15*time.Second)
 	store := task.NewMemoryStore()
@@ -108,6 +125,41 @@ func TestDynamicAgentUsesHubTaskPipelineAndOwnerIsolation(t *testing.T) {
 	server := httptest.NewServer(mux)
 	defer server.Close()
 	defer tasks.Close()
+
+	controlURL, err := deriveControlWebSocketURL(server.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	providerToken := "test-token"
+	city, country := "Vienna", "Austria"
+	providerRegistration := &nodereg.NodeRegistrationAgent{
+		ServerAddress: controlURL, NodeName: "ipinfo-test", ProviderName: "auto", Token: &providerToken,
+		IPInfoConfig: ipinfobackhaul.Config{SettingEngine: dynamicTestSettingEngine(), SignalingTimeout: 5 * time.Second},
+		IPInfoHandler: ipinfobackhaul.LookupHandlerFunc(func(context.Context, string) (*ipinfo.BasicIPInfo, error) {
+			return &ipinfo.BasicIPInfo{
+				ISP: "Hub Provider", Location: "Vienna, Austria", City: &city, Country: &country,
+				Exact: &ipinfo.ExactLocation{Latitude: 48.2082, Longitude: 16.3738}, RDNS: []string{"hub-provider.example"},
+			}, nil
+		}),
+		TickInterval: 5 * time.Second,
+	}
+	providerRegistration, err = ipinfoprovider.New(providerRegistration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	providerDone := providerRegistration.Run(ctx)
+	if err := providerRegistration.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		select {
+		case <-providerDone:
+		case <-time.After(5 * time.Second):
+			t.Error("software provider did not stop")
+		}
+		ipInfoRegistry.Shutdown()
+	}()
 
 	root := &TaskCLICmd{HubURL: server.URL, TokenFromEnv: "CLOUDPING_TEST_DYNAMIC_AGENT_TOKEN", BackhaulTimeout: 5 * time.Second}
 	root.backhaulConfig = backhaul.Config{SettingEngine: dynamicTestSettingEngine(), SignalingTimeout: 5 * time.Second}
@@ -125,8 +177,6 @@ func TestDynamicAgentUsesHubTaskPipelineAndOwnerIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	ping := &TaskPingCmd{Count: 2, Target: "192.0.2.1"}
 	ping.Probe.Transport = taskclient.TransportWebRTC
 	ping.Probe.Interval = time.Millisecond
@@ -165,7 +215,7 @@ func TestDynamicAgentUsesHubTaskPipelineAndOwnerIsolation(t *testing.T) {
 	if runner.calls.Load() != 1 {
 		t.Fatalf("dynamic runner calls = %d", runner.calls.Load())
 	}
-	if !strings.Contains(output.String(), "2 packets transmitted, 2 received, 0.0% packet loss") || !strings.Contains(output.String(), "dynamic-agent.example") {
+	if !strings.Contains(output.String(), "2 packets transmitted, 2 received, 0.0% packet loss") || !strings.Contains(output.String(), "hub-provider.example") {
 		t.Fatalf("dynamic CLI output = %s", output.String())
 	}
 	page, err := store.ListTasks(ctx, task.TaskQuery{OwnerID: "subject:owner"})
@@ -185,6 +235,20 @@ func TestDynamicAgentUsesHubTaskPipelineAndOwnerIsolation(t *testing.T) {
 			probeEvents++
 			if event.Source == nil || event.Source.NodeName != dynamicSource {
 				t.Fatalf("persisted event has wrong source: %+v", event.Source)
+			}
+			var payload task.ProbePayload
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if len(payload.Replies) != 1 {
+				t.Fatalf("persisted replies = %+v", payload.Replies)
+			}
+			reply := payload.Replies[0]
+			if reply.RDNS != "hub-provider.example" || reply.Location != "Vienna, Austria" || reply.City != "Vienna" || reply.Country != "Austria" {
+				t.Fatalf("Hub enrichment missing from TaskEvent: %+v", reply)
+			}
+			if reply.Latitude == nil || reply.Longitude == nil || *reply.Latitude != 48.2082 || *reply.Longitude != 16.3738 {
+				t.Fatalf("TaskEvent coordinates missing: %+v", reply)
 			}
 		}
 	}

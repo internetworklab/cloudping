@@ -1,9 +1,10 @@
 # CloudPing profile-1: public Web + hub + agent
 
-This profile starts four containers:
+This profile starts five containers:
 
-- `hub`: private hub API on container port `8082`, plus JWT-over-QUIC agent registration on `18448/udp`;
-- `agent`: one raw-socket-capable probe using local MaxMind MMDB files;
+- `hub`: private hub API on container port `8082`, plus JWT-over-QUIC agent/provider registration on `18448/udp`;
+- `agent`: one raw-socket-capable probe with no IPInfo credentials or MMDB dependency;
+- `ipinfo`: one independently scalable software provider using local MaxMind MMDB files;
 - `gateway`: `globalping web` on **`8092`**, serving the frontend embedded in the locally built root image and handling GitHub OAuth plus the visitor fallback login;
 - `edge`: a locally built `cloudping-web`/`prod-caddy` Caddy reverse proxy.
 
@@ -33,7 +34,7 @@ mmdb/GeoLite2-City.mmdb
 mmdb/GeoLite2-ASN.mmdb
 ```
 
-Both databases are required and are mounted read-only into both hub and agent.
+Both databases are required and are mounted read-only into hub (for its explicit proxy) and `ipinfo` (for enrichment), not into the agent.
 
 ## 2. Configure the domain, GitHub OAuth, and node metadata
 
@@ -74,7 +75,7 @@ docker compose logs --tail=100 edge
 
 The application images are profile-local tags with `pull_policy: never`:
 
-- `cloudping-profile-1-root:local`, built only by the `hub` service and reused by `agent` and `gateway`;
+- `cloudping-profile-1-root:local`, built only by the `hub` service and reused by `agent`, `ipinfo`, and `gateway`;
 - `cloudping-profile-1-web:local`, built by `edge` from `../../web` with target `prod-caddy`.
 
 No CloudPing image is pulled from GHCR or another prebuilt application registry.
@@ -142,8 +143,7 @@ curl -sS -N -G \
   --data-urlencode "l4PacketType=icmp" \
   --data-urlencode "count=3" \
   --data-urlencode "intervalMs=100" \
-  --data-urlencode "pktTimeoutMs=1500" \
-  --data-urlencode "ipInfoProviderName=maxmind"
+  --data-urlencode "pktTimeoutMs=1500"
 ```
 
 Verify local MaxMind City and ASN lookups:
@@ -159,6 +159,7 @@ Additional diagnostics:
 ```bash
 docker compose logs --tail=100 hub
 docker compose logs --tail=100 agent
+docker compose logs --tail=100 ipinfo
 docker compose logs --tail=100 gateway
 ```
 

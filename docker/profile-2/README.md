@@ -1,6 +1,6 @@
 # CloudPing profile-2: Web, TUI, MCP and Telegram bot
 
-This single-host profile runs one hub, one local agent, the embedded-Web auth gateway, TUI, MCP, Telegram bot, and a Caddy edge. Every CloudPing image is built locally; no GHCR image is used.
+This single-host profile runs one hub, one local agent, one independently scalable IPInfo provider, the embedded-Web auth gateway, TUI, MCP, Telegram bot, and a Caddy edge. Every CloudPing image is built locally; no GHCR image is used.
 
 ## Architecture and trust boundaries
 
@@ -11,13 +11,14 @@ BOT_DOMAIN  → Caddy → bot:8083
 MCP_DOMAIN  → Caddy → mcp:8090/mcp
 localhost   → TUI :8088 (authentication=none; loopback only)
 agent       → JWT-over-QUIC → hub:18448
+ipinfo      → JWT-over-QUIC → hub:18448 → cloudping.ipinfo.v1 DataChannel
 ```
 
-- `cloudping-profile-2:local` is built from the repository root only by the `hub` Compose service. Agent, gateway, TUI, MCP, and bot reuse that image.
+- `cloudping-profile-2:local` is built from the repository root only by the `hub` Compose service. Agent, IPInfo provider, gateway, TUI, MCP, and bot reuse that image.
 - `cloudping-web-profile-2:local` is built from `web/Dockerfile` target `prod-caddy` and is used only as the public Caddy edge. Its static files are not in the request path.
 - The gateway serves its embedded frontend and has no `--default-backend`; there is no internal static listener or proxy loop.
 - Both frontend builds enable GitHub as the only third-party OAuth button and retain the visitor fallback at `/login/as/visitor`; Route Query remains disabled.
-- Hub and gateway share `JWT_SECRET`. Agent receives only `AGENT_JWT_TOKEN` and the server CA, never a signing key or server private key.
+- Hub and gateway share `JWT_SECRET`. Agent and IPInfo provider receive only `AGENT_JWT_TOKEN` and the server CA, never a signing key or server private key. IPInfo credentials and MMDB files belong only to the provider, not the agent.
 - MCP inbound authentication and bot `/token` share the independent `MCP_JWT_SECRET`. Bot never receives `JWT_SECRET`.
 - TUI, MCP, and bot use separate upstream tokens signed by the hub key. `API_JWT_TOKEN` is reserved for smoke tests and `MCP_CLIENT_JWT_TOKEN` for an MCP client.
 
@@ -42,7 +43,7 @@ Authorization callback URL:    https://YOUR_DOMAIN/login/as/github/auth
 
 Use BotFather to create a Telegram bot and obtain its token. The bot container sets the webhook itself at startup; a separate manual `setWebhook` call is not needed.
 
-Download **GeoLite2-City.mmdb** and **GeoLite2-ASN.mmdb** from the [official MaxMind GeoLite2 page](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/). A MaxMind account/license and adherence to its terms are required. Place them at `mmdb/GeoLite2-City.mmdb` and `mmdb/GeoLite2-ASN.mmdb`; both hub and agent mount that directory read-only.
+Download **GeoLite2-City.mmdb** and **GeoLite2-ASN.mmdb** from the [official MaxMind GeoLite2 page](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/). A MaxMind account/license and adherence to its terms are required. Place them at `mmdb/GeoLite2-City.mmdb` and `mmdb/GeoLite2-ASN.mmdb`; hub and the IPInfo provider mount that directory read-only; the agent does not.
 
 Then prepare the environment:
 

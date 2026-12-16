@@ -11,19 +11,17 @@ import (
 	"sync"
 	"time"
 
-	pkgipinfo "github.com/internetworklab/cloudping/pkg/ipinfo"
 	pkgratelimit "github.com/internetworklab/cloudping/pkg/ratelimit"
 	pkgtcping "github.com/internetworklab/cloudping/pkg/tcping"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 )
 
 type TCPSYNPinger struct {
-	PingRequest   *SimplePingRequest
-	OnSent        pkgtcping.TCPSYNSenderHook
-	OnReceived    pkgtcping.TCPSYNSenderHook
-	RespondRange  []net.IPNet
-	IPInfoAdapter pkgipinfo.GeneralIPInfoAdapter
-	RateLimiter   pkgratelimit.RateLimiter
+	PingRequest  *SimplePingRequest
+	OnSent       pkgtcping.TCPSYNSenderHook
+	OnReceived   pkgtcping.TCPSYNSenderHook
+	RespondRange []net.IPNet
+	RateLimiter  pkgratelimit.RateLimiter
 }
 
 func throttleTicker(ctx context.Context, src <-chan time.Time, rateLimit pkgratelimit.RateLimiter) <-chan time.Time {
@@ -85,29 +83,6 @@ func (pinger *TCPSYNPinger) getHostAndPort(ctx context.Context, destination stri
 	return dstIP, dstPort, nil
 }
 
-func postProcessReceivedPkt(ctx context.Context, receivedPkt *pkgtcping.PacketInfo, resolver *net.Resolver, ipinfoAdapter pkgipinfo.GeneralIPInfoAdapter) (*pkgtcping.PacketInfo, error) {
-	if receivedPkt == nil {
-		return nil, nil
-	}
-
-	var err error
-	receivedPkt, err = receivedPkt.ResolveRDNS(ctx, resolver)
-	if err != nil {
-		if _, ok := err.(*net.DNSError); !ok {
-			return receivedPkt, fmt.Errorf("failed to resolve rdns for %s: %v", receivedPkt.SrcIP.String(), err)
-		}
-	}
-
-	if ipinfoAdapter != nil {
-		receivedPkt, err = receivedPkt.ResolveIPInfo(ctx, ipinfoAdapter)
-		if err != nil {
-			return receivedPkt, fmt.Errorf("failed to resolve ip info for %s: %v", receivedPkt.SrcIP.String(), err)
-		}
-	}
-
-	return receivedPkt, nil
-}
-
 func (pinger *TCPSYNPinger) Ping(ctx context.Context) <-chan PingEvent {
 	// pre-allocate 1 slot for error reporting, so that it can exit once there is an error
 	evCh := make(chan PingEvent, 1)
@@ -154,8 +129,6 @@ func (pinger *TCPSYNPinger) Ping(ctx context.Context) <-chan PingEvent {
 				trackerConfig := &pkgtcping.TrackerConfig{}
 				tracker := pkgtcping.NewTracker(trackerConfig)
 				tracker.Run(ctx)
-
-				resolver := pkgutils.NewCustomResolver(pinger.PingRequest.Resolver, 10*time.Second)
 
 				intvMs := pinger.PingRequest.IntvMilliseconds
 				ticker := time.NewTicker(time.Duration(intvMs) * time.Millisecond)
@@ -212,12 +185,6 @@ func (pinger *TCPSYNPinger) Ping(ctx context.Context) <-chan PingEvent {
 						}
 
 						if event.Type == pkgtcping.TrackerEVReceived && event.Details != nil {
-							var err error
-							event.Details.ReceivedPkt, err = postProcessReceivedPkt(ctx, event.Details.ReceivedPkt, resolver, pinger.IPInfoAdapter)
-							if err != nil {
-								log.Printf("failed to post process received pkt: %v", err)
-							}
-
 							if receivedPkt := event.Details.ReceivedPkt; receivedPkt != nil && pinger.OnReceived != nil {
 								pinger.OnReceived(
 									ctx,
