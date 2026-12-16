@@ -13,6 +13,7 @@ import (
 	agentpkg "github.com/internetworklab/cloudping/pkg/agent"
 	"github.com/internetworklab/cloudping/pkg/backhaul"
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
+	"github.com/internetworklab/cloudping/pkg/taskclient"
 )
 
 type dynamicAgentHandle interface {
@@ -85,6 +86,13 @@ func deriveControlQUICAddress(hubURL, override string) (string, error) {
 	return net.JoinHostPort(parsed.Hostname(), "18448"), nil
 }
 
+func (root *TaskCLICmd) signalingTransport() taskclient.SignalingTransport {
+	if root.SignalingTransport == "" {
+		return taskclient.SignalingTransportQUIC
+	}
+	return root.SignalingTransport
+}
+
 func (root *TaskCLICmd) token() string {
 	name := root.TokenFromEnv
 	if name == "" {
@@ -105,20 +113,19 @@ func (root *TaskCLICmd) startDynamicAgentWithRunner(ctx context.Context, runner 
 	if token == "" {
 		return nil, fmt.Errorf("dynamic agent requires a JWT in --token-from-env")
 	}
-	controlURL := root.BackhaulURL
-	quicAddress := root.BackhaulQUICAddress
+	controlURL := ""
+	quicAddress := ""
 	var err error
-	if quicAddress == "" && controlURL == "" {
-		quicAddress, err = deriveControlQUICAddress(root.resolvedHubURL(), "")
-		if err != nil {
-			return nil, err
-		}
-	}
-	if quicAddress == "" {
+	switch root.signalingTransport() {
+	case taskclient.SignalingTransportQUIC:
+		quicAddress, err = deriveControlQUICAddress(root.resolvedHubURL(), root.BackhaulQUICAddress)
+	case taskclient.SignalingTransportWSS:
 		controlURL, err = root.controlWebSocketURL()
-		if err != nil {
-			return nil, err
-		}
+	default:
+		return nil, fmt.Errorf("unsupported signaling transport %q", root.SignalingTransport)
+	}
+	if err != nil {
+		return nil, err
 	}
 	name := "cli-" + uuid.NewString()
 	attributes := agentpkg.DefaultAttributes(name)

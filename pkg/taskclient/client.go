@@ -22,15 +22,17 @@ import (
 )
 
 type Client struct {
-	baseURL            *url.URL
-	token              string
-	httpClient         *http.Client
-	WebRTCAPI          *webrtc.API
-	QUICServerAddress  string
-	InsecureSkipVerify bool
-	QUICDial           func(context.Context, string, *tls.Config) (*quicGo.Conn, error)
-	SignalingTimeout   time.Duration
-	TimingObserver     datachannel.TimingObserver
+	baseURL               *url.URL
+	token                 string
+	httpClient            *http.Client
+	WebRTCAPI             *webrtc.API
+	SignalingTransport    SignalingTransport
+	QUICServerAddress     string
+	WebSocketSignalingURL string
+	InsecureSkipVerify    bool
+	QUICDial              func(context.Context, string, *tls.Config) (*quicGo.Conn, error)
+	SignalingTimeout      time.Duration
+	TimingObserver        datachannel.TimingObserver
 }
 
 type Problem struct {
@@ -61,7 +63,7 @@ func New(baseURL, token string, httpClient *http.Client) (*Client, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{}
 	}
-	return &Client{baseURL: parsed, token: token, httpClient: httpClient, WebRTCAPI: webrtc.NewAPI(), SignalingTimeout: 15 * time.Second}, nil
+	return &Client{baseURL: parsed, token: token, httpClient: httpClient, WebRTCAPI: webrtc.NewAPI(), SignalingTransport: SignalingTransportQUIC, SignalingTimeout: 15 * time.Second}, nil
 }
 
 func (c *Client) endpoint(path string) string {

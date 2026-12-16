@@ -11,6 +11,19 @@ x-next-build-args: &next-build-args
   NEXT_PUBLIC_VISITOR_LOGIN_URL: "/login/as/visitor"
 
 services:
+  mongodb:
+    image: mongo:8.0
+    restart: unless-stopped
+    command: [--replSet, rs0, --bind_ip_all, --port, "27017", --oplogMinRetentionHours, "1"]
+    healthcheck:
+      test: [CMD, mongosh, --quiet, --eval, "try { if (rs.status().ok === 1) { quit(0); } } catch (err) { if (err.codeName !== 'NotYetInitialized') { throw err; } rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongodb:27017'}]}); } quit(1);"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+      start_period: 5s
+    volumes:
+      - mongodb-data:/data/db
+
   hub:
     build:
       context: ../..
@@ -21,7 +34,11 @@ services:
     restart: unless-stopped
     environment:
       JWT_SECRET: "${JWT_SECRET:-}"
+      CLOUDPING_MONGODB_URI: "mongodb://mongodb:27017/cloudping?replicaSet=rs0&directConnection=true"
       MRT_QUERY_SVC_JWT: "${MRT_QUERY_SVC_JWT:-}"
+    depends_on:
+      mongodb:
+        condition: service_healthy
     volumes:
       - "./certs/peer.pem:/certs/peer.pem:ro"
       - "./certs/peer-key.pem:/certs/peer-key.pem:ro"
@@ -225,5 +242,6 @@ services:
       - --adapter=caddyfile
 
 volumes:
+  mongodb-data:
   caddy_data:
   caddy_config:

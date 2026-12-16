@@ -92,7 +92,7 @@ func (c *Client) subscribeWebRTC(ctx context.Context, taskID string, consumer *s
 	if err != nil {
 		return fmt.Errorf("exchange WebRTC offer: %w", err)
 	}
-	record("control_connected", "quic")
+	record("control_connected", string(signaling.transport()))
 	defer signaling.Close()
 	go func() {
 		<-signalingCtx.Done()

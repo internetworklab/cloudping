@@ -88,17 +88,16 @@ func TestNewTaskNormalizesAndBuildsStablePlan(t *testing.T) {
 	}
 }
 
-func TestNewTaskAllowsContinuousPingOnly(t *testing.T) {
+func TestNewTaskAllowsContinuousPingAndTraceroute(t *testing.T) {
 	spec := Spec{Sources: []SourceSpec{{NodeName: "S1"}}, Targets: []TargetSpec{{Kind: "host", Input: "example.com"}}, Count: -1}
-	created, err := NewTask("continuous", Owner{OwnerID: "subject:1", Subject: "1"}, KindPing, spec, nil, testNow)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if created.Plan.Effective.Count != -1 {
-		t.Fatalf("continuous effective count = %d", created.Plan.Effective.Count)
-	}
-	if _, err := NewTask("invalid-trace", Owner{OwnerID: "subject:1", Subject: "1"}, KindTraceroute, spec, nil, testNow); err == nil {
-		t.Fatal("traceroute unexpectedly accepted continuous count")
+	for _, kind := range []Kind{KindPing, KindTraceroute} {
+		created, err := NewTask("continuous", Owner{OwnerID: "subject:1", Subject: "1"}, kind, spec, nil, testNow)
+		if err != nil {
+			t.Fatalf("continuous %s: %v", kind, err)
+		}
+		if created.Plan.Effective.Count != -1 {
+			t.Fatalf("continuous %s effective count = %d", kind, created.Plan.Effective.Count)
+		}
 	}
 }
 

@@ -23,8 +23,9 @@ type IPInfoRegisterCmd struct {
 	NodeName          string        `help:"Unique provider instance name; generated when empty"`
 	ProviderName      string        `name:"provider-name" help:"Logical provider group used by Hub query routing" default:"auto"`
 	HubURL            string        `name:"hub-url" env:"CLOUDPING_HUB_URL" help:"Hub HTTP(S) root URL used for control derivation"`
-	ServerAddress     string        `help:"Explicit WebSocket endpoint of the hub"`
-	QUICServerAddress string        `help:"Explicit QUIC endpoint of the hub"`
+	ControlTransport  string        `name:"control-transport" env:"CLOUDPING_CONTROL_TRANSPORT" enum:"quic,wss" default:"quic" help:"Hub control signaling transport"`
+	ServerAddress     string        `help:"Explicit WebSocket endpoint of the hub; used with --control-transport=wss"`
+	QUICServerAddress string        `help:"Explicit QUIC endpoint of the hub; derived from --hub-url on port 18448 when empty"`
 	ServerName        string        `help:"TLS server name used to verify the hub certificate"`
 	Insecure          bool          `name:"insecure" help:"Skip TLS certificate verification for control connections (testing only)"`
 	TickInterval      time.Duration `name:"tick-interval" default:"5s" help:"Control heartbeat interval"`
@@ -200,12 +201,26 @@ func (cmd *IPInfoRegisterCmd) Run() error {
 		if err != nil {
 			return err
 		}
-		controlURL := cmd.ServerAddress
-		if cmd.QUICServerAddress == "" {
-			controlURL, err = deriveControlWebSocketURL(cmd.HubURL, cmd.ServerAddress)
-			if err != nil {
-				return err
+		controlTransport := cmd.ControlTransport
+		if controlTransport == "" {
+			controlTransport = "quic"
+		}
+		controlURL := ""
+		quicAddress := ""
+		switch controlTransport {
+		case "quic":
+			derivationURL := cmd.HubURL
+			if derivationURL == "" {
+				derivationURL = cmd.ServerAddress
 			}
+			quicAddress, err = deriveControlQUICAddress(derivationURL, cmd.QUICServerAddress)
+		case "wss":
+			controlURL, err = deriveControlWebSocketURL(cmd.HubURL, cmd.ServerAddress)
+		default:
+			return fmt.Errorf("unsupported control transport %q", controlTransport)
+		}
+		if err != nil {
+			return err
 		}
 		rtcConfig, err := cmd.rtcConfiguration(ctx)
 		if err != nil {
@@ -213,7 +228,7 @@ func (cmd *IPInfoRegisterCmd) Run() error {
 		}
 		token := cmd.getJWTToken()
 		registration := &nodereg.NodeRegistrationAgent{
-			ServerAddress: controlURL, QUICServerAddress: cmd.QUICServerAddress, NodeName: cmd.NodeName,
+			ServerAddress: controlURL, QUICServerAddress: quicAddress, NodeName: cmd.NodeName,
 			ProviderName: cmd.ProviderName, IPInfoHandler: service, IPInfoConfig: rtcConfig,
 			ServerName: cmd.ServerName, InsecureSkipVerify: cmd.Insecure, Token: &token,
 			ClientCert: cmd.ClientCert, ClientCertKey: cmd.ClientCertKey, TickInterval: cmd.TickInterval,

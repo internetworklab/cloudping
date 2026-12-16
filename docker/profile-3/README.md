@@ -13,6 +13,7 @@ DOMAIN      → Caddy → Web gateway / hub API
 BOT_DOMAIN  → Caddy → Telegram bot
 MCP_DOMAIN  → Caddy → MCP with independent JWT authentication
 TUI_DOMAIN  → Cloudflare Access → Caddy → TUI :8088 (authentication=cloudflare)
+hub         → required MongoDB rs0 (included in the draft Compose topology)
 hub         → optional /proxy/mrt → external MRT HTTP backend
 
 Email Routing → workers/email → Cloudflare Access service token

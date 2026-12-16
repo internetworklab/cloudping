@@ -17,6 +17,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	"github.com/internetworklab/cloudping/pkg/agentexec"
 	"github.com/internetworklab/cloudping/pkg/backhaul"
 	"github.com/internetworklab/cloudping/pkg/datachannel"
@@ -51,10 +52,11 @@ func (validator testControlJWTValidator) ValidateToken(ctx context.Context, toke
 }
 
 type testEnvironment struct {
-	store       *taskmongo.Store
-	hub         *taskapi.Hub
-	server      *httptest.Server
-	quicAddress string
+	store        *taskmongo.Store
+	hub          *taskapi.Hub
+	server       *httptest.Server
+	quicAddress  string
+	webSocketURL string
 }
 
 func loopbackWebRTCAPI() *webrtc.API {
@@ -113,13 +115,22 @@ func newTestEnvironmentWithOptions(t *testing.T, environmentOptions testEnvironm
 		hubConfig.Executor = &agentexec.Executor{Store: store, ConnRegistry: environmentOptions.agentRegistry}
 	}
 	hub := taskapi.New(store, hubConfig)
+	var webSocketHandler http.Handler
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws" {
+			if r.Header.Get("Authorization") != "Bearer test-token" {
+				http.Error(w, "missing control token", http.StatusUnauthorized)
+				return
+			}
+			webSocketHandler.ServeHTTP(w, r)
+			return
+		}
 		if r.Header.Get("X-Test-Subject") == "owner" || r.Header.Get("Authorization") == "Bearer test-token" {
 			r = r.WithContext(context.WithValue(r.Context(), pkgutils.CtxKeySubjectId, "owner"))
 		}
 		hub.ServeHTTP(w, r)
 	}))
-	environment := &testEnvironment{store: store, hub: hub, server: server}
+	environment := &testEnvironment{store: store, hub: hub, server: server, webSocketURL: "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"}
 	certServer := httptest.NewTLSServer(http.NotFoundHandler())
 	certificate := certServer.TLS.Certificates[0]
 	certServer.Close()
@@ -133,6 +144,7 @@ func newTestEnvironmentWithOptions(t *testing.T, environmentOptions testEnvironm
 		TaskSignaling:     hub,
 		ShouldValidateJWT: true, JWTValidator: testControlJWTValidator{},
 	}
+	webSocketHandler = pkghandler.NewWebsocketHandler(&websocket.Upgrader{}, control, 15*time.Second)
 	quicListener, err := quicGo.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}, NextProtos: []string{"h3"}}, nil)
 	if err != nil {
 		t.Fatal(err)

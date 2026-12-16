@@ -3,6 +3,7 @@ package agentexec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -247,6 +248,34 @@ func TestExecutorTracerouteAllocatesOneSamplePerRound(t *testing.T) {
 		if event.Operation.Final != (index%2 == 1) {
 			t.Fatalf("route final flag %d = %+v", index, event)
 		}
+	}
+}
+
+func TestExecutorContinuousTracerouteRunsUntilCancellation(t *testing.T) {
+	registry := newRegistry()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var rounds atomic.Int32
+	newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+		if *request.TotalPkts != 3 || request.TTL.String() != "auto(1)" {
+			t.Errorf("unexpected traceroute request: %+v", request)
+		}
+		if rounds.Add(1) == 3 {
+			cancel()
+		}
+		return legacyEvents(successfulEntry(1, 1, "192.0.2.1", false), successfulEntry(2, 2, "192.0.2.2", true))
+	})
+	store := task.NewMemoryStore()
+	executor := &Executor{Store: store, ConnRegistry: registry}
+	created := createExecutorTask(t, store, task.KindTraceroute, task.Spec{
+		Sources: []task.SourceSpec{{NodeName: "agent-a"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "example.com"}},
+		Count: -1, IntervalMS: 1, FirstTTL: 1, MaxHops: 3,
+	})
+	if err := executor.Execute(ctx, created); !errors.Is(err, context.Canceled) {
+		t.Fatalf("continuous traceroute exit error = %v, want context cancellation", err)
+	}
+	if rounds.Load() != 3 {
+		t.Fatalf("continuous traceroute requests = %d, want 3", rounds.Load())
 	}
 }
 

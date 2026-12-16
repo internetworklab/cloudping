@@ -1,14 +1,15 @@
 # CloudPing profile-1: public Web + hub + agent
 
-This profile starts five containers:
+This profile starts six containers:
 
+- `mongodb`: required single-node replica set for persistent Tasks, with no host port;
 - `hub`: private hub API on container port `8082`, plus JWT-over-QUIC agent/provider registration on `18448/udp`;
 - `agent`: one raw-socket-capable probe with no IPInfo credentials or MMDB dependency;
 - `ipinfo`: one independently scalable software provider using local MaxMind MMDB files;
 - `gateway`: `globalping web` on **`8092`**, serving the frontend embedded in the locally built root image and handling GitHub OAuth plus the visitor fallback login;
 - `edge`: a locally built `cloudping-web`/`prod-caddy` Caddy reverse proxy.
 
-Only Caddy is published to the host: `80/tcp`, `443/tcp`, and `443/udp` for HTTP/3. Hub and gateway ports stay inside the Compose network. Caddy persists `/data` and `/config` in named volumes.
+Only Caddy is published to the host: `80/tcp`, `443/tcp`, and `443/udp` for HTTP/3. Hub, gateway, and MongoDB ports stay inside the Compose network. MongoDB, Caddy `/data`, and Caddy `/config` use named volumes. The Hub waits for the health check to initialize MongoDB `rs0` before starting.
 
 ## Prerequisites and public inputs
 
@@ -102,7 +103,7 @@ Gateway runs without `--default-backend`, so it serves its embedded frontend. Ca
 /*      -> gateway:8092
 ```
 
-The API route is explicitly unbuffered for NDJSON streams. There is no gateway/Caddy proxy loop.
+The API route is explicitly unbuffered for current `/v1` NDJSON streams. There is no gateway/Caddy proxy loop. The legacy Web probe adapter is temporarily incompatible until its `/v1` migration; the removed `/ping` and `/conns` endpoints are not available.
 
 ## 5. Smoke test
 
@@ -124,26 +125,22 @@ curl -sS -o /dev/null -w 'root: %{http_code} %{redirect_url}\n' \
   "https://${DOMAIN}/"
 ```
 
-Complete either GitHub login or the **Sign in as Visitor** fallback in a browser. Both produce an authenticated session; an unauthenticated root request is still redirected to `/login`. Verify the API independently with the generated host API token:
+Complete either GitHub login or the **Sign in as Visitor** fallback in a browser. Both produce an authenticated session; an unauthenticated root request is still redirected to `/login`. Verify the current Source API independently with the generated host API token:
 
 ```bash
 curl -fsS \
   -H "Authorization: Bearer ${API_JWT_TOKEN}" \
-  "https://${DOMAIN}/api/conns" | jq .
+  "https://${DOMAIN}/api/v1/sources" | jq .
 ```
 
-Wait until the configured node appears with `"authentication":"jwt"`, then send a Ping through Caddy:
+Wait until the configured node appears in `.items` with `ping` capability, then run a persistent-Task Ping from a short-lived CLI process:
 
 ```bash
-curl -sS -N -G \
-  -H "Authorization: Bearer ${API_JWT_TOKEN}" \
-  "https://${DOMAIN}/api/ping" \
-  --data-urlencode "from=${NODE_NAME}" \
-  --data-urlencode "targets=127.0.0.1" \
-  --data-urlencode "l4PacketType=icmp" \
-  --data-urlencode "count=3" \
-  --data-urlencode "intervalMs=100" \
-  --data-urlencode "pktTimeoutMs=1500"
+docker compose exec -T \
+  -e CLOUDPING_JWT_TOKEN="${API_JWT_TOKEN}" \
+  agent /usr/local/bin/globalping cli --hub-url=http://hub:8082 \
+  ping --source="${NODE_NAME}" --transport=ndjson -c 3 \
+  --interval=100ms --timeout=1500ms 127.0.0.1
 ```
 
 Verify local MaxMind City and ASN lookups:
@@ -169,10 +166,10 @@ Each setup run signs tokens valid for 720 hours (30 days):
 
 ```bash
 ./setup.sh
-docker compose up -d --no-deps --force-recreate agent
+docker compose up -d --no-deps --force-recreate agent ipinfo
 ```
 
-The agent must be recreated to read its new token. Use the new `API_JWT_TOKEN` for future host curl requests. Old unexpired JWTs remain valid until expiry because the hub is stateless; renewal is not revocation.
+The agent and provider must be recreated to read their new token. Use the new `API_JWT_TOKEN` for future host requests. Old unexpired JWTs remain valid until expiry because the hub is stateless; renewal is not revocation.
 
 ## Public security boundaries
 

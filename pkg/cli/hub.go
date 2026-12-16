@@ -41,7 +41,7 @@ type HubCmd struct {
 	PublicHTTPListenAddress  string `name:"public-http-listen-address" help:"The address to listen on for public operations"`
 	WebSocketListenAddress   string `name:"mtls-websocket-listen-address" help:"The address to listen on for private operations"`
 	QUICMTLSListenAddress    string `name:"mtls-quic-listen-address" help:"The address to listen on for QUIC"`
-	QUICJWTAuthListenAddress string `name:"jwt-quic-listen-address" help:"Address to listen on for JWT authentication"`
+	QUICJWTAuthListenAddress string `name:"jwt-quic-listen-address" help:"Address to listen on for JWT-authenticated QUIC signaling" default:":18448"`
 
 	WebSocketPath    string `help:"The path to the WebSocket upgrade handler" default:"/ws"`
 	WebSocketTimeout string `help:"The timeout for a WebSocket connection" default:"60s"`
@@ -55,7 +55,6 @@ type HubCmd struct {
 	MinPktInterval          string `help:"The minimum interval between packets"`
 	MaxPktTimeout           string `help:"The maximum timeout for a packet"`
 	PktCountClamp           *int   `help:"The maximum number of packets to send for a single ping task"`
-	HTTPResponseBodyClamp   *int   `name:"http-response-body-clamp" help:"To restrict the maximum http body size to read in unit of bytes when such limit didn't appear in the requesting HTTP probe task"`
 
 	JWTAuthSecretFromEnv  string        `name:"jwt-auth-secret-from-env" help:"Name of the environment variable that contains the JWT secret"`
 	JWTAuthSecretFromFile string        `name:"jwt-auth-secret-from-file" help:"Path to the file that contains the JWT secret"`
@@ -91,7 +90,7 @@ type HubCmd struct {
 	WebRTCUDPMuxListenAddress string   `name:"webrtc-udp-mux-listen-address" help:"Fixed UDP listen address shared by all hub WebRTC sessions; requires at least one public IP"`
 	WebRTCPublicIPs           []string `name:"webrtc-public-ip" help:"Public IPv4 or IPv6 address advertised as the hub host candidate; repeat for dual stack"`
 
-	MongoDBURIFromEnv string   `name:"mongodb-uri-from-env" help:"Name of the environment variable containing the MongoDB URI; enables persistent Task and WebRTC APIs when set" default:"CLOUDPING_MONGODB_URI"`
+	MongoDBURIFromEnv string   `name:"mongodb-uri-from-env" help:"Name of the required environment variable containing the MongoDB URI" default:"CLOUDPING_MONGODB_URI"`
 	MongoDBDatabase   string   `name:"mongodb-database" help:"MongoDB database used by persistent Task APIs" default:"cloudping"`
 	TaskExecutor      string   `name:"task-executor" help:"Persistent Task executor: agent, none, or explicit local mock" enum:"none,agent,mock" default:"agent"`
 	MockTaskSources   []string `name:"mock-task-source" help:"Source name exposed by the mock executor; repeat for multiple sources"`
@@ -154,6 +153,14 @@ func (hubCmd *HubCmd) tryRegisterMaxMindMMDBProxyService(ctx context.Context, mu
 }
 
 func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
+	hubCmd.MongoDBURIFromEnv = strings.TrimSpace(hubCmd.MongoDBURIFromEnv)
+	if hubCmd.MongoDBURIFromEnv == "" {
+		return fmt.Errorf("--mongodb-uri-from-env must name an environment variable")
+	}
+	mongoURI := strings.TrimSpace(os.Getenv(hubCmd.MongoDBURIFromEnv))
+	if mongoURI == "" {
+		return fmt.Errorf("MongoDB is required: set %s to a replica-set connection URI", hubCmd.MongoDBURIFromEnv)
+	}
 	var minPktInterval *time.Duration
 	var maxPktTimeout *time.Duration
 	if hubCmd.IPInfoEnrichmentTimeout <= 0 {
@@ -259,22 +266,11 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	}
 
 	wsHandler := pkghandler.NewWebsocketHandler(&upgrader, controlMTLS, wsTimeout)
-	connsHandler := pkghandler.NewConnsHandler(cr, hubCmd.RequireLivenessCheck)
 	resolver := pkgutils.NewCustomResolver(&hubCmd.ResolverAddress, 10*time.Second)
 
 	jwtSec, err := hubCmd.getJWTSecret()
 	if err != nil {
 		return fmt.Errorf("failed to get JWT secret: %v", err)
-	}
-
-	var pingHandler http.Handler = &pkghandler.PingTaskHandler{
-		ConnRegistry:            cr,
-		Resolver:                resolver,
-		OutOfRespondRangePolicy: pkghandler.OutOfRespondRangePolicy(hubCmd.OutOfRespondRangePolicy),
-		MinPktInterval:          minPktInterval,
-		MaxPktTimeout:           maxPktTimeout,
-		PktCountClamp:           hubCmd.PktCountClamp,
-		HTTPResponseBodyClamp:   hubCmd.HTTPResponseBodyClamp,
 	}
 
 	ip2locProxyHandler := &pkgproxy.IP2LocationProxyHandler{
@@ -299,8 +295,6 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 
 	// muxerPublic is for public low-privileged operations
 	muxerPublic := http.NewServeMux()
-	muxerPublic.Handle("/conns", connsHandler)
-	muxerPublic.Handle("/ping", pingHandler)
 	muxerPublic.Handle("/version", pkghandler.NewVersionHandler(sharedCtx))
 	muxerPublic.Handle("/count", pkghandler.NewCountHandler(0))
 	muxerPublic.Handle("/profile", &pkghandler.ProfileHandler{})
@@ -315,67 +309,60 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	if executorName != "mock" && len(hubCmd.MockTaskSources) > 0 {
 		return fmt.Errorf("--mock-task-source requires --task-executor=mock")
 	}
-	if executorName == "mock" && (hubCmd.MongoDBURIFromEnv == "" || os.Getenv(hubCmd.MongoDBURIFromEnv) == "") {
-		return fmt.Errorf("mock Task executor requires MongoDB-backed Task APIs")
-	}
 
-	var taskSignaling pkgnodereg.TaskSignaling
-	if hubCmd.MongoDBURIFromEnv != "" && os.Getenv(hubCmd.MongoDBURIFromEnv) != "" {
-		mongoCtx, cancelMongo := context.WithTimeout(context.Background(), 20*time.Second)
-		store, err := taskmongo.Open(mongoCtx, os.Getenv(hubCmd.MongoDBURIFromEnv), hubCmd.MongoDBDatabase)
-		if err != nil {
-			cancelMongo()
-			return fmt.Errorf("initialize persistent Task MongoDB store: %w", err)
-		}
-		if err := store.EnsureIndexes(mongoCtx); err != nil {
-			cancelMongo()
-			_ = store.Close(context.Background())
-			return fmt.Errorf("ensure persistent Task indexes: %w", err)
-		}
+	mongoCtx, cancelMongo := context.WithTimeout(context.Background(), 20*time.Second)
+	store, err := taskmongo.Open(mongoCtx, mongoURI, hubCmd.MongoDBDatabase)
+	if err != nil {
 		cancelMongo()
-		var sourceProvider source.Provider = &source.RegistryProvider{Registry: cr, RequireLivenessCheck: hubCmd.RequireLivenessCheck}
-		var executor task.Executor
-		switch executorName {
-		case "agent":
-			executor = &agentexec.Executor{
-				Store: store, ConnRegistry: cr, Resolver: resolver, AgentResolver: &hubCmd.ResolverAddress,
-				OutOfRespondRangePolicy: pkghandler.OutOfRespondRangePolicy(hubCmd.OutOfRespondRangePolicy),
-				MinPktInterval:          minPktInterval, MaxPktTimeout: maxPktTimeout, PktCountClamp: hubCmd.PktCountClamp,
-			}
-		case "mock":
-			mockSources := make(source.StaticProvider, 0, len(hubCmd.MockTaskSources))
-			seen := make(map[string]struct{}, len(hubCmd.MockTaskSources))
-			for _, name := range hubCmd.MockTaskSources {
-				name = strings.TrimSpace(name)
-				if name == "" {
-					cancelMongo()
-					_ = store.Close(context.Background())
-					return fmt.Errorf("mock Task source cannot be empty")
-				}
-				if _, ok := seen[name]; ok {
-					continue
-				}
-				seen[name] = struct{}{}
-				mockSources = append(mockSources, source.Info{SourceID: name, NodeName: name, Capabilities: []string{"ping", "udp"}})
-			}
-			sourceProvider = mockSources
-			executor = &taskmock.Executor{Store: store}
-			log.Printf("WARNING: running explicit mock Task executor with %d mock sources; results are not real network measurements", len(mockSources))
-		}
-		taskHub := taskapi.New(store, taskapi.Config{
-			Sources: sourceProvider, Executor: executor,
-			WebRTCAPI: webrtc.NewAPI(webrtc.WithSettingEngine(hubSettings)),
-		})
-		taskSignaling = taskHub
-		muxerPublic.Handle("/v1/", taskHub)
-		defer func() {
-			_ = taskHub.Close()
-			closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancelClose()
-			_ = store.Close(closeCtx)
-		}()
-		log.Printf("Registered persistent Task, NDJSON and WebRTC APIs using database %s with %s executor", hubCmd.MongoDBDatabase, executorName)
+		return fmt.Errorf("initialize persistent Task MongoDB store: %w", err)
 	}
+	if err := store.EnsureIndexes(mongoCtx); err != nil {
+		cancelMongo()
+		_ = store.Close(context.Background())
+		return fmt.Errorf("ensure persistent Task indexes: %w", err)
+	}
+	cancelMongo()
+	var sourceProvider source.Provider = &source.RegistryProvider{Registry: cr, RequireLivenessCheck: hubCmd.RequireLivenessCheck}
+	var executor task.Executor
+	switch executorName {
+	case "agent":
+		executor = &agentexec.Executor{
+			Store: store, ConnRegistry: cr, Resolver: resolver, AgentResolver: &hubCmd.ResolverAddress,
+			OutOfRespondRangePolicy: pkghandler.OutOfRespondRangePolicy(hubCmd.OutOfRespondRangePolicy),
+			MinPktInterval:          minPktInterval, MaxPktTimeout: maxPktTimeout, PktCountClamp: hubCmd.PktCountClamp,
+		}
+	case "mock":
+		mockSources := make(source.StaticProvider, 0, len(hubCmd.MockTaskSources))
+		seen := make(map[string]struct{}, len(hubCmd.MockTaskSources))
+		for _, name := range hubCmd.MockTaskSources {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				_ = store.Close(context.Background())
+				return fmt.Errorf("mock Task source cannot be empty")
+			}
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			mockSources = append(mockSources, source.Info{SourceID: name, NodeName: name, Capabilities: []string{"ping", "udp"}})
+		}
+		sourceProvider = mockSources
+		executor = &taskmock.Executor{Store: store}
+		log.Printf("WARNING: running explicit mock Task executor with %d mock sources; results are not real network measurements", len(mockSources))
+	}
+	taskHub := taskapi.New(store, taskapi.Config{
+		Sources: sourceProvider, Executor: executor,
+		WebRTCAPI: webrtc.NewAPI(webrtc.WithSettingEngine(hubSettings)),
+	})
+	taskSignaling := pkgnodereg.TaskSignaling(taskHub)
+	muxerPublic.Handle("/v1/", taskHub)
+	defer func() {
+		_ = taskHub.Close()
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelClose()
+		_ = store.Close(closeCtx)
+	}()
+	log.Printf("Registered persistent Task, NDJSON and WebRTC APIs using database %s with %s executor", hubCmd.MongoDBDatabase, executorName)
 
 	ctx := context.Background()
 	ctx, cancel := context.WithCancel(ctx)

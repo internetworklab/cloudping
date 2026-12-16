@@ -74,6 +74,47 @@ func TestKongPingDefaultsToContinuousAndAcceptsDebug(t *testing.T) {
 	}
 }
 
+func TestSignalingTransportDefaultsToQUICAndAllowsWSS(t *testing.T) {
+	var root TaskCLICmd
+	parser, err := kong.New(&root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parser.Parse([]string{"ping", "192.0.2.1"}); err != nil {
+		t.Fatal(err)
+	}
+	if root.SignalingTransport != taskclient.SignalingTransportQUIC {
+		t.Fatalf("default signaling transport = %q", root.SignalingTransport)
+	}
+	client, err := (&TaskCLICmd{HubURL: "https://hub.example/api"}).newClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.SignalingTransport != taskclient.SignalingTransportQUIC || client.WebSocketSignalingURL != "" {
+		t.Fatalf("default client signaling = %q, WSS URL = %q", client.SignalingTransport, client.WebSocketSignalingURL)
+	}
+
+	root = TaskCLICmd{}
+	parser, err = kong.New(&root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parser.Parse([]string{"ping", "--signaling-transport=wss", "192.0.2.1"}); err != nil {
+		t.Fatal(err)
+	}
+	if root.SignalingTransport != taskclient.SignalingTransportWSS {
+		t.Fatalf("explicit signaling transport = %q", root.SignalingTransport)
+	}
+	root.HubURL = "https://hub.example/api"
+	client, err = root.newClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.WebSocketSignalingURL != "wss://hub.example/api/ws" {
+		t.Fatalf("derived WSS signaling URL = %q", client.WebSocketSignalingURL)
+	}
+}
+
 func TestInsecureAllowsSelfSignedHubAndParsesFlag(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/sources" {
@@ -126,11 +167,86 @@ func TestPingCountZeroCreatesContinuousTask(t *testing.T) {
 	}
 }
 
-func TestPingRejectsNegativeCLICount(t *testing.T) {
-	cmd := continuousPingCommand()
-	cmd.Count = -1
-	if err := cmd.RunWithClient(context.Background(), &fakeTaskAPIClient{}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "non-negative") {
-		t.Fatalf("negative count error = %v", err)
+func TestKongRouteCommandsUseSharedContinuousCountConvention(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		args      []string
+		wantCount func(TaskCLICmd) int
+	}{
+		{name: "traceroute finite default", args: []string{"traceroute", "192.0.2.1"}, wantCount: func(cmd TaskCLICmd) int { return cmd.Trace.Count }},
+		{name: "mtr continuous default", args: []string{"mtr", "192.0.2.1"}, wantCount: func(cmd TaskCLICmd) int { return cmd.MTR.Count }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var root TaskCLICmd
+			parser, err := kong.New(&root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := parser.Parse(test.args); err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if test.name == "mtr continuous default" {
+				want = 0
+			}
+			if got := test.wantCount(root); got != want {
+				t.Fatalf("count = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestProbeCommandsMapZeroToContinuousTask(t *testing.T) {
+	probe := probeFlags{Transport: taskclient.TransportNDJSON, Interval: time.Millisecond, Timeout: 100 * time.Millisecond}
+	tests := []struct {
+		name string
+		run  func(context.Context, TaskAPIClient) error
+	}{
+		{name: "ping", run: func(ctx context.Context, client TaskAPIClient) error {
+			return (&TaskPingCmd{Probe: probe, Count: 0, Target: "192.0.2.1"}).RunWithClient(ctx, client, &bytes.Buffer{})
+		}},
+		{name: "traceroute", run: func(ctx context.Context, client TaskAPIClient) error {
+			return (&TaskTraceCmd{Probe: probe, Count: 0, Target: "192.0.2.1"}).RunWithClient(ctx, client, &bytes.Buffer{})
+		}},
+		{name: "mtr", run: func(ctx context.Context, client TaskAPIClient) error {
+			return (&TaskMTRCmd{Probe: probe, Count: 0, Target: "192.0.2.1"}).RunWithClient(ctx, client, &bytes.Buffer{})
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			client := &fakeTaskAPIClient{}
+			if err := test.run(context.Background(), client); err != nil {
+				t.Fatal(err)
+			}
+			if client.spec.Count != -1 || client.created.Plan.Effective.Count != -1 {
+				t.Fatalf("spec count=%d effective=%d, want -1", client.spec.Count, client.created.Plan.Effective.Count)
+			}
+		})
+	}
+}
+
+func TestProbeCommandsRejectNegativeCLICount(t *testing.T) {
+	probe := probeFlags{Transport: taskclient.TransportNDJSON, Interval: time.Millisecond, Timeout: 100 * time.Millisecond}
+	tests := []struct {
+		name string
+		run  func(context.Context, TaskAPIClient) error
+	}{
+		{name: "ping", run: func(ctx context.Context, client TaskAPIClient) error {
+			return (&TaskPingCmd{Probe: probe, Count: -1, Target: "192.0.2.1"}).RunWithClient(ctx, client, &bytes.Buffer{})
+		}},
+		{name: "traceroute", run: func(ctx context.Context, client TaskAPIClient) error {
+			return (&TaskTraceCmd{Probe: probe, Count: -1, Target: "192.0.2.1"}).RunWithClient(ctx, client, &bytes.Buffer{})
+		}},
+		{name: "mtr", run: func(ctx context.Context, client TaskAPIClient) error {
+			return (&TaskMTRCmd{Probe: probe, Count: -1, Target: "192.0.2.1"}).RunWithClient(ctx, client, &bytes.Buffer{})
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := test.run(context.Background(), &fakeTaskAPIClient{}); err == nil || !strings.Contains(err.Error(), "non-negative") {
+				t.Fatalf("negative count error = %v", err)
+			}
+		})
 	}
 }
 

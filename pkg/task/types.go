@@ -257,9 +257,9 @@ func NewTask(id string, owner Owner, kind Kind, spec Spec, client *Client, now t
 	if effective.PacketTimeoutMS == 0 {
 		effective.PacketTimeoutMS = 3000
 	}
-	continuousPing := kind == KindPing && effective.Count == -1
-	if (!continuousPing && effective.Count < 1) || effective.Count > 1000 {
-		return Task{}, invalid("spec.count", "must be between 1 and 1000, or -1 for continuous ping")
+	continuous := (kind == KindPing || kind == KindTraceroute) && effective.Count == -1
+	if (!continuous && effective.Count < 1) || effective.Count > 1000 {
+		return Task{}, invalid("spec.count", "must be between 1 and 1000, or -1 for continuous ping/traceroute")
 	}
 	if effective.IntervalMS < 1 || effective.IntervalMS > 3600000 {
 		return Task{}, invalid("spec.interval_ms", "must be between 1 and 3600000")

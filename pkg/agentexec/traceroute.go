@@ -11,7 +11,7 @@ import (
 func (e *Executor) executeTracerouteCell(ctx context.Context, created task.Task, cell task.Cell) error {
 	firstTTL := created.Plan.Effective.FirstTTL
 	maxProbes := created.Plan.Effective.MaxHops - firstTTL + 1
-	for round := 0; round < created.Plan.Effective.Count; round++ {
+	for round := 0; created.Plan.Effective.Count == -1 || round < created.Plan.Effective.Count; round++ {
 		if round > 0 {
 			if err := waitBetweenRounds(ctx, time.Duration(created.Plan.Effective.IntervalMS)*time.Millisecond); err != nil {
 				return err

@@ -16,7 +16,7 @@ CloudPing is a web-based ping and traceroute tool that provides an easy-to-use i
 - Displaying IP information of many aspects, like ASN, Org name, City, Country, and probably Lat Lon
 - QUIC for hub-agent communication support and NAT-traversal
 - JWT authentication with multi-provider SSO login (GitHub, Google, Microsoft Entra ID, iEdon/Kioubit OIDC, and guest/visitor)
-- Telegram Bot (Currently supporting: `/ping`, `/traceroute`, and `/probe`)
+- Telegram Bot (`/ping`, `/traceroute`, and `/probe` adapters pending `/v1` migration)
 - Email Interface (Interact via Email)
 - MCP Server (StreamableHTTP + JWT)
 - Multiple GeoIP/IPInfo provider support: IPInfo.io, IP2Location.io, IPRegistry.co, and MaxMind MMDB
@@ -29,12 +29,12 @@ CloudPing separates access adapters, the hub, remote agents, and independent dat
 
 ```text
 Browser → Caddy → Web auth gateway → embedded Next.js static assets
-                  └→ /api/* → hub (HTTP NDJSON, unbuffered)
+                  └→ /api/* → hub (/v1 Task APIs, unbuffered streams)
 
 Telegram → bot ────────────────┐
 curl / MCP client → MCP ───────┤
-HTTP CLI client → TUI /cli ────┼→ hub → JWT/mTLS QUIC or mTLS WebSocket → agents
-Email Routing → Email Worker ──┤         (Ping, Traceroute, TCP, DNS, HTTP)
+HTTP CLI client → TUI /cli ────┼→ hub → QUIC (default) or explicit WSS → agents
+Email Routing → Email Worker ──┤         (legacy adapters pending /v1 migration)
                      ↓         │
                   TUI /mail ───┘
 
@@ -42,10 +42,10 @@ hub → optional /proxy/mrt → independent MRT HTTP service → PostgreSQL + in
 hub → dynamic IPInfo providers → configured upstreams or local MaxMind City/ASN MMDB
 ```
 
-- The **hub** maintains the agent registry, authenticates API requests, and routes measurements. Agent registration supports JWT-over-QUIC, mTLS-over-QUIC, and a compatibility mTLS WebSocket path. Agents emit only raw probe observations; the hub performs best-effort rDNS/IPInfo enrichment with a configurable per-event budget (default `1s`).
+- The **hub** maintains the agent registry, authenticates API requests, and routes measurements. QUIC is the default signaling transport for agents, providers, and the task CLI; deployers can explicitly select WSS. Agent registration supports JWT-over-QUIC, mTLS-over-QUIC, and WebSocket control paths. Agents emit only raw probe observations; the hub performs best-effort rDNS/IPInfo enrichment with a configurable per-event budget (default `1s`).
 - **IPInfo providers** are independent software components registered with `globalping ipinfo register`. They use the same WSS/QUIC control entries and a dedicated `cloudping.ipinfo.v1` WebRTC DataChannel. Multiple instances can share one logical provider name; the hub distributes queries across connected instances using stable rendezvous hashing. See `docs/Hub-IPInfo注入与动态Provider设计.md`.
-- The **Web gateway** is distinct from the hub: it handles GitHub/other configured SSO and visitor sessions, while the hub independently validates the resulting JWT. Browser probe results use HTTP NDJSON streams, not WebSocket.
-- **TUI** provides `/cli` and `/mail`. CloudPing does not run an SMTP/IMAP server; the optional email chain is Cloudflare Email Routing → `workers/email` → TUI `/mail` → hub.
+- The **Web gateway** is distinct from the hub: it handles GitHub/other configured SSO and visitor sessions, while the hub independently validates the resulting JWT. The current `/v1` Task API retains HTTP NDJSON streaming; the legacy browser probe adapter is pending migration and is temporarily incompatible with the current hub.
+- **TUI** provides `/cli` and `/mail`. CloudPing does not run an SMTP/IMAP server; the optional email chain is Cloudflare Email Routing → `workers/email` → TUI `/mail` → hub. Its legacy probe datasource is also pending `/v1` migration. The removed public `/ping` and `/conns` endpoints are not available during this adapter migration window.
 - **MRT Route Query** is not an agent-side probe. It requires a separately operated MRT service, PostgreSQL, and ingestion; the hub only provides an optional authenticated proxy. Its Web entry remains hidden by default until that service is restored.
 
 ## Try
@@ -140,12 +140,14 @@ JWT_SECRET="$(cat "$DEBUG_DIR/jwt-secret")" ./bin/globalping jwt sign \
 
 `.debug/` is gitignored and contains secrets; delete it when the session is finished. Reissue the two tokens with the last two commands if they expire.
 
-### 2. Start the hub
+### 2. Start MongoDB and the hub
 
-Run this in the first terminal and leave it in the foreground:
+MongoDB is a required Hub startup dependency and must run as a replica set for Task transactions and change streams. Start the loopback-only, single-node test instance first (this is not a high-availability production topology), then run the Hub in the foreground:
 
 ```shell
+./e2e/start-mongodb.sh
 export DEBUG_DIR="$PWD/.debug"
+export CLOUDPING_MONGODB_URI='mongodb://127.0.0.1:27018/?replicaSet=rs0&directConnection=true'
 JWT_SECRET="$(cat "$DEBUG_DIR/jwt-secret")" ./bin/globalping hub \
   --public-http-listen-address=127.0.0.1:8084 \
   --jwt-quic-listen-address=127.0.0.1:18448 \
@@ -198,9 +200,9 @@ JWT_TOKEN="$(cat "$DEBUG_DIR/agent.jwt")" ./bin/globalping agent \
   --country-code=US --city-name=Debug --asn=AS65001 --isp=Debug
 ```
 
-### 5. Verify registration, query IPInfo, and stream a Ping through the hub
+### 5. Verify registration, query IPInfo, and run a Ping through the hub
 
-Use a fourth terminal. `from` must match the agent's `--node-name`; `targets` is comma-separated for multiple targets. The response is incrementally flushed NDJSON, not WebSocket.
+Use a fourth terminal. `--source` must match the agent's `--node-name`. The CLI uses the persistent Task API and its current NDJSON subscription transport below; WebRTC-first remains the default.
 
 ```shell
 export DEBUG_DIR="$PWD/.debug"
@@ -209,28 +211,23 @@ export API_JWT="$(cat "$DEBUG_DIR/api.jwt")"
 curl -fsS -H "Authorization: Bearer $API_JWT" \
   http://127.0.0.1:8084/version
 curl -fsS -H "Authorization: Bearer $API_JWT" \
-  http://127.0.0.1:8084/conns | jq .
+  http://127.0.0.1:8084/v1/sources | jq .
 
-# Wait until demo-agent-1 appears with "authentication": "jwt".
+# Wait until demo-agent-1 appears in .items with ping capability.
 JWT_TOKEN="$API_JWT" ./bin/globalping ipinfo query \
   --hub-url=http://127.0.0.1:8084 --provider=auto 1.1.1.1 | jq .
 
-curl -sS -N -G \
-  -H "Authorization: Bearer $API_JWT" \
-  http://127.0.0.1:8084/ping \
-  --data-urlencode 'from=demo-agent-1' \
-  --data-urlencode 'targets=127.0.0.1' \
-  --data-urlencode 'l4PacketType=icmp' \
-  --data-urlencode 'count=3' \
-  --data-urlencode 'intervalMs=100' \
-  --data-urlencode 'pktTimeoutMs=1500'
+CLOUDPING_JWT_TOKEN="$API_JWT" ./bin/globalping cli \
+  --hub-url=http://127.0.0.1:8084 \
+  ping --source=demo-agent-1 --transport=ndjson -c 3 \
+  --interval=100ms --timeout=1500ms 127.0.0.1
 
 # Exercise both local MMDB databases through the hub proxy.
 curl -fsS -H "Authorization: Bearer $API_JWT" \
   'http://127.0.0.1:8084/proxy/maxmind?ip=1.1.1.1' | jq .
 ```
 
-The agent does not expose a public or loopback probe HTTP endpoint. It registers over outbound QUIC, exchanges SDP on that control connection, and exchanges probe messages with the hub over a WebRTC DataChannel. The independent provider registers through the same control entry using `cloudping.ipinfo.v1`; the hub enriches returned probe events before streaming or persisting them. The curl request above therefore exercises the complete hub ↔ agent backhaul rather than an agent-local debug server.
+The agent does not expose a public or loopback probe HTTP endpoint. It registers over outbound QUIC, exchanges SDP on that control connection, and exchanges probe messages with the hub over a WebRTC DataChannel. The independent provider registers through the same control entry using `cloudping.ipinfo.v1`; the hub enriches returned probe events before streaming or persisting them. The CLI command above therefore exercises the complete hub ↔ agent backhaul rather than an agent-local debug server. To select WSS explicitly, use `--control-transport=wss --server-address=ws://127.0.0.1:8084/ws` on the agent/provider, or `--signaling-transport=wss` on the CLI.
 
 The existing [`scripts/integration/run_integration_demo.sh`](scripts/integration/run_integration_demo.sh) provides a broader automated hub/agent/IPInfo-provider integration test. It has separate `jq`/`python3` prerequisites and expects both MMDB files at the repository root rather than under `.debug/mmdb/`.
 
@@ -256,51 +253,29 @@ The existing [`scripts/integration/run_integration_demo.sh`](scripts/integration
 
 ## API Design
 
-### Endpoints Overview
+The legacy Hub `/ping` and `/conns` endpoints have been removed. Current clients use authenticated `/v1` Source and persistent Task APIs:
 
-| Component | Endpoint | Method | Target Parameter | Targets Supported |
-| --------- | -------- | ------ | ---------------- | ----------------- |
-| Hub       | `/ping`  | GET    | `targets`        | Multiple (comma-separated) |
+| Endpoint | Purpose |
+| -------- | ------- |
+| `GET /v1/sources` | List visible measurement sources |
+| `POST /v1/tasks` | Create a Task with a structured spec and `Idempotency-Key` |
+| `GET /v1/tasks/{taskID}` | Read an owned Task |
+| `POST /v1/tasks/{taskID}/cancel` | Explicitly cancel a Task |
+| `GET /v1/tasks/{taskID}/events` | Read committed historical events |
+| `GET /v1/tasks/{taskID}/events/stream` | Current NDJSON replay/follow stream |
+| `GET /v1/tasks/{taskID}/keyframe` | Read a snapshot at an event watermark |
 
-Port numbers are configured via command-line arguments. Agent probe traffic uses the `cloudping.backhaul.v1` WebRTC DataChannel, not an HTTP endpoint; see `docs/Backhaul-WebRTC数据面与动态Agent设计.md`.
+Task WebRTC subscriptions use Trickle ICE signaling over QUIC by default, with explicit WSS selection available. Agent probe traffic always uses the `cloudping.backhaul.v1` WebRTC DataChannel, not an HTTP endpoint; see `docs/Backhaul-WebRTC数据面与动态Agent设计.md`.
 
-### Request Format
-
-Parameters are encoded as URL search params. For available parameters and their effects, see:
-
-- [pkg/pinger/request.go](pkg/pinger/request.go) - Supported parameters
-- [pkg/pinger/ping.go](pkg/pinger/ping.go) - Parameter effects
-
-**Example (curl):**
-
-Bring up the debug hub, agent, and IPInfo provider as described in [Debugging](#debugging-one-hub-one-agent-one-ipinfo-provider-and-curl). The hub example uses the generated API token and the agent's registered node name.
-
-```shell
-# Hub (requires from=<registered node-name> and authentication)
-curl -sS -N -G -H "Authorization: Bearer $API_JWT" \
-  http://127.0.0.1:8084/ping \
-  --data-urlencode from=demo-agent-1 \
-  --data-urlencode targets=127.0.0.1 --data-urlencode count=1
-```
-
-> Note: `--url-query` is curl syntax sugar for encoding URL search params.
+For CLI Ping, Traceroute, and MTR, `-c 0` consistently means continuous execution until Ctrl-C; negative CLI counts are rejected. MTR defaults to `-c 0`, Ping retains its continuous default, and Traceroute defaults to one round.
 
 **Prometheus Metrics:**
 
 Agents can expose Prometheus metrics by setting `--metrics-listen-address` (e.g. `:2112`). The metrics path defaults to `/metrics`.
 
 ```shell
-# Agent (requires --metrics-listen-address to be set when launching the agent)
 curl localhost:2112/metrics
 ```
-
-### Response Format
-
-Both endpoints return a stream of JSON lines. Use line feed (`\n`) as the delimiter.
-
-### Developer Note
-
-These APIs are intended for developers only. End users should use the Web UI.
 
 ## MRT Query Service
 

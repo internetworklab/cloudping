@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -33,9 +34,9 @@ type AgentCmd struct {
 	DN42ASN             string `name:"dn42-asn" help:"The ASN of the ISP that provides DN42 connectivity to the node. Format: AS<number>, e.g. AS4242421234"`
 	DN42ISP             string `name:"dn42-isp" help:"The name of the ISP that provides DN42 connectivity to the node"`
 
-	// If both the (ws) server address and the QUIC server address are empty, it won't register itself to the hub.
-	ServerAddress     string `help:"WebSocket endpoint of the hub"`
-	QUICServerAddress string `help:"QUIC endpoint of the hub" default:"globalping-hub.exploro.one:18448"`
+	ControlTransport  string `name:"control-transport" env:"CLOUDPING_CONTROL_TRANSPORT" enum:"quic,wss" default:"quic" help:"Hub control signaling transport"`
+	ServerAddress     string `help:"WebSocket endpoint of the hub; used with --control-transport=wss"`
+	QUICServerAddress string `help:"QUIC endpoint of the hub; derived from a WebSocket endpoint on port 18448 when empty"`
 
 	// Agent will connect to the hub (sometimes), so this is the TLS name (mostly CN field or DNS Alt Name) of the hub.
 	ServerName string `help:"We connect to the server via TLS, this is to verify the server's certificate, at least one of the DNSAltName fields in the server-presented certificate must match this value"`
@@ -172,13 +173,40 @@ func (agentCmd *AgentCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	}
 
 	if nodeName := agentCmd.NodeName; nodeName != "" {
-		if agentCmd.ServerAddress != "" || agentCmd.QUICServerAddress != "" {
-			log.Printf("Running in cluster mode, acting as an agent, will advertise self as: %s", nodeName)
-			if wsServer := agentCmd.ServerAddress; wsServer != "" {
-				log.Printf("Hub's WebSocket server: %s", wsServer)
+		controlTransport := agentCmd.ControlTransport
+		if controlTransport == "" {
+			controlTransport = "quic"
+		}
+		serverAddress := agentCmd.ServerAddress
+		quicAddress := agentCmd.QUICServerAddress
+		switch controlTransport {
+		case "quic":
+			if quicAddress == "" && serverAddress != "" {
+				var err error
+				quicAddress, err = deriveControlQUICAddress(serverAddress, "")
+				if err != nil {
+					return fmt.Errorf("derive hub QUIC control address: %w", err)
+				}
 			}
-			if quicServer := agentCmd.QUICServerAddress; quicServer != "" {
-				log.Printf("Hub's QUIC server: %s", quicServer)
+			if quicAddress == "" {
+				return fmt.Errorf("QUIC control requires --quic-server-address or a derivable --server-address")
+			}
+			serverAddress = ""
+		case "wss":
+			if serverAddress == "" {
+				return fmt.Errorf("WSS control requires --server-address")
+			}
+			quicAddress = ""
+		default:
+			return fmt.Errorf("unsupported control transport %q", controlTransport)
+		}
+		{
+			log.Printf("Running in cluster mode, acting as an agent, will advertise self as: %s", nodeName)
+			if serverAddress != "" {
+				log.Printf("Hub's WebSocket server: %s", serverAddress)
+			}
+			if quicAddress != "" {
+				log.Printf("Hub's QUIC server: %s", quicAddress)
 			}
 			attributes := agentpkg.BaseAttributes(nodeName)
 			if !agentCmd.SupportLivenessCheck {
@@ -264,9 +292,9 @@ func (agentCmd *AgentCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			agent := &pkgnodereg.NodeRegistrationAgent{
 				ProbeRunner:        probeRunner,
 				BackhaulConfig:     rtcConfig,
-				ServerAddress:      agentCmd.ServerAddress,
-				QUICServerAddress:  agentCmd.QUICServerAddress,
-				UseQUIC:            agentCmd.QUICServerAddress != "",
+				ServerAddress:      serverAddress,
+				QUICServerAddress:  quicAddress,
+				UseQUIC:            quicAddress != "",
 				NodeName:           agentCmd.NodeName,
 				ClientCert:         agentCmd.ClientCert,
 				ClientCertKey:      agentCmd.ClientCertKey,

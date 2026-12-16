@@ -15,6 +15,11 @@ if [ ! -s .debug/certs/peer.pem ] || [ ! -s .debug/certs/peer-key.pem ]; then
     -addext 'extendedKeyUsage=serverAuth'
 fi
 
+if [ -z "${CLOUDPING_MONGODB_URI:-}" ]; then
+  ./e2e/start-mongodb.sh
+  export CLOUDPING_MONGODB_URI="mongodb://127.0.0.1:${MONGODB_PORT:-27018}/?replicaSet=rs0&directConnection=true"
+fi
+
 go run ./cmd/globalping hub \
   --upstream-ipregistry-apiendpoint="https://api.ipregistry.co" \
   --upstream-ipregistry-apikey-env="IPREGISTRY_API_KEY" \

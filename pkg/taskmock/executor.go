@@ -133,7 +133,7 @@ func (e *Executor) executePing(ctx context.Context, created task.Task, cell task
 func (e *Executor) executeTraceroute(ctx context.Context, created task.Task, cell task.Cell) error {
 	first := created.Plan.Effective.FirstTTL
 	last := min(created.Plan.Effective.MaxHops, first+2)
-	for round := 1; round <= created.Plan.Effective.Count; round++ {
+	for round := 1; created.Plan.Effective.Count == -1 || round <= created.Plan.Effective.Count; round++ {
 		if round > 1 {
 			if err := wait(ctx, time.Duration(created.Plan.Effective.IntervalMS)*time.Millisecond); err != nil {
 				return err

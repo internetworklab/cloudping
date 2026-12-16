@@ -134,6 +134,30 @@ func TestTaskCLIOverWebRTCAndNDJSONWithMongoDB(t *testing.T) {
 	}
 }
 
+func TestTaskCLIWebRTCOverWSSSignaling(t *testing.T) {
+	environment := newTestEnvironmentWithOptions(t, testEnvironmentOptions{mockTasks: true})
+	client := newTaskCLIClient(t, environment, nil)
+	client.SignalingTransport = taskclient.SignalingTransportWSS
+	client.WebSocketSignalingURL = environment.webSocketURL
+	client.QUICDial = func(context.Context, string, *tls.Config) (*quicGo.Conn, error) {
+		t.Fatal("WSS signaling unexpectedly dialed QUIC")
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var output bytes.Buffer
+	ping := &pkgcli.TaskPingCmd{}
+	configureProbe(ping, taskclient.TransportWebRTC)
+	ping.Count = 1
+	if err := ping.RunWithClient(ctx, client, &output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "1 packets transmitted, 1 received, 0.0% packet loss") {
+		t.Fatalf("WSS signaling output = %s", output.String())
+	}
+	assertPersistedCLIResults(t, environment, 1)
+}
+
 func TestTaskCLIContinuousPingCanBeInterrupted(t *testing.T) {
 	environment := newTestEnvironmentWithOptions(t, testEnvironmentOptions{mockTasks: true})
 	client := newTaskCLIClient(t, environment, nil)
@@ -160,6 +184,40 @@ func TestTaskCLIContinuousPingCanBeInterrupted(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("continuous tasks after interruption = %+v", page.Items)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestTaskCLIContinuousMTRCanBeInterrupted(t *testing.T) {
+	environment := newTestEnvironmentWithOptions(t, testEnvironmentOptions{mockTasks: true})
+	client := newTaskCLIClient(t, environment, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	time.AfterFunc(100*time.Millisecond, cancel)
+	var output bytes.Buffer
+	mtr := &pkgcli.TaskMTRCmd{Count: 0, FirstTTL: 1, MaxHops: 3, Target: "192.0.2.1"}
+	mtr.Probe.Source = []string{"mock-source"}
+	mtr.Probe.Transport = taskclient.TransportNDJSON
+	mtr.Probe.Interval = time.Millisecond
+	mtr.Probe.Timeout = 100 * time.Millisecond
+	if err := mtr.RunWithClient(ctx, client, &output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "HOST: mock-source") || !strings.Contains(output.String(), "Loss%") {
+		t.Fatalf("interrupted continuous MTR output = %s", output.String())
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		page, err := environment.store.ListTasks(context.Background(), task.TaskQuery{OwnerID: "subject:owner", Limit: 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) == 1 && page.Items[0].Status == task.StatusCancelled {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("continuous MTR after interruption = %+v", page.Items)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

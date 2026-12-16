@@ -174,7 +174,7 @@ func TestDynamicAgentUsesHubTaskPipelineAndOwnerIsolation(t *testing.T) {
 		ipInfoRegistry.Shutdown()
 	}()
 
-	root := &TaskCLICmd{HubURL: server.URL, BackhaulURL: controlURL, TokenFromEnv: "CLOUDPING_TEST_DYNAMIC_AGENT_TOKEN", BackhaulTimeout: 5 * time.Second}
+	root := &TaskCLICmd{HubURL: server.URL, SignalingTransport: taskclient.SignalingTransportWSS, BackhaulURL: controlURL, TokenFromEnv: "CLOUDPING_TEST_DYNAMIC_AGENT_TOKEN", BackhaulTimeout: 5 * time.Second}
 	root.backhaulConfig = backhaul.Config{SettingEngine: dynamicTestSettingEngine(), SignalingTimeout: 5 * time.Second}
 	runner := &dynamicTestRunner{}
 	root.dynamicAgentFactory = func(ctx context.Context, root *TaskCLICmd) (dynamicAgentHandle, error) {
@@ -295,6 +295,14 @@ func TestDynamicAgentDerivesControlURLWithoutChangingDataPath(t *testing.T) {
 }
 
 func TestDynamicAgentDefaultsToQUICAndKeepsWSSOverride(t *testing.T) {
+	root := &TaskCLICmd{HubURL: "https://ping2.sh"}
+	if root.signalingTransport() != taskclient.SignalingTransportQUIC {
+		t.Fatalf("default dynamic-agent signaling = %q", root.signalingTransport())
+	}
+	root.SignalingTransport = taskclient.SignalingTransportWSS
+	if root.signalingTransport() != taskclient.SignalingTransportWSS {
+		t.Fatalf("explicit dynamic-agent signaling = %q", root.signalingTransport())
+	}
 	address, err := deriveControlQUICAddress("https://ping2.sh", "")
 	if err != nil {
 		t.Fatal(err)

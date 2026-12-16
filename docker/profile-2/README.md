@@ -1,6 +1,8 @@
 # CloudPing profile-2: Web, TUI, MCP and Telegram bot
 
-This single-host profile runs one hub, one local agent, one independently scalable IPInfo provider, the embedded-Web auth gateway, TUI, MCP, Telegram bot, and a Caddy edge. Every CloudPing image is built locally; no GHCR image is used.
+This single-host profile runs one MongoDB single-node replica set, one hub, one local agent, one independently scalable IPInfo provider, the embedded-Web auth gateway, TUI, MCP, Telegram bot, and a Caddy edge. Every CloudPing image is built locally; no GHCR image is used. MongoDB is required by the Hub and is initialized through its health check before Hub startup.
+
+> **Adapter migration window:** Web, TUI, MCP, and Telegram probe calls still use legacy client adapters and are temporarily incompatible with the current Hub. Legacy `/ping` and `/conns` have been removed. The current smoke path is `/v1/sources` plus `globalping cli`; do not interpret those adapters' presence as working probe support.
 
 ## Architecture and trust boundaries
 
@@ -12,6 +14,7 @@ MCP_DOMAIN  → Caddy → mcp:8090/mcp
 localhost   → TUI :8088 (authentication=none; loopback only)
 agent       → JWT-over-QUIC → hub:18448
 ipinfo      → JWT-over-QUIC → hub:18448 → cloudping.ipinfo.v1 DataChannel
+hub         → required MongoDB rs0 → tasks / events / change streams
 ```
 
 - `cloudping-profile-2:local` is built from the repository root only by the `hub` Compose service. Agent, IPInfo provider, gateway, TUI, MCP, and bot reuse that image.
@@ -85,42 +88,21 @@ set +a
 
 curl -fsS \
   -H "Authorization: Bearer ${API_JWT_TOKEN}" \
-  "https://${DOMAIN}/api/conns"
+  "https://${DOMAIN}/api/v1/sources" | jq .
 
-curl -N \
-  -H "Authorization: Bearer ${API_JWT_TOKEN}" \
-  --url-query "from=${NODE_NAME}" \
-  --url-query "targets=1.1.1.1" \
-  --url-query "count=2" \
-  "https://${DOMAIN}/api/ping"
+docker compose exec -T \
+  -e CLOUDPING_JWT_TOKEN="${API_JWT_TOKEN}" \
+  agent /usr/local/bin/globalping cli --hub-url=http://hub:8082 \
+  ping --source="${NODE_NAME}" --transport=ndjson -c 2 1.1.1.1
 ```
 
 Open `https://DOMAIN/login` and complete GitHub login or the visitor fallback. The API route and Web gateway enforce separate JWT validation boundaries: unauthenticated requests are rejected, but valid visitor sessions are accepted.
 
-## 3. Local TUI curl debugging
+## 3. Local TUI and email status
 
-TUI uses `--authentication=none` and is published only to `127.0.0.1`. Do not change the host binding to `0.0.0.0` without adding an authentication layer.
+TUI uses `--authentication=none` and is published only to `127.0.0.1`. Do not change the host binding to `0.0.0.0` without adding an authentication layer. Its `/cli` and `/mail` probe datasource still targets removed legacy endpoints and is temporarily unavailable until the `/v1` migration; use the smoke-test CLI above for current measurements.
 
-```bash
-curl -sS -X POST \
-  --data 'list' \
-  "http://127.0.0.1:${TUI_HTTP_PORT:-8088}/cli"
-
-curl -sS -X POST \
-  --data "ping --from=${NODE_NAME} 1.1.1.1" \
-  "http://127.0.0.1:${TUI_HTTP_PORT:-8088}/cli"
-```
-
-`/mail` accepts a raw MIME message and is available only for local protocol debugging:
-
-```bash
-curl -sS -X POST \
-  -H 'Content-Type: message/rfc822' \
-  --data-binary $'From: debug@example.invalid\r\nTo: local@example.invalid\r\nSubject: debug\r\nContent-Type: text/plain\r\n\r\nlist\n' \
-  "http://127.0.0.1:${TUI_HTTP_PORT:-8088}/mail"
-```
-
-**This profile does not include or configure Cloudflare Email Routing, an Email Worker, Cloudflare Access, or any Cloudflare Worker environment.** The local `/mail` endpoint does not turn the profile into an email deployment.
+**This profile does not include or configure Cloudflare Email Routing, an Email Worker, Cloudflare Access, or any Cloudflare Worker environment.** The local `/mail` listener does not turn the profile into an email deployment.
 
 ## 4. MCP client
 
@@ -156,7 +138,7 @@ Once DNS, Caddy, and `TG_BOT_TOKEN` are correct, starting the bot registers:
 https://YOUR_BOT_DOMAIN/
 ```
 
-The webhook secret is the generated `TG_WS_SECRET`. Use the bot in a private Telegram chat. `/ping`, `/trace`, `/list`, and `/version` use only `BOT_UPSTREAM_JWT_TOKEN` to call the hub.
+The webhook secret is the generated `TG_WS_SECRET`. `/ping`, `/trace`, and `/list` remain unavailable during the legacy-adapter migration window; `/version` does not depend on the removed probe datasource. Upstream calls use only `BOT_UPSTREAM_JWT_TOKEN`.
 
 `/token` issues an MCP client token signed with `MCP_JWT_SECRET`. **Security warning:** the current handler checks only that the command arrives in a private chat; it does not restrict the Telegram user ID. Any Telegram user who can private-chat this public bot can obtain a token, and bot-issued tokens currently have no expiration. That user can then call the public MCP endpoint. Do not describe this as an owner-only flow. If that policy is not acceptable, do not expose this profile until an explicit Telegram subject allowlist has been added. Rotate `MCP_JWT_SECRET` to revoke all bot-issued and setup-issued MCP client tokens.
 

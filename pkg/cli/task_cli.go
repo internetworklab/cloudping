@@ -28,14 +28,15 @@ type TaskAPIClient interface {
 }
 
 type TaskCLICmd struct {
-	Debug               bool          `name:"debug" help:"Enable diagnostic logging"`
-	HubURL              string        `name:"hub-url" env:"CLOUDPING_HUB_URL" default:"http://127.0.0.1:8082" help:"Hub root URL; use the public /api prefix when behind a reverse proxy"`
-	TokenFromEnv        string        `name:"token-from-env" default:"CLOUDPING_JWT_TOKEN" help:"Environment variable containing the hub Bearer token"`
-	BackhaulURL         string        `name:"backhaul-url" env:"CLOUDPING_BACKHAUL_URL" help:"WebSocket control URL for a dynamic agent; derived from --hub-url when empty"`
-	BackhaulQUICAddress string        `name:"backhaul-quic-address" env:"CLOUDPING_BACKHAUL_QUIC_ADDRESS" help:"Optional hub QUIC control address for a dynamic agent"`
-	BackhaulServerName  string        `name:"backhaul-server-name" help:"TLS server name used by dynamic agent control connections"`
-	Insecure            bool          `name:"insecure" help:"Skip TLS certificate verification for hub API and dynamic agent control (testing only)"`
-	BackhaulTimeout     time.Duration `name:"backhaul-timeout" default:"15s" help:"Dynamic agent signaling and DataChannel open timeout"`
+	Debug               bool                          `name:"debug" help:"Enable diagnostic logging"`
+	HubURL              string                        `name:"hub-url" env:"CLOUDPING_HUB_URL" default:"http://127.0.0.1:8082" help:"Hub root URL; use the public /api prefix when behind a reverse proxy"`
+	TokenFromEnv        string                        `name:"token-from-env" default:"CLOUDPING_JWT_TOKEN" help:"Environment variable containing the hub Bearer token"`
+	SignalingTransport  taskclient.SignalingTransport `name:"signaling-transport" env:"CLOUDPING_SIGNALING_TRANSPORT" enum:"quic,wss" default:"quic" help:"Task and dynamic-agent signaling transport"`
+	BackhaulURL         string                        `name:"backhaul-url" env:"CLOUDPING_BACKHAUL_URL" help:"Explicit WebSocket control URL used with --signaling-transport=wss; derived from --hub-url when empty"`
+	BackhaulQUICAddress string                        `name:"backhaul-quic-address" env:"CLOUDPING_BACKHAUL_QUIC_ADDRESS" help:"Optional hub QUIC control address for Task and dynamic-agent signaling"`
+	BackhaulServerName  string                        `name:"backhaul-server-name" help:"TLS server name used by dynamic agent control connections"`
+	Insecure            bool                          `name:"insecure" help:"Skip TLS certificate verification for hub API and dynamic agent control (testing only)"`
+	BackhaulTimeout     time.Duration                 `name:"backhaul-timeout" default:"15s" help:"Dynamic agent signaling and DataChannel open timeout"`
 
 	dynamicAgentFactory dynamicAgentFactoryFunc
 	backhaulConfig      backhaul.Config
@@ -77,8 +78,19 @@ func (c *TaskCLICmd) newClient() (*taskclient.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	transport := c.SignalingTransport
+	if transport == "" {
+		transport = taskclient.SignalingTransportQUIC
+	}
+	client.SignalingTransport = transport
 	client.QUICServerAddress = c.BackhaulQUICAddress
 	client.InsecureSkipVerify = c.Insecure
+	if transport == taskclient.SignalingTransportWSS {
+		client.WebSocketSignalingURL, err = c.controlWebSocketURL()
+		if err != nil {
+			return nil, err
+		}
+	}
 	return client, nil
 }
 
@@ -133,7 +145,7 @@ type TaskPingCmd struct {
 
 type TaskTraceCmd struct {
 	Probe    probeFlags `embed:""`
-	Count    int        `name:"count" short:"c" default:"1" help:"Number of route measurement rounds"`
+	Count    int        `name:"count" short:"c" default:"1" help:"Number of route measurement rounds; 0 means continuous"`
 	FirstTTL int        `name:"first-ttl" default:"1" help:"TTL of the first hop"`
 	MaxHops  int        `name:"max-hops" short:"m" default:"30" help:"Maximum TTL/hop"`
 	Target   string     `arg:"" name:"target" help:"Hostname or IP address to trace"`
@@ -141,7 +153,7 @@ type TaskTraceCmd struct {
 
 type TaskMTRCmd struct {
 	Probe    probeFlags `embed:""`
-	Count    int        `name:"count" short:"c" default:"10" help:"Number of route measurement rounds"`
+	Count    int        `name:"count" short:"c" default:"0" help:"Number of route measurement rounds; 0 means continuous"`
 	FirstTTL int        `name:"first-ttl" default:"1" help:"TTL of the first hop"`
 	MaxHops  int        `name:"max-hops" short:"m" default:"30" help:"Maximum TTL/hop"`
 	Target   string     `arg:"" name:"target" help:"Hostname or IP address to measure"`
@@ -247,13 +259,20 @@ func (cmd *TaskPingCmd) RunWithClient(ctx context.Context, client TaskAPIClient,
 	return cmd.runWithClientUI(ctx, client, out, nil)
 }
 
-func (cmd *TaskPingCmd) runWithClientUI(ctx context.Context, client TaskAPIClient, out io.Writer, ui *cliUI) error {
-	if cmd.Count < 0 {
-		return fmt.Errorf("count must be non-negative")
+func taskCount(count int) (int, error) {
+	if count < 0 {
+		return 0, fmt.Errorf("count must be non-negative; 0 means continuous")
 	}
-	count := cmd.Count
 	if count == 0 {
-		count = -1
+		return -1, nil
+	}
+	return count, nil
+}
+
+func (cmd *TaskPingCmd) runWithClientUI(ctx context.Context, client TaskAPIClient, out io.Writer, ui *cliUI) error {
+	count, err := taskCount(cmd.Count)
+	if err != nil {
+		return err
 	}
 	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, count)
 	if err != nil {
@@ -285,7 +304,11 @@ func (cmd *TaskTraceCmd) RunWithClient(ctx context.Context, client TaskAPIClient
 }
 
 func (cmd *TaskTraceCmd) runWithClientUI(ctx context.Context, client TaskAPIClient, out io.Writer, ui *cliUI) error {
-	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, cmd.Count)
+	count, err := taskCount(cmd.Count)
+	if err != nil {
+		return err
+	}
+	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, count)
 	if err != nil {
 		return err
 	}
@@ -316,7 +339,11 @@ func (cmd *TaskMTRCmd) RunWithClient(ctx context.Context, client TaskAPIClient, 
 }
 
 func (cmd *TaskMTRCmd) runWithClientUI(ctx context.Context, client TaskAPIClient, out io.Writer, ui *cliUI) error {
-	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, cmd.Count)
+	count, err := taskCount(cmd.Count)
+	if err != nil {
+		return err
+	}
+	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, count)
 	if err != nil {
 		return err
 	}

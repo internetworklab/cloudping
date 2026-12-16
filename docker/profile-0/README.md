@@ -1,7 +1,8 @@
-# CloudPing profile-0: local hub + agent + IPInfo provider + curl
+# CloudPing profile-0: local MongoDB + hub + agent + IPInfo provider
 
-This profile starts exactly three containers on one Docker host:
+This profile starts exactly four containers on one Docker host:
 
+- one MongoDB single-node replica set, required by the Hub for persistent Tasks and change streams;
 - one `globalping hub`, with its HTTP API published only on host loopback;
 - one `globalping agent`, registered to the hub with **JWT-over-QUIC** and responsible only for raw probes;
 - one scalable `globalping ipinfo register` provider, using local MaxMind MMDB lookups and performing enrichment through the hub.
@@ -67,7 +68,7 @@ docker compose up --build -d
 docker compose ps
 ```
 
-Only the hub service has a `build:` section. All three application services use `cloudping-profile-0-root:local` with `pull_policy: never`, so Compose does not pull a CloudPing image from GHCR or another registry. The hub HTTP port defaults to `127.0.0.1:8082`; change `HUB_HTTP_PORT` in `.env` if needed. The hub listens for agent QUIC registration on container port `18448/udp`, and the agent connects to `hub:18448` over the private Compose network. No host QUIC port is required for this same-host profile.
+Only the hub service has a `build:` section. The three CloudPing services use `cloudping-profile-0-root:local` with `pull_policy: never`, so Compose does not pull a CloudPing image from GHCR or another registry. MongoDB uses `mongo:8.0` and persists its data in `mongodb-data`. The Hub waits for the MongoDB health check, which initializes and verifies the `rs0` single-node replica set. The hub HTTP port defaults to `127.0.0.1:8082`; change `HUB_HTTP_PORT` in `.env` if needed. The hub listens for agent QUIC registration on container port `18448/udp`, and the agent connects to `hub:18448` over the private Compose network. No host MongoDB or QUIC port is required for this same-host profile.
 
 ## 5. Smoke test
 
@@ -86,27 +87,23 @@ curl -fsS \
 
 curl -fsS \
   -H "Authorization: Bearer ${API_JWT_TOKEN}" \
-  "${HUB_API}/conns" | jq .
+  "${HUB_API}/v1/sources" | jq .
 ```
 
-Wait until `/conns` contains `NODE_NAME` with `"authentication":"jwt"`. Verify the independently registered provider through the same Hub query path used for enrichment, then send an ICMP Ping. `from` must equal the configured `NODE_NAME`:
+Wait until `.items` contains the configured `NODE_NAME` with `ping` capability. Verify the independently registered provider through the same Hub query path used for enrichment, then run an ICMP Ping through the persistent Task API. `--source` must equal the configured `NODE_NAME`:
 
 ```bash
 docker compose exec -T ipinfo /usr/local/bin/globalping ipinfo query \
   --hub-url=http://hub:8082 --provider=auto 1.1.1.1 | jq .
 
-curl -sS -N -G \
-  -H "Authorization: Bearer ${API_JWT_TOKEN}" \
-  "${HUB_API}/ping" \
-  --data-urlencode "from=${NODE_NAME}" \
-  --data-urlencode "targets=127.0.0.1" \
-  --data-urlencode "l4PacketType=icmp" \
-  --data-urlencode "count=3" \
-  --data-urlencode "intervalMs=100" \
-  --data-urlencode "pktTimeoutMs=1500"
+docker compose exec -T \
+  -e CLOUDPING_JWT_TOKEN="${API_JWT_TOKEN}" \
+  agent /usr/local/bin/globalping cli --hub-url=http://hub:8082 \
+  ping --source="${NODE_NAME}" --transport=ndjson -c 3 \
+  --interval=100ms --timeout=1500ms 127.0.0.1
 ```
 
-The response is an NDJSON event stream. Multiple sources or targets are comma-separated, for example `targets=1.1.1.1,8.8.8.8`.
+The CLI reads the current `/v1` NDJSON event stream and renders a human-readable summary. The removed legacy `/ping` and `/conns` endpoints are intentionally absent.
 
 Verify both local MMDB databases through the authenticated hub proxy:
 
@@ -130,15 +127,16 @@ Tokens expire 30 days after each setup run. To renew both without changing an ex
 
 ```bash
 ./setup.sh
-docker compose up -d --no-deps --force-recreate agent
+docker compose up -d --no-deps --force-recreate agent ipinfo
 ```
 
-The agent must be recreated to read its new token. Use the new `API_JWT_TOKEN` for subsequent host curl requests. Because JWT validation is stateless, old unexpired tokens are not revoked merely by issuing replacements.
+The agent and provider must be recreated to read their new token. Use the new `API_JWT_TOKEN` for subsequent host requests and the smoke-test CLI. Because JWT validation is stateless, old unexpired tokens are not revoked merely by issuing replacements.
 
 ## Security boundaries
 
 - Hub API access requires a valid token (`--allow-anonymous=false`). The API is published only on host loopback in this profile.
 - The agent has `NET_RAW` and no target CIDR/domain restrictions. It can probe addresses reachable from its container, including private or link-local destinations. Keep the API private and add deliberate `--respond-range` / `--domain-respond-range` rules before reusing this configuration in a less trusted environment.
 - Agent IPInfo providers are local MaxMind only. External IPRegistry, IP2Location, IPInfo Lite, and DN42 endpoints are explicitly empty, preventing accidental API-token forwarding to those default services.
-- `API_JWT_TOKEN` is not injected into any container. `AGENT_JWT_TOKEN` is injected only into the agent. `JWT_SECRET` is injected only into the hub.
+- `API_JWT_TOKEN` is absent from container specifications; the documented smoke test injects it only into the short-lived CLI process. `AGENT_JWT_TOKEN` is injected only into the agent and provider. `JWT_SECRET` is injected only into the hub.
+- MongoDB has no host port and no authentication in this loopback-only demonstration. Its Compose network is a trust boundary, not a production security baseline; add authentication, authorization, backup, and a suitable replica-set topology before using this pattern in an untrusted environment.
 - `pull_policy: never` applies to the locally built CloudPing application image. It does **not** make builds offline: the root Dockerfile still needs its Node/Golang/Debian base images, npm modules, Go modules, and Debian packages. Those base/build dependencies may be downloaded from their upstream registries.
