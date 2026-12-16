@@ -3,7 +3,7 @@ package e2e
 import (
 	"bytes"
 	"context"
-	"io"
+	"crypto/tls"
 	"net/http"
 	"strings"
 	"sync"
@@ -14,6 +14,7 @@ import (
 	pkgcli "github.com/internetworklab/cloudping/pkg/cli"
 	"github.com/internetworklab/cloudping/pkg/task"
 	"github.com/internetworklab/cloudping/pkg/taskclient"
+	quicGo "github.com/quic-go/quic-go"
 )
 
 func newTaskCLIClient(t *testing.T, environment *testEnvironment, httpClient *http.Client) *taskclient.Client {
@@ -23,6 +24,8 @@ func newTaskCLIClient(t *testing.T, environment *testEnvironment, httpClient *ht
 		t.Fatal(err)
 	}
 	client.WebRTCAPI = loopbackWebRTCAPI()
+	client.QUICServerAddress = environment.quicAddress
+	client.InsecureSkipVerify = true
 	client.SignalingTimeout = 5 * time.Second
 	return client
 }
@@ -162,25 +165,20 @@ func TestTaskCLIContinuousPingCanBeInterrupted(t *testing.T) {
 	}
 }
 
-type failRTCTransport struct {
+type failRTCDialer struct {
 	requests atomic.Int32
 }
 
-func (t *failRTCTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	if strings.HasSuffix(request.URL.Path, "/rtc-sessions") {
-		t.requests.Add(1)
-		return &http.Response{
-			StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable", Header: http.Header{"Content-Type": []string{"application/problem+json"}},
-			Body: io.NopCloser(strings.NewReader(`{"title":"Unavailable","status":503,"detail":"intentional E2E RTC failure","code":"test_rtc_failure"}`)), Request: request,
-		}, nil
-	}
-	return http.DefaultTransport.RoundTrip(request)
+func (dialer *failRTCDialer) dial(_ context.Context, _ string, _ *tls.Config) (*quicGo.Conn, error) {
+	dialer.requests.Add(1)
+	return nil, context.DeadlineExceeded
 }
 
 func TestTaskCLIAutoFallsBackWithoutRecreatingMongoTask(t *testing.T) {
 	environment := newTestEnvironmentWithOptions(t, testEnvironmentOptions{mockTasks: true})
-	transport := &failRTCTransport{}
-	client := newTaskCLIClient(t, environment, &http.Client{Transport: transport})
+	dialer := &failRTCDialer{}
+	client := newTaskCLIClient(t, environment, nil)
+	client.QUICDial = dialer.dial
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	var output bytes.Buffer
@@ -190,8 +188,8 @@ func TestTaskCLIAutoFallsBackWithoutRecreatingMongoTask(t *testing.T) {
 	if err := ping.RunWithClient(ctx, client, &output); err != nil {
 		t.Fatal(err)
 	}
-	if transport.requests.Load() != 1 {
-		t.Fatalf("RTC attempts = %d", transport.requests.Load())
+	if dialer.requests.Load() != 1 {
+		t.Fatalf("RTC attempts = %d", dialer.requests.Load())
 	}
 	if !strings.Contains(output.String(), "1 packets transmitted, 1 received, 0.0% packet loss") {
 		t.Fatalf("fallback output = %s", output.String())

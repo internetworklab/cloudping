@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -12,7 +13,6 @@ import (
 	agentpkg "github.com/internetworklab/cloudping/pkg/agent"
 	"github.com/internetworklab/cloudping/pkg/backhaul"
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
-	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 )
 
 type dynamicAgentHandle interface {
@@ -74,6 +74,17 @@ func (root *TaskCLICmd) controlWebSocketURL() (string, error) {
 	return deriveControlWebSocketURL(root.resolvedHubURL(), root.BackhaulURL)
 }
 
+func deriveControlQUICAddress(hubURL, override string) (string, error) {
+	if override != "" {
+		return override, nil
+	}
+	parsed, err := url.Parse(hubURL)
+	if err != nil || parsed.Hostname() == "" {
+		return "", fmt.Errorf("hub URL must be absolute to derive QUIC control")
+	}
+	return net.JoinHostPort(parsed.Hostname(), "18448"), nil
+}
+
 func (root *TaskCLICmd) token() string {
 	name := root.TokenFromEnv
 	if name == "" {
@@ -94,12 +105,16 @@ func (root *TaskCLICmd) startDynamicAgentWithRunner(ctx context.Context, runner 
 	if token == "" {
 		return nil, fmt.Errorf("dynamic agent requires a JWT in --token-from-env")
 	}
-	customCAs, err := pkgutils.NewCustomCAPool(root.BackhaulPeerCA)
-	if err != nil {
-		return nil, fmt.Errorf("load dynamic agent control CA: %w", err)
-	}
 	controlURL := root.BackhaulURL
-	if root.BackhaulQUICAddress == "" {
+	quicAddress := root.BackhaulQUICAddress
+	var err error
+	if quicAddress == "" && controlURL == "" {
+		quicAddress, err = deriveControlQUICAddress(root.resolvedHubURL(), "")
+		if err != nil {
+			return nil, err
+		}
+	}
+	if quicAddress == "" {
 		controlURL, err = root.controlWebSocketURL()
 		if err != nil {
 			return nil, err
@@ -112,8 +127,8 @@ func (root *TaskCLICmd) startDynamicAgentWithRunner(ctx context.Context, runner 
 		return nil, err
 	}
 	agent := &pkgnodereg.NodeRegistrationAgent{
-		ServerAddress: controlURL, QUICServerAddress: root.BackhaulQUICAddress, NodeName: name,
-		ServerName: root.BackhaulServerName, CustomCertPool: customCAs, Token: &token, Ephemeral: true,
+		ServerAddress: controlURL, QUICServerAddress: quicAddress, NodeName: name,
+		ServerName: root.BackhaulServerName, InsecureSkipVerify: root.Insecure, Token: &token, Ephemeral: true,
 		NodeAttributes: attributes, ProbeRunner: runner, TickInterval: 5 * time.Second,
 		BackhaulConfig: rtcConfig,
 	}

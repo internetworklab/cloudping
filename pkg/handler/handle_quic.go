@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,7 +31,6 @@ func (handler *QUICHandler) Serve() {
 }
 
 func (handler *QUICHandler) Handle(connection *quicGo.Conn, remoteKey string) {
-	handler.Control.OpenConnection(remoteKey)
 	defer func() {
 		_ = connection.CloseWithError(quicGo.ApplicationErrorCode(quicGo.NoError), "hub closed control connection")
 		handler.Control.CloseConnection(remoteKey)
@@ -63,6 +63,12 @@ func (handler *QUICHandler) Handle(connection *quicGo.Conn, remoteKey string) {
 func (handler *QUICHandler) serveStream(connection *quicGo.Conn, remoteKey string, stream *quicGo.Stream) error {
 	decoder := json.NewDecoder(stream)
 	encoder := json.NewEncoder(stream)
+	var writeMu sync.Mutex
+	handler.Control.OpenConnection(remoteKey, func(payload *pkgnodereg.MessagePayload) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return encoder.Encode(payload)
+	})
 	for {
 		if handler.Timeout > 0 {
 			_ = stream.SetReadDeadline(time.Now().Add(handler.Timeout))
@@ -76,7 +82,7 @@ func (handler *QUICHandler) serveStream(connection *quicGo.Conn, remoteKey strin
 			return err
 		}
 		if response != nil {
-			if err := encoder.Encode(response); err != nil {
+			if err := handler.Control.Send(remoteKey, response); err != nil {
 				return fmt.Errorf("write agent control response: %w", err)
 			}
 		}

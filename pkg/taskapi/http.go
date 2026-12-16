@@ -79,7 +79,6 @@ func (h *Hub) routes() {
 	h.mux.Handle("GET /v1/tasks/{taskID}/events", http.HandlerFunc(h.getEvents))
 	h.mux.Handle("GET /v1/tasks/{taskID}/events/stream", http.HandlerFunc(h.getEventStream))
 	h.mux.Handle("GET /v1/tasks/{taskID}/keyframe", http.HandlerFunc(h.getKeyframe))
-	h.mux.Handle("POST /v1/tasks/{taskID}/rtc-sessions", http.HandlerFunc(h.createRTCSession))
 	h.mux.Handle("DELETE /v1/rtc-sessions/{sessionID}", http.HandlerFunc(h.deleteRTCSession))
 }
 

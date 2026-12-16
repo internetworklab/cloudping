@@ -4,6 +4,7 @@ package taskclient
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,17 +14,23 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/internetworklab/cloudping/pkg/datachannel"
 	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
 	"github.com/pion/webrtc/v4"
+	quicGo "github.com/quic-go/quic-go"
 )
 
 type Client struct {
-	baseURL          *url.URL
-	token            string
-	httpClient       *http.Client
-	WebRTCAPI        *webrtc.API
-	SignalingTimeout time.Duration
+	baseURL            *url.URL
+	token              string
+	httpClient         *http.Client
+	WebRTCAPI          *webrtc.API
+	QUICServerAddress  string
+	InsecureSkipVerify bool
+	QUICDial           func(context.Context, string, *tls.Config) (*quicGo.Conn, error)
+	SignalingTimeout   time.Duration
+	TimingObserver     datachannel.TimingObserver
 }
 
 type Problem struct {

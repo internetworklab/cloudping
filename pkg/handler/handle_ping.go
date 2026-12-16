@@ -24,12 +24,11 @@ import (
 // PingHandler is the local probe runner shared by resident and dynamic agents.
 // Despite the historical name, it no longer implements http.Handler.
 type PingHandler struct {
-	RespondRange          []net.IPNet
-	DomainRespondRange    []regexp.Regexp
-	HTTPProbeAdditionalCA []string
-	RateLimiter           pkgratelimit.RateLimiter
-	CounterStore          *pkgmyprom.CounterStore
-	counterOnce           sync.Once
+	RespondRange       []net.IPNet
+	DomainRespondRange []regexp.Regexp
+	RateLimiter        pkgratelimit.RateLimiter
+	CounterStore       *pkgmyprom.CounterStore
+	counterOnce        sync.Once
 }
 
 func (handler *PingHandler) Probe(ctx context.Context, request *pkgpinger.SimplePingRequest) <-chan pkgpinger.PingEvent {
@@ -127,10 +126,10 @@ func (handler *PingHandler) probe(ctx context.Context, pingRequest *pkgpinger.Si
 				dnsServers = append(dnsServers, target.AddrPort)
 			}
 			commonLabels[pkgmyprom.PromLabelTarget] = strings.Join(dnsServers, ",")
-			probePinger = &pkgpinger.DNSPinger{Requests: pingRequest.DNSTargets, RateLimiter: handler.RateLimiter, AddCAPaths: handler.HTTPProbeAdditionalCA}
+			probePinger = &pkgpinger.DNSPinger{Requests: pingRequest.DNSTargets, RateLimiter: handler.RateLimiter}
 		case pkgpinger.L7ProtoHTTP:
 			httpURLs := make([]string, 0, len(pingRequest.HTTPTargets))
-			httpPinger := &pkgpinger.HTTPPinger{Requests: make([]pkghttpprobe.HTTPProbe, 0), RateLimiter: handler.RateLimiter, AddCA: handler.HTTPProbeAdditionalCA}
+			httpPinger := &pkgpinger.HTTPPinger{Requests: make([]pkghttpprobe.HTTPProbe, 0), RateLimiter: handler.RateLimiter}
 			for _, target := range pingRequest.HTTPTargets {
 				urlObject, err := url.Parse(target.URL)
 				if err != nil {

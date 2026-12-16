@@ -29,6 +29,7 @@ const (
 
 type Config = datachannel.Config
 type Signal = datachannel.Signal
+type CandidateSignal = datachannel.CandidateSignal
 type SignalError = datachannel.SignalError
 
 type Query struct {

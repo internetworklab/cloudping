@@ -2,7 +2,6 @@ package pinger
 
 import (
 	"context"
-	"crypto/x509"
 	"errors"
 	"sync"
 
@@ -14,21 +13,16 @@ import (
 type DNSPinger struct {
 	Requests    []pkgdnsprobe.LookupParameter
 	RateLimiter pkgratelimit.RateLimiter
-	AddCAPaths  []string
 }
 
 func (dp *DNSPinger) Ping(ctx context.Context) <-chan PingEvent {
 	evChan := make(chan PingEvent)
 	go func() {
 		defer close(evChan)
-		var certPool *x509.CertPool = nil
-		if len(dp.AddCAPaths) > 0 {
-			var err error
-			certPool, err = pkgutils.GetExtendedCAPool(dp.AddCAPaths)
-			if err != nil {
-				evChan <- PingEvent{Error: errors.New("Can't load additional CA cert pool")}
-				return
-			}
+		certPool, err := pkgutils.LoadSystemCAPool()
+		if err != nil {
+			evChan <- PingEvent{Error: errors.New("can't load system CA store")}
+			return
 		}
 
 		wg := &sync.WaitGroup{}

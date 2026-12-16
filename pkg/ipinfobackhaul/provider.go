@@ -57,6 +57,12 @@ func (provider *Provider) Close()                { provider.connection.Close() }
 func (provider *Provider) AcceptAnswer(answer Signal) error {
 	return provider.connection.AcceptAnswer(answer)
 }
+func (provider *Provider) NextCandidate(ctx context.Context) (CandidateSignal, error) {
+	return provider.connection.NextCandidate(ctx)
+}
+func (provider *Provider) AddCandidate(signal CandidateSignal) error {
+	return provider.connection.AddCandidate(signal)
+}
 
 func (provider *Provider) handleRawMessage(raw webrtc.DataChannelMessage) {
 	message, err := decodeMessage(raw)

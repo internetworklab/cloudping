@@ -17,6 +17,7 @@ type Config struct {
 	SignalingTimeout            time.Duration
 	BufferedAmountHighWatermark uint64
 	MaxMessageBytes             int
+	TimingObserver              TimingObserver
 }
 
 func (config Config) api(hubAnswerer bool) (*webrtc.API, error) {
@@ -67,20 +68,52 @@ type Channel struct {
 	closeHandlerMu  sync.Mutex
 	onClose         func()
 	connected       atomic.Bool
+
+	candidates *CandidateQueue
+	observer   TimingObserver
+	role       string
+	started    time.Time
+
+	remoteMu                sync.Mutex
+	remoteDescriptionSet    bool
+	remoteGatheringComplete bool
+	pendingRemote           []CandidateSignal
 }
 
-func newChannel(pc *webrtc.PeerConnection, config Config, protocolVersion, sessionID string) *Channel {
+func newChannel(pc *webrtc.PeerConnection, config Config, protocolVersion, sessionID, role string) *Channel {
 	channel := &Channel{
 		pc: pc, protocolVersion: protocolVersion, sessionID: sessionID,
 		high: config.highWatermark(), maxMessageBytes: config.maxMessageBytes(),
 		ready: make(chan struct{}), done: make(chan struct{}),
+		observer: config.TimingObserver, role: role, started: time.Now(),
 	}
+	channel.candidates = NewCandidateQueue(pc, protocolVersion, sessionID)
+	channel.candidates.onComplete = func() { channel.record("ice_gathering_complete", "") }
+	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
+		channel.record("ice_state", state.String())
+	})
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		channel.record("peer_connection_state", state.String())
 		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
 			channel.Close()
 		}
 	})
+	channel.record("peer_connection_created", "")
 	return channel
+}
+
+func (channel *Channel) record(stage, state string) {
+	if channel.observer == nil {
+		return
+	}
+	channel.observer(TimingEvent{
+		SessionID: channel.sessionID,
+		Role:      channel.role,
+		Stage:     stage,
+		At:        time.Now(),
+		Elapsed:   time.Since(channel.started),
+		State:     state,
+	})
 }
 
 func validChannel(channel *webrtc.DataChannel, label string) bool {
@@ -91,6 +124,7 @@ func validChannel(channel *webrtc.DataChannel, label string) bool {
 func (channel *Channel) attach(dataChannel *webrtc.DataChannel, onMessage MessageHandler) {
 	channel.channel = dataChannel
 	dataChannel.OnOpen(func() {
+		channel.record("datachannel_open", "")
 		channel.connected.Store(true)
 		channel.readyOnce.Do(func() { close(channel.ready) })
 	})
@@ -145,7 +179,9 @@ func (channel *Channel) SetOnClose(handler func()) {
 
 func (channel *Channel) Close() {
 	channel.closeOnce.Do(func() {
+		channel.record("closed", "")
 		channel.connected.Store(false)
+		channel.candidates.Close()
 		close(channel.done)
 		channel.closeHandlerMu.Lock()
 		handler := channel.onClose
@@ -163,25 +199,72 @@ func (channel *Channel) Done() <-chan struct{}   { return channel.done }
 func (channel *Channel) SessionID() string       { return channel.sessionID }
 func (channel *Channel) ProtocolVersion() string { return channel.protocolVersion }
 
+func (channel *Channel) NextCandidate(ctx context.Context) (CandidateSignal, error) {
+	return channel.candidates.Next(ctx)
+}
+
+func (channel *Channel) LocalDescription() *webrtc.SessionDescription {
+	return channel.pc.LocalDescription()
+}
+
+func (channel *Channel) AddCandidate(signal CandidateSignal) error {
+	if err := signal.validate(channel.protocolVersion, channel.sessionID); err != nil {
+		return err
+	}
+	channel.remoteMu.Lock()
+	defer channel.remoteMu.Unlock()
+	if channel.remoteGatheringComplete {
+		return fmt.Errorf("received an ICE candidate after end-of-candidates")
+	}
+	if !channel.remoteDescriptionSet {
+		if len(channel.pendingRemote) >= 256 {
+			return fmt.Errorf("too many early remote ICE candidates")
+		}
+		channel.pendingRemote = append(channel.pendingRemote, signal)
+		return nil
+	}
+	return channel.addCandidateLocked(signal)
+}
+
+func (channel *Channel) addCandidateLocked(signal CandidateSignal) error {
+	if err := AddRemoteCandidate(channel.pc, signal, channel.protocolVersion, channel.sessionID); err != nil {
+		return err
+	}
+	if signal.EndOfCandidates {
+		channel.remoteGatheringComplete = true
+	}
+	channel.record("remote_candidate_added", "")
+	return nil
+}
+
+func (channel *Channel) setRemoteDescription(description webrtc.SessionDescription) error {
+	if err := channel.pc.SetRemoteDescription(description); err != nil {
+		return fmt.Errorf("set remote description: %w", err)
+	}
+	channel.remoteMu.Lock()
+	channel.remoteDescriptionSet = true
+	pending := channel.pendingRemote
+	channel.pendingRemote = nil
+	for _, signal := range pending {
+		if err := channel.addCandidateLocked(signal); err != nil {
+			channel.remoteMu.Unlock()
+			return err
+		}
+	}
+	channel.remoteMu.Unlock()
+	channel.record("remote_description_set", description.Type.String())
+	return nil
+}
+
 func (channel *Channel) AcceptAnswer(answer Signal) error {
 	if answer.ProtocolVersion != channel.protocolVersion || answer.SessionID != channel.sessionID ||
 		answer.Description.Type != webrtc.SDPTypeAnswer || answer.Description.SDP == "" {
 		return fmt.Errorf("received an invalid or stale data channel answer")
 	}
-	if err := channel.pc.SetRemoteDescription(answer.Description); err != nil {
+	if err := channel.setRemoteDescription(answer.Description); err != nil {
 		return fmt.Errorf("set remote answer: %w", err)
 	}
 	return nil
-}
-
-func gatheringComplete(ctx context.Context, pc *webrtc.PeerConnection) error {
-	complete := webrtc.GatheringCompletePromise(pc)
-	select {
-	case <-complete:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 func signalingContext(ctx context.Context, config Config) (context.Context, context.CancelFunc) {
@@ -203,7 +286,7 @@ func NewOffer(ctx context.Context, config Config, protocolVersion, label string,
 		return nil, nil, fmt.Errorf("create offerer peer connection: %w", err)
 	}
 	sessionID := uuid.NewString()
-	channel := newChannel(pc, config, protocolVersion, sessionID)
+	channel := newChannel(pc, config, protocolVersion, sessionID, "offerer")
 	keep := false
 	defer func() {
 		if !keep {
@@ -225,11 +308,9 @@ func NewOffer(ctx context.Context, config Config, protocolVersion, label string,
 	if err := pc.SetLocalDescription(offer); err != nil {
 		return nil, nil, fmt.Errorf("set local offer: %w", err)
 	}
-	if err := gatheringComplete(ctx, pc); err != nil {
-		return nil, nil, fmt.Errorf("gather offerer candidates: %w", err)
-	}
+	channel.record("local_description_set", offer.Type.String())
 	keep = true
-	return channel, &Signal{ProtocolVersion: protocolVersion, SessionID: sessionID, Description: *pc.LocalDescription()}, nil
+	return channel, &Signal{ProtocolVersion: protocolVersion, SessionID: sessionID, Description: offer}, nil
 }
 
 func NewAnswer(ctx context.Context, config Config, offer Signal, label string, onMessage MessageHandler) (*Channel, *Signal, error) {
@@ -246,7 +327,7 @@ func NewAnswer(ctx context.Context, config Config, offer Signal, label string, o
 	if err != nil {
 		return nil, nil, fmt.Errorf("create answerer peer connection: %w", err)
 	}
-	channel := newChannel(pc, config, offer.ProtocolVersion, offer.SessionID)
+	channel := newChannel(pc, config, offer.ProtocolVersion, offer.SessionID, "answerer")
 	keep := false
 	defer func() {
 		if !keep {
@@ -261,7 +342,7 @@ func NewAnswer(ctx context.Context, config Config, offer Signal, label string, o
 		}
 		channel.attach(dataChannel, onMessage)
 	})
-	if err := pc.SetRemoteDescription(offer.Description); err != nil {
+	if err := channel.setRemoteDescription(offer.Description); err != nil {
 		return nil, nil, fmt.Errorf("set remote offer: %w", err)
 	}
 	answer, err := pc.CreateAnswer(nil)
@@ -271,9 +352,7 @@ func NewAnswer(ctx context.Context, config Config, offer Signal, label string, o
 	if err := pc.SetLocalDescription(answer); err != nil {
 		return nil, nil, fmt.Errorf("set local answer: %w", err)
 	}
-	if err := gatheringComplete(ctx, pc); err != nil {
-		return nil, nil, fmt.Errorf("gather answerer candidates: %w", err)
-	}
+	channel.record("local_description_set", answer.Type.String())
 	keep = true
-	return channel, &Signal{ProtocolVersion: offer.ProtocolVersion, SessionID: offer.SessionID, Description: *pc.LocalDescription()}, nil
+	return channel, &Signal{ProtocolVersion: offer.ProtocolVersion, SessionID: offer.SessionID, Description: answer}, nil
 }

@@ -17,5 +17,5 @@ go run ./cmd/globalping ipinfo register \
   --maxmind-asn-mmdb=GeoLite2-ASN.mmdb \
   --quic-server-address="127.0.0.1:18449" \
   --server-name="${HUB_SERVER_NAME}" \
-  --peer-ca="test/certs/ca.pem" \
+  --insecure \
   --provider-name=auto

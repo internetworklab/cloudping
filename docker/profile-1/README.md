@@ -59,9 +59,9 @@ The `.env` contains the GitHub client secret and bearer credentials. Do not comm
 ./setup.sh
 ```
 
-Setup creates an OpenSSL temporary CA and a server-only certificate when `certs/ca.pem`, `certs/peer.pem`, and `certs/peer-key.pem` are all absent. SANs are `cloudping-hub.internal`, `hub`, `localhost`, and `127.0.0.1`; EKU is `serverAuth`, not `clientAuth`. The CA private key is temporary. A partial certificate set is rejected rather than overwritten.
+Setup creates one self-signed server-only certificate when `certs/peer.pem` and `certs/peer-key.pem` are both absent. SANs are `cloudping-hub.internal`, `hub`, `localhost`, and `127.0.0.1`; EKU is `serverAuth`, not `clientAuth`. No private CA or CA private key is created. A partial certificate set is rejected rather than overwritten.
 
-This certificate secures the hub's **JWT-over-QUIC** listener. It is not mTLS: the agent presents a 30-day JWT and mounts only `ca.pem`, never the hub private key or signing secret.
+This certificate secures the hub's **JWT-over-QUIC** listener. It is not mTLS: the agent presents a 30-day JWT and uses the explicit `--insecure` local-test switch, never the hub private key or signing secret. Production deployments use the system CA store instead.
 
 Setup then runs `docker compose build hub` and uses that local image to sign separate 30-day agent and API tokens. Both are written to `.env` with mode `0600` without being printed. Existing `JWT_SECRET` is retained, so renewal does not invalidate browser sessions merely because a new agent token is issued.
 

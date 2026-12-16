@@ -51,12 +51,12 @@ The `.env` file contains powerful credentials. Do not commit it, print it, or co
 Setup performs the following without printing secrets:
 
 1. checks the `.env` and both MMDB files;
-2. creates `certs/ca.pem`, `certs/peer.pem`, and `certs/peer-key.pem` when none exist;
+2. creates only `certs/peer.pem` and `certs/peer-key.pem` as a self-signed local test certificate when none exist; no private CA is created;
 3. uses a temporary OpenSSL CA key and issues a server-only certificate for `cloudping-hub.internal`, `hub`, `localhost`, and `127.0.0.1`;
 4. runs `docker compose build hub`;
 5. uses the built local image to sign fresh 30-day agent and API tokens and atomically updates `.env` with mode `0600`.
 
-The certificate has `extendedKeyUsage=serverAuth`, not `clientAuth`. This is **server TLS plus agent JWT**, not mutual TLS. The hub mounts only `peer.pem` and `peer-key.pem`; the agent mounts only `ca.pem` and never receives the hub private key or JWT signing secret.
+The certificate has `extendedKeyUsage=serverAuth`, not `clientAuth`. This is **server TLS plus agent JWT**, not mutual TLS. The hub mounts only `peer.pem` and `peer-key.pem`; local agent/provider containers use the explicit `--insecure` test switch and never receive the hub private key or JWT signing secret. Production deployments use the system CA store and do not enable this switch.
 
 A partial certificate set is rejected rather than overwritten. Existing complete certificates are reused.
 

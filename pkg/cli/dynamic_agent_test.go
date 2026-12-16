@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -32,6 +33,7 @@ import (
 	"github.com/internetworklab/cloudping/pkg/taskclient"
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
+	quicGo "github.com/quic-go/quic-go"
 )
 
 type dynamicTestJWTValidator struct{}
@@ -119,6 +121,17 @@ func TestDynamicAgentUsesHubTaskPipelineAndOwnerIsolation(t *testing.T) {
 	provider := &source.RegistryProvider{Registry: registry}
 	executor := &agentexec.Executor{Store: store, ConnRegistry: registry}
 	tasks := taskapi.New(store, taskapi.Config{WebRTCAPI: rtcAPI, Sources: provider, Executor: executor, SignalingTimeout: 5 * time.Second})
+	control.TaskSignaling = tasks
+	certServer := httptest.NewTLSServer(http.NotFoundHandler())
+	certificate := certServer.TLS.Certificates[0]
+	certServer.Close()
+	quicListener, err := quicGo.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}, NextProtos: []string{"h3"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quicHandler := &pkghandler.QUICHandler{Control: control, Timeout: 15 * time.Second, Listener: quicListener}
+	go quicHandler.Serve()
+	defer quicListener.Close()
 	mux := http.NewServeMux()
 	mux.Handle("/ws", pkghandler.WithJWTAuth(ws, validator, nil))
 	mux.Handle("/v1/", pkghandler.WithJWTAuth(tasks, validator, nil))
@@ -161,7 +174,7 @@ func TestDynamicAgentUsesHubTaskPipelineAndOwnerIsolation(t *testing.T) {
 		ipInfoRegistry.Shutdown()
 	}()
 
-	root := &TaskCLICmd{HubURL: server.URL, TokenFromEnv: "CLOUDPING_TEST_DYNAMIC_AGENT_TOKEN", BackhaulTimeout: 5 * time.Second}
+	root := &TaskCLICmd{HubURL: server.URL, BackhaulURL: controlURL, TokenFromEnv: "CLOUDPING_TEST_DYNAMIC_AGENT_TOKEN", BackhaulTimeout: 5 * time.Second}
 	root.backhaulConfig = backhaul.Config{SettingEngine: dynamicTestSettingEngine(), SignalingTimeout: 5 * time.Second}
 	runner := &dynamicTestRunner{}
 	root.dynamicAgentFactory = func(ctx context.Context, root *TaskCLICmd) (dynamicAgentHandle, error) {
@@ -172,6 +185,8 @@ func TestDynamicAgentUsesHubTaskPipelineAndOwnerIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	client.WebRTCAPI = rtcAPI
+	client.QUICServerAddress = quicListener.Addr().String()
+	client.InsecureSkipVerify = true
 	client.SignalingTimeout = 5 * time.Second
 	otherClient, err := taskclient.New(server.URL, "other-token", nil)
 	if err != nil {
@@ -276,6 +291,23 @@ func TestDynamicAgentDerivesControlURLWithoutChangingDataPath(t *testing.T) {
 	root.BackhaulURL = "https://hub.example/not-websocket"
 	if _, err := root.controlWebSocketURL(); err == nil {
 		t.Fatal("HTTP backhaul URL was accepted as WebSocket control")
+	}
+}
+
+func TestDynamicAgentDefaultsToQUICAndKeepsWSSOverride(t *testing.T) {
+	address, err := deriveControlQUICAddress("https://ping2.sh", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if address != "ping2.sh:18448" {
+		t.Fatalf("derived QUIC address = %q", address)
+	}
+	address, err = deriveControlQUICAddress("https://ping2.sh", "quic.example:2048")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if address != "quic.example:2048" {
+		t.Fatalf("explicit QUIC address = %q", address)
 	}
 }
 

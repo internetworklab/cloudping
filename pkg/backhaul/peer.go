@@ -144,6 +144,12 @@ func newPeer(connection *datachannel.Channel, enricher EventEnricher) *Peer {
 func (peer *Peer) WaitReady(ctx context.Context) error { return peer.connection.WaitReady(ctx) }
 func (peer *Peer) Connected() bool                     { return peer.connection.Connected() }
 func (peer *Peer) Close()                              { peer.connection.Close() }
+func (peer *Peer) NextCandidate(ctx context.Context) (CandidateSignal, error) {
+	return peer.connection.NextCandidate(ctx)
+}
+func (peer *Peer) AddCandidate(signal CandidateSignal) error {
+	return peer.connection.AddCandidate(signal)
+}
 
 func (peer *Peer) handleRawMessage(raw webrtc.DataChannelMessage) {
 	message, err := decodeMessage(raw)

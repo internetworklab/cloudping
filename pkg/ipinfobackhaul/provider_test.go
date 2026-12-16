@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/internetworklab/cloudping/pkg/datachannel"
 	"github.com/internetworklab/cloudping/pkg/ipinfo"
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
@@ -62,6 +63,12 @@ func connectTestProvider(ctx context.Context, hub *Hub, config Config, handler L
 		peer.Close()
 		return nil, nil, nil, nil, err
 	}
+	go func() {
+		_ = datachannel.ForwardCandidates(ctx, provider, peer.AddCandidate)
+	}()
+	go func() {
+		_ = datachannel.ForwardCandidates(ctx, peer, provider.AddCandidate)
+	}()
 	if err := provider.WaitReady(ctx); err != nil {
 		provider.Close()
 		peer.Close()

@@ -25,8 +25,8 @@ type IPInfoRegisterCmd struct {
 	HubURL            string        `name:"hub-url" env:"CLOUDPING_HUB_URL" help:"Hub HTTP(S) root URL used for control derivation"`
 	ServerAddress     string        `help:"Explicit WebSocket endpoint of the hub"`
 	QUICServerAddress string        `help:"Explicit QUIC endpoint of the hub"`
-	PeerCA            []string      `name:"peer-ca" help:"Custom CA used to verify the hub; repeat as needed"`
 	ServerName        string        `help:"TLS server name used to verify the hub certificate"`
+	Insecure          bool          `name:"insecure" help:"Skip TLS certificate verification for control connections (testing only)"`
 	TickInterval      time.Duration `name:"tick-interval" default:"5s" help:"Control heartbeat interval"`
 	SignalingTimeout  time.Duration `name:"signaling-timeout" default:"15s" help:"WebRTC signaling and DataChannel open timeout"`
 
@@ -200,10 +200,6 @@ func (cmd *IPInfoRegisterCmd) Run() error {
 		if err != nil {
 			return err
 		}
-		customCAs, err := pkgutils.NewCustomCAPool(cmd.PeerCA)
-		if err != nil {
-			return fmt.Errorf("load provider control CA: %w", err)
-		}
 		controlURL := cmd.ServerAddress
 		if cmd.QUICServerAddress == "" {
 			controlURL, err = deriveControlWebSocketURL(cmd.HubURL, cmd.ServerAddress)
@@ -219,7 +215,7 @@ func (cmd *IPInfoRegisterCmd) Run() error {
 		registration := &nodereg.NodeRegistrationAgent{
 			ServerAddress: controlURL, QUICServerAddress: cmd.QUICServerAddress, NodeName: cmd.NodeName,
 			ProviderName: cmd.ProviderName, IPInfoHandler: service, IPInfoConfig: rtcConfig,
-			ServerName: cmd.ServerName, CustomCertPool: customCAs, Token: &token,
+			ServerName: cmd.ServerName, InsecureSkipVerify: cmd.Insecure, Token: &token,
 			ClientCert: cmd.ClientCert, ClientCertKey: cmd.ClientCertKey, TickInterval: cmd.TickInterval,
 		}
 		registration, err = ipinfoprovider.New(registration)

@@ -32,6 +32,7 @@ const (
 var ErrBackpressure = datachannel.ErrBackpressure
 
 type Signal = datachannel.Signal
+type CandidateSignal = datachannel.CandidateSignal
 type SignalError = datachannel.SignalError
 
 type MessageError struct {

@@ -110,7 +110,7 @@ The agent needs raw-socket privileges for ICMP/TCP probing. On platforms that re
 
 ### 1. Prepare MMDB files, throwaway TLS material, and tokens
 
-Download **GeoLite2-City.mmdb** and **GeoLite2-ASN.mmdb** from the [official MaxMind GeoLite2 page](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/) (account/license terms apply). Put both in `.debug/mmdb/`. The following commands create a private CA, a server-auth-only certificate, a random signing secret, and separate 24-hour agent/API tokens:
+Download **GeoLite2-City.mmdb** and **GeoLite2-ASN.mmdb** from the [official MaxMind GeoLite2 page](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/) (account/license terms apply). Put both in `.debug/mmdb/`. The following commands create one self-signed server certificate, a random signing secret, and separate 24-hour agent/API tokens. No private CA is created; local clients use the explicit `--insecure` test switch. Production clients load the system CA store instead:
 
 ```shell
 umask 077
@@ -121,33 +121,14 @@ mkdir -p "$DEBUG_DIR/certs" "$DEBUG_DIR/mmdb"
 ls "$DEBUG_DIR/mmdb/GeoLite2-City.mmdb" "$DEBUG_DIR/mmdb/GeoLite2-ASN.mmdb"
 
 openssl rand -hex 32 > "$DEBUG_DIR/jwt-secret"
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
-  -out "$DEBUG_DIR/certs/ca-key.pem"
-openssl req -x509 -new -sha256 -days 30 \
-  -key "$DEBUG_DIR/certs/ca-key.pem" \
-  -subj '/CN=cloudping-debug-ca' \
-  -addext 'basicConstraints=critical,CA:TRUE' \
-  -addext 'keyUsage=critical,keyCertSign,cRLSign' \
-  -out "$DEBUG_DIR/certs/ca.pem"
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
-  -out "$DEBUG_DIR/certs/peer-key.pem"
-openssl req -new -sha256 \
-  -key "$DEBUG_DIR/certs/peer-key.pem" \
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 30 \
+  -keyout "$DEBUG_DIR/certs/peer-key.pem" \
+  -out "$DEBUG_DIR/certs/peer.pem" \
   -subj '/CN=cloudping-hub.internal' \
-  -out "$DEBUG_DIR/certs/peer.csr"
-cat > "$DEBUG_DIR/certs/peer-ext.cnf" <<'EOF'
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,keyEncipherment
-extendedKeyUsage=serverAuth
-subjectAltName=DNS:cloudping-hub.internal,DNS:localhost,IP:127.0.0.1
-EOF
-openssl x509 -req -sha256 -days 30 \
-  -in "$DEBUG_DIR/certs/peer.csr" \
-  -CA "$DEBUG_DIR/certs/ca.pem" \
-  -CAkey "$DEBUG_DIR/certs/ca-key.pem" \
-  -CAcreateserial \
-  -extfile "$DEBUG_DIR/certs/peer-ext.cnf" \
-  -out "$DEBUG_DIR/certs/peer.pem"
+  -addext 'basicConstraints=critical,CA:FALSE' \
+  -addext 'keyUsage=critical,digitalSignature,keyEncipherment' \
+  -addext 'extendedKeyUsage=serverAuth' \
+  -addext 'subjectAltName=DNS:cloudping-hub.internal,DNS:localhost,IP:127.0.0.1'
 
 JWT_SECRET="$(cat "$DEBUG_DIR/jwt-secret")" ./bin/globalping jwt sign \
   --subject=agent:demo-agent-1 --jwt-valid-ttl=24h \
@@ -190,7 +171,7 @@ export DEBUG_DIR="$PWD/.debug"
 JWT_TOKEN="$(cat "$DEBUG_DIR/agent.jwt")" ./bin/globalping ipinfo register \
   --quic-server-address=127.0.0.1:18448 \
   --server-name=cloudping-hub.internal \
-  --peer-ca="$DEBUG_DIR/certs/ca.pem" \
+  --insecure \
   --provider-name=auto \
   --maxmind-city-mmdb="$DEBUG_DIR/mmdb/GeoLite2-City.mmdb" \
   --maxmind-asn-mmdb="$DEBUG_DIR/mmdb/GeoLite2-ASN.mmdb" \
@@ -212,7 +193,7 @@ export DEBUG_DIR="$PWD/.debug"
 JWT_TOKEN="$(cat "$DEBUG_DIR/agent.jwt")" ./bin/globalping agent \
   --quic-server-address=127.0.0.1:18448 \
   --server-name=cloudping-hub.internal \
-  --peer-ca="$DEBUG_DIR/certs/ca.pem" \
+  --insecure \
   --node-name=demo-agent-1 \
   --country-code=US --city-name=Debug --asn=AS65001 --isp=Debug
 ```

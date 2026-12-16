@@ -2,8 +2,8 @@ package e2e
 
 import (
 	"bufio"
-	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -11,11 +11,18 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"github.com/internetworklab/cloudping/pkg/agentexec"
+	"github.com/internetworklab/cloudping/pkg/backhaul"
+	"github.com/internetworklab/cloudping/pkg/datachannel"
+	pkghandler "github.com/internetworklab/cloudping/pkg/handler"
 	"github.com/internetworklab/cloudping/pkg/nodereg"
+	"github.com/internetworklab/cloudping/pkg/safemap"
 	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
 	"github.com/internetworklab/cloudping/pkg/taskapi"
@@ -24,14 +31,30 @@ import (
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
+	quicGo "github.com/quic-go/quic-go"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
+type testControlJWTValidator struct{}
+
+func (testControlJWTValidator) ParseToken(_ context.Context, token string) (*jwt.RegisteredClaims, any, error) {
+	if token != "test-token" {
+		return nil, nil, fmt.Errorf("invalid test token")
+	}
+	return &jwt.RegisteredClaims{Subject: "owner"}, nil, nil
+}
+
+func (validator testControlJWTValidator) ValidateToken(ctx context.Context, token string) (bool, string, error) {
+	_, _, err := validator.ParseToken(ctx, token)
+	return err == nil, "", err
+}
+
 type testEnvironment struct {
-	store  *taskmongo.Store
-	hub    *taskapi.Hub
-	server *httptest.Server
+	store       *taskmongo.Store
+	hub         *taskapi.Hub
+	server      *httptest.Server
+	quicAddress string
 }
 
 func loopbackWebRTCAPI() *webrtc.API {
@@ -97,7 +120,28 @@ func newTestEnvironmentWithOptions(t *testing.T, environmentOptions testEnvironm
 		hub.ServeHTTP(w, r)
 	}))
 	environment := &testEnvironment{store: store, hub: hub, server: server}
+	certServer := httptest.NewTLSServer(http.NotFoundHandler())
+	certificate := certServer.TLS.Certificates[0]
+	certServer.Close()
+	controlRegistry := environmentOptions.agentRegistry
+	if controlRegistry == nil {
+		controlRegistry = nodereg.NewConnRegistry(safemap.NewSafeMap())
+	}
+	control := &nodereg.ControlServer{
+		Registry:          controlRegistry,
+		Backhaul:          backhaul.NewHub(backhaul.Config{SettingEngine: filteredWebRTCSettingEngine(nil)}),
+		TaskSignaling:     hub,
+		ShouldValidateJWT: true, JWTValidator: testControlJWTValidator{},
+	}
+	quicListener, err := quicGo.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}, NextProtos: []string{"h3"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	environment.quicAddress = quicListener.Addr().String()
+	quicHandler := &pkghandler.QUICHandler{Control: control, Timeout: 15 * time.Second, Listener: quicListener}
+	go quicHandler.Serve()
 	t.Cleanup(func() {
+		_ = quicListener.Close()
 		hub.Close()
 		server.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -166,6 +210,7 @@ type mockUA struct {
 	messages chan task.StreamMessage
 	errs     chan error
 	opened   chan struct{}
+	cancel   context.CancelFunc
 }
 
 func connectMockUA(t *testing.T, environment *testEnvironment, taskID string, after int64) *mockUA {
@@ -178,22 +223,57 @@ func connectMockUAWithConfiguration(t *testing.T, environment *testEnvironment, 
 	return connectMockUAWithAPI(t, environment, taskID, after, loopbackWebRTCAPI(), configuration)
 }
 
+type mockSignaling struct {
+	connection *quicGo.Conn
+	stream     *quicGo.Stream
+	decoder    *json.Decoder
+	writeMu    sync.Mutex
+}
+
+func dialMockSignaling(ctx context.Context, environment *testEnvironment, taskID string) (*mockSignaling, error) {
+	tlsConfig := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}
+	connection, err := quicGo.DialAddr(ctx, environment.quicAddress, tlsConfig, nil)
+	if err != nil {
+		return nil, err
+	}
+	stream, err := connection.OpenStreamSync(ctx)
+	if err != nil {
+		_ = connection.CloseWithError(quicGo.ApplicationErrorCode(quicGo.NoError), "open signaling stream failed")
+		return nil, err
+	}
+	return &mockSignaling{connection: connection, stream: stream, decoder: json.NewDecoder(stream)}, nil
+}
+
+func (s *mockSignaling) write(value any) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return json.NewEncoder(s.stream).Encode(value)
+}
+
+func (s *mockSignaling) read(destination any) error {
+	return s.decoder.Decode(destination)
+}
+
+func (s *mockSignaling) close() {
+	_ = s.stream.Close()
+	_ = s.connection.CloseWithError(quicGo.ApplicationErrorCode(quicGo.NoError), "signaling complete")
+}
+
 func connectMockUAWithAPI(t *testing.T, environment *testEnvironment, taskID string, after int64, api *webrtc.API, configuration webrtc.Configuration) *mockUA {
 	t.Helper()
 	pc, err := api.NewPeerConnection(configuration)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pc.OnICECandidate(func(candidate *webrtc.ICECandidate) {
-		if candidate != nil {
-			t.Logf("UA candidate: type=%s address=%s port=%d", candidate.Typ, candidate.Address, candidate.Port)
-		}
-	})
 	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 		t.Logf("UA ICE state: %s", state)
 	})
-	ua := &mockUA{pc: pc, messages: make(chan task.StreamMessage, 64), errs: make(chan error, 1), opened: make(chan struct{})}
-	t.Cleanup(func() { _ = pc.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	ua := &mockUA{pc: pc, messages: make(chan task.StreamMessage, 64), errs: make(chan error, 1), opened: make(chan struct{}), cancel: cancel}
+	t.Cleanup(func() { cancel(); _ = pc.Close() })
+	sessionID := uuid.NewString()
+	candidates := datachannel.NewCandidateQueue(pc, task.SchemaVersion, sessionID)
+	t.Cleanup(candidates.Close)
 	channel, err := pc.CreateDataChannel(task.DataChannelLabel, nil)
 	if err != nil {
 		pc.Close()
@@ -214,53 +294,82 @@ func connectMockUAWithAPI(t *testing.T, environment *testEnvironment, taskID str
 	if err != nil {
 		t.Fatal(err)
 	}
-	gathered := webrtc.GatheringCompletePromise(pc)
 	if err := pc.SetLocalDescription(offer); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-gathered:
-	case <-time.After(10 * time.Second):
-		t.Fatal("mock UA ICE gathering timed out")
-	}
-	body, _ := json.Marshal(map[string]any{"offer": *pc.LocalDescription(), "after_stream_seq": after})
-	request, _ := http.NewRequest(http.MethodPost, environment.server.URL+"/v1/tasks/"+taskID+"/rtc-sessions", bytes.NewReader(body))
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("X-Test-Subject", "owner")
-	response, err := http.DefaultClient.Do(request)
+	signaling, err := dialMockSignaling(ctx, environment, taskID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusCreated {
-		var problem map[string]any
-		_ = json.NewDecoder(response.Body).Decode(&problem)
-		t.Fatalf("RTC session = %d: %v", response.StatusCode, problem)
-	}
-	if response.Header.Get("Cache-Control") != "no-store" {
-		t.Fatal("SDP answer is cacheable")
-	}
-	var answer struct {
-		SessionID string                    `json:"rtc_session_id"`
-		Answer    webrtc.SessionDescription `json:"answer"`
-	}
-	if err := json.NewDecoder(response.Body).Decode(&answer); err != nil {
+	t.Cleanup(signaling.close)
+	token := "test-token"
+	if err := signaling.write(nodereg.MessagePayload{TaskOffer: &datachannel.SubscriptionOffer{TaskID: taskID, AfterStreamSeq: after, Token: &token, SessionID: sessionID, Description: offer}}); err != nil {
 		t.Fatal(err)
 	}
-	if answer.SessionID == "" || answer.Answer.Type != webrtc.SDPTypeAnswer {
+	var answer nodereg.MessagePayload
+	if err := signaling.read(&answer); err != nil {
+		t.Fatal(err)
+	}
+	if answer.TaskError != nil {
+		t.Fatalf("RTC session rejected: %s", answer.TaskError.Code)
+	}
+	if answer.TaskAnswer == nil || answer.TaskAnswer.ProtocolVersion != task.SchemaVersion || answer.TaskAnswer.SessionID != sessionID || answer.TaskAnswer.Description.Type != webrtc.SDPTypeAnswer {
 		t.Fatalf("invalid answer: %+v", answer)
 	}
-	for _, line := range strings.Split(answer.Answer.SDP, "\n") {
-		if strings.HasPrefix(line, "a=candidate:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 8 {
-				t.Logf("hub answer candidate: address=%s port=%s type=%s", fields[4], fields[5], fields[7])
+	if err := pc.SetRemoteDescription(answer.TaskAnswer.Description); err != nil {
+		t.Fatal(err)
+	}
+	reportSignalError := func(err error) {
+		if err != nil && ctx.Err() == nil {
+			select {
+			case ua.errs <- err:
+			default:
 			}
 		}
 	}
-	if err := pc.SetRemoteDescription(answer.Answer); err != nil {
-		t.Fatal(err)
-	}
+	localDone := make(chan error, 1)
+	go func() {
+		err := datachannel.ForwardCandidates(ctx, candidates, func(signal datachannel.CandidateSignal) error {
+			return signaling.write(nodereg.MessagePayload{TaskCandidate: &signal})
+		})
+		localDone <- err
+		if err != nil {
+			reportSignalError(err)
+			signaling.close()
+		}
+	}()
+	remoteDone := make(chan error, 1)
+	go func() {
+		for {
+			var payload nodereg.MessagePayload
+			if err := signaling.read(&payload); err != nil {
+				remoteDone <- err
+				reportSignalError(err)
+				return
+			}
+			if payload.TaskCandidate == nil {
+				remoteDone <- fmt.Errorf("received a non-candidate Task signaling message")
+				reportSignalError(fmt.Errorf("received a non-candidate Task signaling message"))
+				signaling.close()
+				return
+			}
+			if err := datachannel.AddRemoteCandidate(pc, *payload.TaskCandidate, task.SchemaVersion, sessionID); err != nil {
+				remoteDone <- err
+				reportSignalError(err)
+				signaling.close()
+				return
+			}
+			if payload.TaskCandidate.EndOfCandidates {
+				remoteDone <- nil
+				return
+			}
+		}
+	}()
+	go func() {
+		<-localDone
+		<-remoteDone
+		signaling.close()
+	}()
 	select {
 	case <-ua.opened:
 	case err := <-ua.errs:
@@ -295,7 +404,10 @@ func (ua *mockUA) send(t *testing.T, message task.StreamMessage) {
 	}
 }
 
-func (ua *mockUA) close() { _ = ua.pc.Close() }
+func (ua *mockUA) close() {
+	ua.cancel()
+	_ = ua.pc.Close()
+}
 
 func expectEvent(t *testing.T, ua *mockUA, sequence int64) task.TaskEvent {
 	t.Helper()
@@ -386,17 +498,26 @@ func TestInvalidAckClosesOnlySubscription(t *testing.T) {
 func TestMalformedOfferDoesNotMutateTask(t *testing.T) {
 	environment := newTestEnvironment(t)
 	created := createTask(t, environment)
-	body := `{"offer":{"type":"offer","sdp":"not an SDP offer"},"after_stream_seq":0}`
-	request, _ := http.NewRequest(http.MethodPost, environment.server.URL+"/v1/tasks/"+created.TaskID+"/rtc-sessions", strings.NewReader(body))
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("X-Test-Subject", "owner")
-	response, err := http.DefaultClient.Do(request)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	signaling, err := dialMockSignaling(ctx, environment, created.TaskID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	response.Body.Close()
-	if response.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("malformed offer = %d", response.StatusCode)
+	defer signaling.close()
+	token := "test-token"
+	if err := signaling.write(nodereg.MessagePayload{TaskOffer: &datachannel.SubscriptionOffer{
+		TaskID: created.TaskID, AfterStreamSeq: 0, Token: &token, SessionID: uuid.NewString(),
+		Description: webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: "not an SDP offer"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var rejection nodereg.MessagePayload
+	if err := signaling.read(&rejection); err != nil {
+		t.Fatal(err)
+	}
+	if rejection.TaskError == nil || rejection.TaskError.Code != "invalid_offer" {
+		t.Fatalf("malformed offer rejection = %+v", rejection)
 	}
 	stored, err := environment.store.GetTaskForIngestion(context.Background(), created.TaskID)
 	if err != nil || stored.LastEventSeq != 0 || stored.DeletionState != task.DeletionActive {

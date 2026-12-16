@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -69,6 +71,44 @@ func TestKongPingDefaultsToContinuousAndAcceptsDebug(t *testing.T) {
 	}
 	if !root.Debug || root.Ping.Count != 0 {
 		t.Fatalf("debug=%v count=%d, want true and 0", root.Debug, root.Ping.Count)
+	}
+}
+
+func TestInsecureAllowsSelfSignedHubAndParsesFlag(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/sources" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer server.Close()
+	secureClient, err := (&TaskCLICmd{HubURL: server.URL}).newClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secureClient.Sources(context.Background()); err == nil {
+		t.Fatal("system CA verification unexpectedly trusted a self-signed hub")
+	}
+	insecureRoot := &TaskCLICmd{HubURL: server.URL, Insecure: true}
+	insecureClient, err := insecureRoot.newClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := insecureClient.Sources(context.Background()); err != nil {
+		t.Fatalf("explicit insecure test mode failed: %v", err)
+	}
+	var parsed TaskCLICmd
+	parser, err := kong.New(&parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parser.Parse([]string{"ping", "--insecure", "192.0.2.1"}); err != nil {
+		t.Fatal(err)
+	}
+	if !parsed.Insecure {
+		t.Fatal("--insecure was not parsed")
 	}
 }
 

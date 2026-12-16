@@ -13,7 +13,7 @@
 
 agent／CLI 位于 NAT 后是默认场景。任何实现都不得要求 agent 暴露公共 HTTP／HTTPS 探测端点，也不得在控制面 QUIC 连接上反向启动 HTTP 服务。WebRTC 的候选收集与连通性检查由 ICE 完成；Hub 通过固定公网 UDPMux host candidate 接收检查并学习客户端 prflx 地址，客户端不需要 STUN／TURN 配置。
 
-本次不要求 hub 与 agent 向后兼容，二者必须成对升级。CLI／Web 的 Task 事件订阅是另一条通道：它继续使用现有 REST SDP 和 `cloudping.task-events.v1`，不与 backhaul 共用 DataChannel label、消息或生命周期。
+本次不要求 hub 与 agent 向后兼容，二者必须成对升级。CLI／Web 的 Task 事件订阅是另一条通道：它使用独立 QUIC 协商 SDP 与 Trickle ICE candidate，再由 `cloudping.task-events.v1` DataChannel 承载业务事件，不与 backhaul 共用 DataChannel label、消息或生命周期。
 
 首版保留现有 `pinger.PingEvent` 作为探测业务 payload，但改为“一条 DataChannel message 携带一个完整 JSON value”。NDJSON 换行分帧不再是 hub-agent 数据面协议。旧公网 `/ping` 仍可输出 NDJSON，但 hub 内部也必须通过新 backhaul 获取结果。
 
@@ -52,14 +52,14 @@ agent DataChannel  ⇄ probe messages  ⇄ hub DataChannel
 ## 4. SDP 与 DataChannel 建立
 
 1. agent 建立 WSS/QUIC 控制连接，发送 register 与 attributes。
-2. agent 创建 PeerConnection 和 DataChannel，等待本端 ICE gathering 完成。
-3. agent 在控制面发送 `backhaul_offer`。
-4. hub 校验注册状态与协议版本，设置 remote offer，创建 answer 并等待自身 gathering 完成。
-5. hub 在同一控制连接返回 `backhaul_answer`。
-6. agent 设置 remote answer；双方等待 DataChannel `OnOpen`。
+2. agent 创建 PeerConnection 和 DataChannel，设置本端 offer 后立即生成初始 SDP，不等待 ICE gathering 完成。
+3. agent 在控制面发送 `backhaul_offer`，随后通过 `backhaul_candidate` 增量发送 candidate 和 end-of-candidates。
+4. hub 校验注册状态与协议版本，设置 remote offer，创建并设置 answer 后立即返回初始 SDP。
+5. hub 在同一控制连接返回 `backhaul_answer`，随后通过 `backhaul_candidate` 增量发送 candidate 和 end-of-candidates；早到 candidate 在远端 SDP 设置前有序缓存。
+6. agent 设置 remote answer；双方在 candidate 到达时立即执行 ICE 检查，不等待完整 gathering，随后等待 DataChannel `OnOpen`。
 7. 只有 DataChannel 已打开的 source 才是可调度 source。控制面心跳本身不代表数据面可用。
 
-首版使用 non-trickle SDP，一个控制连接最多一个活跃 backhaul session。新 offer 替代旧 session 时先关闭旧 PeerConnection。首版不做 ICE restart；失败后由 agent 重建控制会话和 PeerConnection。
+当前只使用 Trickle ICE，一个控制连接最多一个活跃 backhaul session。新 offer 替代旧 session 时先关闭旧 PeerConnection。不做 ICE restart；失败后由 agent 重建控制会话和 PeerConnection。控制面 TLS 只使用系统 CA store；本地自签名测试必须显式使用 `--insecure`，不加载私有 CA。
 
 固定参数：
 
@@ -99,7 +99,9 @@ client/agent 使用空 ICE 配置。Hub 在固定 UDP 端口运行 Universal UDP
 }
 ```
 
-信令错误使用 `backhaul_error`，包含 `protocol_version`、`session_id` 和脱敏的 `code/message`。answer 的 session ID 必须匹配当前 offer；迟到或不匹配的 answer 不得作用于新 session。
+初始 SDP 之后，双向使用 `backhaul_candidate`：`protocol_version`、`session_id`、`candidate`（Pion `ICECandidateInit`）以及可选 `end_of_candidates`。candidate 逐条有序发送，gathering 完成也显式通知；不以候选地址、SDP 或 ICE 临时凭据写日志。
+
+信令错误使用 `backhaul_error`，包含 `protocol_version`、`session_id` 和脱敏的 `code/message`。answer 的 session ID 必须匹配当前 offer；迟到或不匹配的 answer/candidate 不得作用于新 session。
 
 注册能力新增 `BackhaulProtocol=1.0`。原 `SupportQUICTunnel` 和 `HttpEndpoint` 不再具有数据面含义并删除。
 
@@ -176,7 +178,7 @@ globalping cli ping --source=agent-a 192.0.2.1
 
 globalping cli ping 192.0.2.1
   → 创建 cli-<uuid> 临时 agent
-  → 主动连接 hub WSS（默认）或显式配置的 QUIC
+  → 默认从 Hub 主机名派生 QUIC :18448，或显式配置 WSS
   → 完成 register + SDP + DataChannel OnOpen
   → 以该临时 source 创建 Task
   → 本地执行探测，hub 持久化事件
@@ -187,7 +189,7 @@ CLI 不在缺省 source 时自动选择“唯一现有 agent”，也不在本�
 
 ### 8.2 配置与生命周期
 
-默认 WSS URL 从 `--hub-url` 派生：`http→ws`、`https→wss`，在现有 base path 后追加 `/ws`。可用 `--backhaul-url` 覆盖，也可配置独立 QUIC 地址、TLS server name 和 CA。JWT 默认复用 `--token-from-env`，不打印或写入 Task。
+默认从 `--hub-url` 的主机名派生 QUIC `18448`，减少控制握手 RTT；可用 `--backhaul-quic-address` 覆盖。显式设置 `--backhaul-url` 时才使用 WSS，URL 按 `http→ws`、`https→wss` 转换并追加 `/ws`。TLS 统一使用系统 CA store，`--insecure` 仅用于本地测试。JWT 默认复用 `--token-from-env`，不打印或写入 Task。
 
 临时 agent 的生命周期覆盖 Task 创建和订阅观看。CLI 正常完成或收到信号后关闭控制连接和 PeerConnection，hub 随即注销 source。它是有意短生命的 vantage point，不承诺 CLI 退出后仍继续执行。
 
@@ -213,7 +215,7 @@ hub/agent 成对升级，因此不保留旧 `/simpleping`、HTTP endpoint fallba
 - 控制面注册、能力和 echo 的基本语义；
 - QUIC JWT 与 mTLS 两种认证边界。
 
-这次不实现 Task lease/failover、跨 hub backhaul 迁移、DataChannel exactly-once、Trickle ICE 或 ICE restart。request ID 只关联一次调用，不被冒充为持久化 `agent_event_id`。
+这次不实现 Task lease/failover、跨 hub backhaul 迁移、DataChannel exactly-once 或 ICE restart。Trickle ICE 是唯一协商方式，不保留 non-trickle 分支。request ID 只关联一次调用，不被冒充为持久化 `agent_event_id`。
 
 ## 10. 验证矩阵
 

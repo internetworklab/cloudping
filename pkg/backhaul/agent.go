@@ -54,6 +54,14 @@ func (agent *Agent) AcceptAnswer(answer Signal) error {
 	return agent.connection.AcceptAnswer(answer)
 }
 
+func (agent *Agent) NextCandidate(ctx context.Context) (CandidateSignal, error) {
+	return agent.connection.NextCandidate(ctx)
+}
+
+func (agent *Agent) AddCandidate(signal CandidateSignal) error {
+	return agent.connection.AddCandidate(signal)
+}
+
 func (agent *Agent) handleRawMessage(raw webrtc.DataChannelMessage) {
 	message, err := decodeMessage(raw)
 	if err != nil {

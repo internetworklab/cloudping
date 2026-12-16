@@ -3,6 +3,7 @@ package handler
 import (
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,7 +28,12 @@ func (handler *WebsocketHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	remoteKey := uuid.NewString()
-	handler.control.OpenConnection(remoteKey)
+	var writeMu sync.Mutex
+	handler.control.OpenConnection(remoteKey, func(payload *pkgnodereg.MessagePayload) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return connection.WriteJSON(payload)
+	})
 	defer func() {
 		_ = connection.Close()
 		handler.control.CloseConnection(remoteKey)
@@ -49,7 +55,7 @@ func (handler *WebsocketHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		if response != nil {
-			if err := connection.WriteJSON(response); err != nil {
+			if err := handler.control.Send(remoteKey, response); err != nil {
 				return
 			}
 		}

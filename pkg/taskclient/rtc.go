@@ -3,23 +3,15 @@ package taskclient
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/internetworklab/cloudping/pkg/datachannel"
+	"github.com/internetworklab/cloudping/pkg/nodereg"
 	"github.com/internetworklab/cloudping/pkg/task"
 	"github.com/pion/webrtc/v4"
 )
-
-type rtcSessionRequest struct {
-	Offer          webrtc.SessionDescription `json:"offer"`
-	AfterStreamSeq int64                     `json:"after_stream_seq"`
-}
-
-type rtcSessionResponse struct {
-	SessionID string                    `json:"rtc_session_id"`
-	Answer    webrtc.SessionDescription `json:"answer"`
-}
 
 func notifyRTCError(errs chan<- error, err error) {
 	select {
@@ -29,6 +21,12 @@ func notifyRTCError(errs chan<- error, err error) {
 }
 
 func (c *Client) subscribeWebRTC(ctx context.Context, taskID string, consumer *streamConsumer, onReady func()) error {
+	started := time.Now()
+	record := func(stage, state string) {
+		if c.TimingObserver != nil {
+			c.TimingObserver(datachannel.TimingEvent{SessionID: taskID, Role: "task-client", Stage: stage, State: state, At: time.Now(), Elapsed: time.Since(started)})
+		}
+	}
 	signalingTimeout := c.SignalingTimeout
 	if signalingTimeout <= 0 {
 		signalingTimeout = 15 * time.Second
@@ -46,6 +44,9 @@ func (c *Client) subscribeWebRTC(ctx context.Context, taskID string, consumer *s
 		return fmt.Errorf("create WebRTC peer: %w", err)
 	}
 	defer peer.Close()
+	sessionID := uuid.NewString()
+	candidates := datachannel.NewCandidateQueue(peer, task.SchemaVersion, sessionID)
+	defer candidates.Close()
 	channel, err := peer.CreateDataChannel(task.DataChannelLabel, nil)
 	if err != nil {
 		return fmt.Errorf("create task DataChannel: %w", err)
@@ -55,7 +56,10 @@ func (c *Client) subscribeWebRTC(ctx context.Context, taskID string, consumer *s
 	opened := make(chan struct{})
 	closed := make(chan struct{})
 	var openOnce, closeOnce sync.Once
-	channel.OnOpen(func() { openOnce.Do(func() { close(opened) }) })
+	channel.OnOpen(func() {
+		record("datachannel_open", "")
+		openOnce.Do(func() { close(opened) })
+	})
 	channel.OnMessage(func(raw webrtc.DataChannelMessage) {
 		message, err := task.DecodeStreamMessage(raw.Data)
 		if err != nil {
@@ -66,6 +70,9 @@ func (c *Client) subscribeWebRTC(ctx context.Context, taskID string, consumer *s
 	})
 	channel.OnError(func(err error) { notifyRTCError(errs, fmt.Errorf("DataChannel error: %w", err)) })
 	channel.OnClose(func() { closeOnce.Do(func() { close(closed) }) })
+	peer.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
+		record("ice_state", state.String())
+	})
 	peer.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		if state == webrtc.PeerConnectionStateFailed {
 			notifyRTCError(errs, fmt.Errorf("WebRTC connection failed"))
@@ -78,26 +85,81 @@ func (c *Client) subscribeWebRTC(ctx context.Context, taskID string, consumer *s
 	if err != nil {
 		return fmt.Errorf("create WebRTC offer: %w", err)
 	}
-	gathered := webrtc.GatheringCompletePromise(peer)
 	if err := peer.SetLocalDescription(offer); err != nil {
 		return fmt.Errorf("set local WebRTC offer: %w", err)
 	}
-	select {
-	case <-gathered:
-	case <-signalingCtx.Done():
-		return fmt.Errorf("gather WebRTC candidates: %w", signalingCtx.Err())
-	}
-	var answer rtcSessionResponse
-	_, err = c.doJSON(signalingCtx, http.MethodPost, "/v1/tasks/"+taskID+"/rtc-sessions", rtcSessionRequest{Offer: *peer.LocalDescription(), AfterStreamSeq: consumer.next - 1}, &answer, nil)
+	signaling, err := c.dialRTCSignaling(signalingCtx)
 	if err != nil {
 		return fmt.Errorf("exchange WebRTC offer: %w", err)
 	}
-	if answer.SessionID == "" || answer.Answer.Type != webrtc.SDPTypeAnswer {
-		return fmt.Errorf("hub returned an invalid WebRTC answer")
+	record("control_connected", "quic")
+	defer signaling.Close()
+	go func() {
+		<-signalingCtx.Done()
+		_ = signaling.Close()
+	}()
+	if err := signaling.write(nodereg.MessagePayload{TaskOffer: &datachannel.SubscriptionOffer{TaskID: taskID, AfterStreamSeq: consumer.next - 1, Token: &c.token, SessionID: sessionID, Description: offer}}); err != nil {
+		return fmt.Errorf("send WebRTC offer: %w", err)
 	}
-	if err := peer.SetRemoteDescription(answer.Answer); err != nil {
+	var answer nodereg.MessagePayload
+	if err := signaling.read(&answer); err != nil {
+		return fmt.Errorf("read WebRTC answer: %w", err)
+	}
+	record("answer_received", "")
+	if answer.TaskError != nil {
+		return fmt.Errorf("hub rejected RTC session: %s", answer.TaskError.Code)
+	}
+	if answer.TaskAnswer == nil || answer.TaskAnswer.ProtocolVersion != task.SchemaVersion || answer.TaskAnswer.SessionID != sessionID || answer.TaskAnswer.Description.Type != webrtc.SDPTypeAnswer {
+		return fmt.Errorf("hub returned an invalid or stale WebRTC answer")
+	}
+	if err := peer.SetRemoteDescription(answer.TaskAnswer.Description); err != nil {
 		return fmt.Errorf("set remote WebRTC answer: %w", err)
 	}
+	localDone := make(chan error, 1)
+	go func() {
+		err := datachannel.ForwardCandidates(signalingCtx, candidates, func(signal datachannel.CandidateSignal) error {
+			return signaling.write(nodereg.MessagePayload{TaskCandidate: &signal})
+		})
+		localDone <- err
+		if err != nil && signalingCtx.Err() == nil {
+			notifyRTCError(errs, fmt.Errorf("send trickle ICE candidates: %w", err))
+			_ = signaling.Close()
+		}
+	}()
+	remoteDone := make(chan error, 1)
+	go func() {
+		for {
+			var payload nodereg.MessagePayload
+			if err := signaling.read(&payload); err != nil {
+				remoteDone <- err
+				if signalingCtx.Err() == nil {
+					notifyRTCError(errs, fmt.Errorf("receive trickle ICE candidates: %w", err))
+				}
+				return
+			}
+			if payload.TaskCandidate == nil {
+				remoteDone <- fmt.Errorf("received a non-candidate Task signaling message")
+				notifyRTCError(errs, fmt.Errorf("received a non-candidate Task signaling message"))
+				_ = signaling.Close()
+				return
+			}
+			if err := datachannel.AddRemoteCandidate(peer, *payload.TaskCandidate, task.SchemaVersion, sessionID); err != nil {
+				remoteDone <- err
+				notifyRTCError(errs, err)
+				_ = signaling.Close()
+				return
+			}
+			if payload.TaskCandidate.EndOfCandidates {
+				remoteDone <- nil
+				return
+			}
+		}
+	}()
+	go func() {
+		<-localDone
+		<-remoteDone
+		_ = signaling.Close()
+	}()
 	select {
 	case <-opened:
 	case err := <-errs:

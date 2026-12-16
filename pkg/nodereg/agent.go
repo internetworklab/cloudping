@@ -3,7 +3,6 @@ package nodereg
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -19,6 +18,7 @@ import (
 	"github.com/internetworklab/cloudping/pkg/datachannel"
 	"github.com/internetworklab/cloudping/pkg/ipinfobackhaul"
 	pkgsafemap "github.com/internetworklab/cloudping/pkg/safemap"
+	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 	quicGo "github.com/quic-go/quic-go"
 )
 
@@ -49,40 +49,44 @@ type controlDataPlane interface {
 	Done() <-chan struct{}
 	Close()
 	AcceptAnswer(answer datachannel.Signal) error
+	NextCandidate(ctx context.Context) (datachannel.CandidateSignal, error)
+	AddCandidate(signal datachannel.CandidateSignal) error
 }
 
 // NodeRegistrationAgent owns an outbound control connection. It never starts
 // an HTTP server; business probes or IPInfo queries use a WebRTC data plane.
 type NodeRegistrationAgent struct {
-	ClientCert        string
-	ClientCertKey     string
-	ServerAddress     string
-	QUICServerAddress string
-	NodeName          string
-	CorrelationID     *string
-	SeqID             *uint64
-	TickInterval      time.Duration
-	NodeAttributes    ConnectionAttributes
-	LogEchoReplies    bool
-	ServerName        string
-	CustomCertPool    *x509.CertPool
-	UseQUIC           bool
-	Token             *string
-	Ephemeral         bool
-	ProbeRunner       backhaul.ProbeRunner
-	BackhaulConfig    backhaul.Config
-	IPInfoHandler     ipinfobackhaul.LookupHandler
-	IPInfoConfig      ipinfobackhaul.Config
-	ProviderName      string
+	ClientCert         string
+	ClientCertKey      string
+	ServerAddress      string
+	QUICServerAddress  string
+	NodeName           string
+	CorrelationID      *string
+	SeqID              *uint64
+	TickInterval       time.Duration
+	NodeAttributes     ConnectionAttributes
+	LogEchoReplies     bool
+	ServerName         string
+	InsecureSkipVerify bool
+	UseQUIC            bool
+	Token              *string
+	Ephemeral          bool
+	ProbeRunner        backhaul.ProbeRunner
+	BackhaulConfig     backhaul.Config
+	IPInfoHandler      ipinfobackhaul.LookupHandler
+	IPInfoConfig       ipinfobackhaul.Config
+	ProviderName       string
+	TimingObserver     datachannel.TimingObserver
 
-	initialized bool
-	wsConn      *websocket.Conn
-	quicConn    *quicGo.Conn
-	quicStream  *quicGo.Stream
-	quicDecoder *json.Decoder
-	sendMu      sync.Mutex
-	stateMu     sync.Mutex
-	ready       chan struct{}
+	initialized   bool
+	timingStarted time.Time
+	wsConn        *websocket.Conn
+	quicConn      *quicGo.Conn
+	quicStream    *quicGo.Stream
+	quicDecoder   *json.Decoder
+	sendMu        sync.Mutex
+	stateMu       sync.Mutex
+	ready         chan struct{}
 }
 
 func (agent *NodeRegistrationAgent) Init() error {
@@ -114,11 +118,27 @@ func (agent *NodeRegistrationAgent) Init() error {
 	return nil
 }
 
+func (agent *NodeRegistrationAgent) recordTiming(stage, state string) {
+	if agent.TimingObserver == nil {
+		return
+	}
+	agent.TimingObserver(datachannel.TimingEvent{
+		SessionID: agent.NodeName,
+		Role:      "control",
+		Stage:     stage,
+		At:        time.Now(),
+		Elapsed:   time.Since(agent.timingStarted),
+		State:     state,
+	})
+}
+
 // Run starts one control/backhaul attempt. Callers that reconnect should call
 // Run again after the returned error channel completes.
 func (agent *NodeRegistrationAgent) Run(ctx context.Context) chan error {
 	errCh := make(chan error, 1)
 	ready := make(chan struct{})
+	agent.timingStarted = time.Now()
+	agent.recordTiming("run_start", "")
 	agent.stateMu.Lock()
 	agent.ready = ready
 	agent.stateMu.Unlock()
@@ -142,14 +162,11 @@ func (agent *NodeRegistrationAgent) WaitReady(ctx context.Context) error {
 }
 
 func (agent *NodeRegistrationAgent) getTLSConfig() (*tls.Config, error) {
-	systemCertPool, err := x509.SystemCertPool()
+	systemCertPool, err := pkgutils.LoadSystemCAPool()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get system cert pool: %w", err)
+		return nil, err
 	}
-	tlsConfig := &tls.Config{RootCAs: systemCertPool, ServerName: agent.ServerName}
-	if agent.CustomCertPool != nil {
-		tlsConfig.RootCAs = agent.CustomCertPool
-	}
+	tlsConfig := &tls.Config{RootCAs: systemCertPool, ServerName: agent.ServerName, InsecureSkipVerify: agent.InsecureSkipVerify}
 	if agent.ClientCert != "" && agent.ClientCertKey != "" {
 		cert, err := tls.LoadX509KeyPair(agent.ClientCert, agent.ClientCertKey)
 		if err != nil {
@@ -202,6 +219,7 @@ func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct
 	if err != nil {
 		return err
 	}
+	agent.recordTiming("tls_config_ready", "")
 	if agent.UseQUIC {
 		if !slices.Contains(tlsConfig.NextProtos, "h3") {
 			tlsConfig.NextProtos = append(tlsConfig.NextProtos, "h3")
@@ -211,6 +229,7 @@ func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct
 			return fmt.Errorf("failed to dial hub QUIC: %w", err)
 		}
 		agent.quicConn = connection
+		agent.recordTiming("control_connected", "quic")
 		defer connection.CloseWithError(quicGo.ApplicationErrorCode(quicGo.NoError), "agent closed")
 		stream, err := connection.OpenStreamSync(ctx)
 		if err != nil {
@@ -218,6 +237,7 @@ func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct
 		}
 		agent.quicStream = stream
 		agent.quicDecoder = json.NewDecoder(stream)
+		agent.recordTiming("control_stream_ready", "quic")
 		defer stream.Close()
 	} else {
 		connection, err := agent.connectWs(ctx, tlsConfig)
@@ -225,6 +245,8 @@ func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct
 			return err
 		}
 		agent.wsConn = connection
+		agent.recordTiming("control_connected", "websocket")
+		agent.recordTiming("control_stream_ready", "websocket")
 		defer connection.Close()
 	}
 
@@ -232,6 +254,7 @@ func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct
 	if err := agent.sendMsgPayload(&register); err != nil {
 		return fmt.Errorf("send agent registration: %w", err)
 	}
+	agent.recordTiming("registration_sent", "")
 	var dataPlane controlDataPlane
 	var offer *datachannel.Signal
 	if agent.IPInfoHandler != nil {
@@ -242,6 +265,7 @@ func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct
 	if err != nil {
 		return err
 	}
+	agent.recordTiming("dataplane_offer_ready", "")
 	defer dataPlane.Close()
 	offerMessage := &MessagePayload{BackhaulOffer: offer}
 	if agent.IPInfoHandler != nil {
@@ -250,7 +274,17 @@ func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct
 	if err := agent.sendMsgPayload(offerMessage); err != nil {
 		return fmt.Errorf("send data channel offer: %w", err)
 	}
+	agent.recordTiming("offer_sent", "")
 
+	candidateExit := make(chan error, 1)
+	go func() {
+		candidateExit <- datachannel.ForwardCandidates(ctx, dataPlane, func(signal datachannel.CandidateSignal) error {
+			if agent.IPInfoHandler != nil {
+				return agent.sendMsgPayload(&MessagePayload{IPInfoCandidate: &signal})
+			}
+			return agent.sendMsgPayload(&MessagePayload{BackhaulCandidate: &signal})
+		})
+	}()
 	receiverExit := make(chan error, 1)
 	go func() { receiverExit <- agent.runReceiver(dataPlane) }()
 	dataPlaneExit := make(chan error, 2)
@@ -259,6 +293,7 @@ func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct
 			dataPlaneExit <- err
 			return
 		}
+		agent.recordTiming("datachannel_ready", "")
 		close(ready)
 		<-dataPlane.Done()
 		dataPlaneExit <- fmt.Errorf("data channel closed")
@@ -277,6 +312,11 @@ func (agent *NodeRegistrationAgent) doRun(ctx context.Context, ready chan struct
 			return err
 		case err := <-dataPlaneExit:
 			return err
+		case err := <-candidateExit:
+			if err != nil && ctx.Err() == nil {
+				return fmt.Errorf("forward local ICE candidates: %w", err)
+			}
+			candidateExit = nil
 		case <-ticker.C:
 			message, next := agent.getTickMsg()
 			*agent.SeqID = next
@@ -307,7 +347,18 @@ func (agent *NodeRegistrationAgent) runReceiver(dataPlane controlDataPlane) erro
 			answer = payload.IPInfoAnswer
 		}
 		if answer != nil {
+			agent.recordTiming("answer_received", "")
 			if err := dataPlane.AcceptAnswer(*answer); err != nil {
+				return err
+			}
+		}
+		if payload.BackhaulCandidate != nil {
+			if err := dataPlane.AddCandidate(*payload.BackhaulCandidate); err != nil {
+				return err
+			}
+		}
+		if payload.IPInfoCandidate != nil {
+			if err := dataPlane.AddCandidate(*payload.IPInfoCandidate); err != nil {
 				return err
 			}
 		}
@@ -356,15 +407,21 @@ func (agent *NodeRegistrationAgent) recvMsgPayload() (*MessagePayload, error) {
 }
 
 type MessagePayload struct {
-	Register               *RegisterPayload               `json:"register,omitempty"`
-	Echo                   *EchoPayload                   `json:"echo,omitempty"`
-	AttributesAnnouncement *AttributesAnnouncementPayload `json:"attributes_announcement,omitempty"`
-	BackhaulOffer          *backhaul.Signal               `json:"backhaul_offer,omitempty"`
-	BackhaulAnswer         *backhaul.Signal               `json:"backhaul_answer,omitempty"`
-	BackhaulError          *backhaul.SignalError          `json:"backhaul_error,omitempty"`
-	IPInfoOffer            *ipinfobackhaul.Signal         `json:"ipinfo_offer,omitempty"`
-	IPInfoAnswer           *ipinfobackhaul.Signal         `json:"ipinfo_answer,omitempty"`
-	IPInfoError            *ipinfobackhaul.SignalError    `json:"ipinfo_error,omitempty"`
+	Register               *RegisterPayload                `json:"register,omitempty"`
+	Echo                   *EchoPayload                    `json:"echo,omitempty"`
+	AttributesAnnouncement *AttributesAnnouncementPayload  `json:"attributes_announcement,omitempty"`
+	BackhaulOffer          *backhaul.Signal                `json:"backhaul_offer,omitempty"`
+	BackhaulAnswer         *backhaul.Signal                `json:"backhaul_answer,omitempty"`
+	BackhaulCandidate      *backhaul.CandidateSignal       `json:"backhaul_candidate,omitempty"`
+	BackhaulError          *backhaul.SignalError           `json:"backhaul_error,omitempty"`
+	IPInfoOffer            *ipinfobackhaul.Signal          `json:"ipinfo_offer,omitempty"`
+	IPInfoAnswer           *ipinfobackhaul.Signal          `json:"ipinfo_answer,omitempty"`
+	IPInfoCandidate        *ipinfobackhaul.CandidateSignal `json:"ipinfo_candidate,omitempty"`
+	IPInfoError            *ipinfobackhaul.SignalError     `json:"ipinfo_error,omitempty"`
+	TaskOffer              *datachannel.SubscriptionOffer  `json:"task_offer,omitempty"`
+	TaskAnswer             *datachannel.Signal             `json:"task_answer,omitempty"`
+	TaskCandidate          *datachannel.CandidateSignal    `json:"task_candidate,omitempty"`
+	TaskError              *datachannel.SignalError        `json:"task_error,omitempty"`
 }
 
 type RegisterPayload struct {

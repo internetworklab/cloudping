@@ -2,6 +2,7 @@ package taskclient
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net"
@@ -12,6 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/internetworklab/cloudping/pkg/backhaul"
+	"github.com/internetworklab/cloudping/pkg/datachannel"
+	pkghandler "github.com/internetworklab/cloudping/pkg/handler"
+	"github.com/internetworklab/cloudping/pkg/nodereg"
+	"github.com/internetworklab/cloudping/pkg/safemap"
 	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
 	"github.com/internetworklab/cloudping/pkg/taskapi"
@@ -19,21 +26,42 @@ import (
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
+	quicGo "github.com/quic-go/quic-go"
 )
 
-func loopbackAPI() *webrtc.API {
+func loopbackAPISettingEngine() webrtc.SettingEngine {
 	settings := webrtc.SettingEngine{}
 	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-	return webrtc.NewAPI(webrtc.WithSettingEngine(settings))
+	return settings
+}
+
+func loopbackAPI() *webrtc.API {
+	return webrtc.NewAPI(webrtc.WithSettingEngine(loopbackAPISettingEngine()))
+}
+
+type testControlJWTValidator struct{}
+
+func (testControlJWTValidator) ParseToken(_ context.Context, token string) (*jwt.RegisteredClaims, any, error) {
+	if token != "test-token" {
+		return nil, nil, errors.New("invalid test token")
+	}
+	return &jwt.RegisteredClaims{Subject: "owner"}, nil, nil
+}
+
+func (validator testControlJWTValidator) ValidateToken(ctx context.Context, token string) (bool, string, error) {
+	_, _, err := validator.ParseToken(ctx, token)
+	return err == nil, "", err
 }
 
 type clientTestEnvironment struct {
-	store       *task.MemoryStore
-	client      *Client
-	iceRequests atomic.Int32
-	rtcRequests atomic.Int32
+	store             *task.MemoryStore
+	client            *Client
+	iceRequests       atomic.Int32
+	rtcRequests       atomic.Int32
+	candidateRequests atomic.Int32
+	quicAddress       string
 }
 
 func newClientTestEnvironment(t *testing.T, failRTC bool) *clientTestEnvironment {
@@ -44,9 +72,30 @@ func newClientTestEnvironment(t *testing.T, failRTC bool) *clientTestEnvironment
 		Executor: &taskmock.Executor{Store: store}, WebRTCAPI: loopbackAPI(), HeartbeatInterval: time.Hour,
 	})
 	environment := &clientTestEnvironment{store: store}
+	certServer := httptest.NewTLSServer(http.NotFoundHandler())
+	certificate := certServer.TLS.Certificates[0]
+	certServer.Close()
+	registry := nodereg.NewConnRegistry(safemap.NewSafeMap())
+	control := &nodereg.ControlServer{
+		Registry:          registry,
+		Backhaul:          backhaul.NewHub(backhaul.Config{SettingEngine: loopbackAPISettingEngine()}),
+		TaskSignaling:     hub,
+		ShouldValidateJWT: true, JWTValidator: testControlJWTValidator{},
+	}
+	quicListener, err := quicGo.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}, NextProtos: []string{"h3"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	environment.quicAddress = quicListener.Addr().String()
+	quicHandler := &pkghandler.QUICHandler{Control: control, Timeout: 15 * time.Second, Listener: quicListener}
+	go quicHandler.Serve()
+	t.Cleanup(func() { _ = quicListener.Close() })
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/rtc/ice-servers" {
 			environment.iceRequests.Add(1)
+		}
+		if strings.HasSuffix(r.URL.Path, "/candidates") {
+			environment.candidateRequests.Add(1)
 		}
 		if strings.HasSuffix(r.URL.Path, "/rtc-sessions") {
 			environment.rtcRequests.Add(1)
@@ -67,6 +116,16 @@ func newClientTestEnvironment(t *testing.T, failRTC bool) *clientTestEnvironment
 		t.Fatal(err)
 	}
 	client.WebRTCAPI = loopbackAPI()
+	client.QUICServerAddress = environment.quicAddress
+	client.InsecureSkipVerify = true
+	client.TimingObserver = func(event datachannel.TimingEvent) {
+		t.Logf("rtc timing role=%s stage=%s state=%s elapsed=%s", event.Role, event.Stage, event.State, event.Elapsed)
+	}
+	if failRTC {
+		client.QUICDial = func(context.Context, string, *tls.Config) (*quicGo.Conn, error) {
+			return nil, context.DeadlineExceeded
+		}
+	}
 	client.SignalingTimeout = 5 * time.Second
 	environment.client = client
 	t.Cleanup(func() { hub.Close(); server.Close() })
@@ -128,8 +187,11 @@ func TestWebRTCSubscriptionUsesEmptyClientICE(t *testing.T) {
 	if probes != 2 || !completed {
 		t.Fatalf("WebRTC messages probes=%d completed=%v", probes, completed)
 	}
-	if environment.iceRequests.Load() != 0 || environment.rtcRequests.Load() != 1 {
-		t.Fatalf("client ICE GETs=%d RTC posts=%d", environment.iceRequests.Load(), environment.rtcRequests.Load())
+	if environment.iceRequests.Load() != 0 || environment.rtcRequests.Load() != 0 {
+		t.Fatalf("unexpected REST signaling requests: ICE=%d RTC=%d", environment.iceRequests.Load(), environment.rtcRequests.Load())
+	}
+	if environment.candidateRequests.Load() != 0 {
+		t.Fatalf("unexpected HTTP candidate requests=%d", environment.candidateRequests.Load())
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/internetworklab/cloudping/pkg/datachannel"
 	"github.com/internetworklab/cloudping/pkg/hubrtc"
 	"github.com/internetworklab/cloudping/pkg/pinger"
 	"github.com/pion/ice/v4"
@@ -43,6 +44,20 @@ func testRTCConfig() Config {
 	return Config{SettingEngine: settings, SignalingTimeout: 5 * time.Second}
 }
 
+func trickleTestCandidates(t *testing.T, ctx context.Context, agent *Agent, peer *Peer) {
+	t.Helper()
+	go func() {
+		if err := datachannel.ForwardCandidates(ctx, agent, peer.AddCandidate); err != nil && ctx.Err() == nil {
+			t.Errorf("forward agent candidates: %v", err)
+		}
+	}()
+	go func() {
+		if err := datachannel.ForwardCandidates(ctx, peer, agent.AddCandidate); err != nil && ctx.Err() == nil {
+			t.Errorf("forward hub candidates: %v", err)
+		}
+	}()
+}
+
 func TestPeerCancelReusesChannelAndCloseFailsOutstandingCall(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -61,6 +76,7 @@ func TestPeerCancelReusesChannelAndCloseFailsOutstandingCall(t *testing.T) {
 	if err := agent.AcceptAnswer(*answer); err != nil {
 		t.Fatal(err)
 	}
+	trickleTestCandidates(t, ctx, agent, peer)
 	if err := peer.WaitReady(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -136,6 +152,7 @@ func TestSDPRolesUseClientOfferAndHubPassiveWithEmptyClientICE(t *testing.T) {
 	if err := agent.AcceptAnswer(*answer); err != nil {
 		t.Fatal(err)
 	}
+	trickleTestCandidates(t, ctx, agent, peer)
 	if err := peer.WaitReady(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -181,6 +198,7 @@ func TestPeerUsesHubUDPMuxWithEmptyClientICE(t *testing.T) {
 	if err := agent.AcceptAnswer(*answer); err != nil {
 		t.Fatal(err)
 	}
+	trickleTestCandidates(t, ctx, agent, peer)
 	if err := peer.WaitReady(ctx); err != nil {
 		t.Fatal(err)
 	}

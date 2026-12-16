@@ -9,6 +9,7 @@ import (
 
 	"github.com/internetworklab/cloudping/pkg/backhaul"
 	pkgcli "github.com/internetworklab/cloudping/pkg/cli"
+	"github.com/internetworklab/cloudping/pkg/datachannel"
 	"github.com/internetworklab/cloudping/pkg/nodereg"
 	"github.com/internetworklab/cloudping/pkg/pinger"
 	"github.com/internetworklab/cloudping/pkg/raw"
@@ -70,6 +71,8 @@ func TestProductionAgentExecutorWithMongoAndCLI(t *testing.T) {
 	if err := agent.AcceptAnswer(*answer); err != nil {
 		t.Fatal(err)
 	}
+	go func() { _ = datachannel.ForwardCandidates(ctx, agent, peer.AddCandidate) }()
+	go func() { _ = datachannel.ForwardCandidates(ctx, peer, agent.AddCandidate) }()
 	if err := peer.WaitReady(ctx); err != nil {
 		t.Fatal(err)
 	}

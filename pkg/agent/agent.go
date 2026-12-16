@@ -58,11 +58,10 @@ func New(registration *pkgnodereg.NodeRegistrationAgent) (*pkgnodereg.NodeRegist
 }
 
 type LocalProbeConfig struct {
-	RespondRange          []net.IPNet
-	DomainRespondRange    []regexp.Regexp
-	HTTPProbeAdditionalCA []string
-	RateLimiter           pkgratelimit.RateLimiter
-	CounterStore          *pkgmyprom.CounterStore
+	RespondRange       []net.IPNet
+	DomainRespondRange []regexp.Regexp
+	RateLimiter        pkgratelimit.RateLimiter
+	CounterStore       *pkgmyprom.CounterStore
 }
 
 func NewLocalProbeRunner(config LocalProbeConfig) backhaul.ProbeRunner {
@@ -71,6 +70,6 @@ func NewLocalProbeRunner(config LocalProbeConfig) backhaul.ProbeRunner {
 	}
 	return &pkghandler.PingHandler{
 		RespondRange: config.RespondRange, DomainRespondRange: config.DomainRespondRange,
-		HTTPProbeAdditionalCA: config.HTTPProbeAdditionalCA, RateLimiter: config.RateLimiter, CounterStore: config.CounterStore,
+		RateLimiter: config.RateLimiter, CounterStore: config.CounterStore,
 	}
 }

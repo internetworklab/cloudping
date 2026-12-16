@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"log"
 	"net"
@@ -48,9 +47,8 @@ type HubCmd struct {
 	WebSocketTimeout string `help:"The timeout for a WebSocket connection" default:"60s"`
 
 	// Certificates to present to the clients when the hub itself is acting as a server.
-	PeerCA        []string `name:"peer-ca" help:"A list of path to the CAs use to verify peer certificates, can be specified multiple times"`
-	ServerCert    string   `help:"The path to the server certificate" type:"path"`
-	ServerCertKey string   `help:"The path to the server certificate key" type:"path"`
+	ServerCert    string `help:"The path to the server certificate" type:"path"`
+	ServerCertKey string `help:"The path to the server certificate key" type:"path"`
 
 	ResolverAddress         string `help:"The address of the resolver to use for DNS resolution" default:"172.20.0.53:53"`
 	OutOfRespondRangePolicy string `help:"The policy to apply when a target is out of the respond range of a node" enum:"allow,deny" default:"allow"`
@@ -186,13 +184,6 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		log.Printf("PktCountClamp is set to %d", *hubCmd.PktCountClamp)
 	}
 
-	customCAs, err := pkgutils.NewCustomCAPool(hubCmd.PeerCA)
-	if err != nil {
-		log.Fatalf("Failed to create custom CA pool: %v", err)
-	} else if len(hubCmd.PeerCA) > 0 {
-		log.Printf("Appended custom CAs: %s", strings.Join(hubCmd.PeerCA, ", "))
-	}
-
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 
@@ -235,9 +226,9 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		wsTimeout = timeout
 	}
 
-	certPool, err := x509.SystemCertPool()
+	certPool, err := pkgutils.LoadSystemCAPool()
 	if err != nil {
-		log.Fatalf("Failed to get system cert pool: %v", err)
+		return err
 	}
 	// TLSConfig when functioning as a server (i.e. we are the server, while the peer is the client)
 	privateServerSideTLSCfg := &tls.Config{
@@ -257,10 +248,6 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		privateServerSideTLSCfg.Certificates = append(privateServerSideTLSCfg.Certificates, cert)
 		log.Printf("Loaded server certificate: %s and key: %s", hubCmd.ServerCert, hubCmd.ServerCertKey)
 	}
-	if customCAs != nil {
-		privateServerSideTLSCfg.ClientCAs = customCAs
-	}
-
 	if listenAddress := hubCmd.QUICMTLSListenAddress; listenAddress != "" {
 		quicListener, err := quicGo.ListenAddr(listenAddress, privateServerSideTLSCfg, nil)
 		if err != nil {
@@ -332,6 +319,7 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		return fmt.Errorf("mock Task executor requires MongoDB-backed Task APIs")
 	}
 
+	var taskSignaling pkgnodereg.TaskSignaling
 	if hubCmd.MongoDBURIFromEnv != "" && os.Getenv(hubCmd.MongoDBURIFromEnv) != "" {
 		mongoCtx, cancelMongo := context.WithTimeout(context.Background(), 20*time.Second)
 		store, err := taskmongo.Open(mongoCtx, os.Getenv(hubCmd.MongoDBURIFromEnv), hubCmd.MongoDBDatabase)
@@ -378,6 +366,7 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			Sources: sourceProvider, Executor: executor,
 			WebRTCAPI: webrtc.NewAPI(webrtc.WithSettingEngine(hubSettings)),
 		})
+		taskSignaling = taskHub
 		muxerPublic.Handle("/v1/", taskHub)
 		defer func() {
 			_ = taskHub.Close()
@@ -423,7 +412,7 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	jwtValidator := pkgauth.NewStaticKeyJWTValidator(keyProvider, blProvider, hubCmd.RejectVisitor)
 	controlJWT := &pkgnodereg.ControlServer{
 		Registry: cr, Backhaul: backhaulHub, IPInfoRegistry: ipInfoRegistry, IPInfoBackhaul: ipInfoBackhaul,
-		ShouldValidateJWT: true, JWTValidator: jwtValidator,
+		ShouldValidateJWT: true, JWTValidator: jwtValidator, TaskSignaling: taskSignaling,
 	}
 	publicWS := pkghandler.NewWebsocketHandler(&upgrader, controlJWT, wsTimeout)
 	muxerPublic.Handle(hubCmd.WebSocketPath, pkghandler.WithJWTAuth(publicWS, jwtValidator, nil))

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/internetworklab/cloudping/pkg/datachannel"
 	"github.com/internetworklab/cloudping/pkg/task"
 	"github.com/pion/webrtc/v4"
 )
@@ -24,18 +25,34 @@ type rtcSession struct {
 	cancel      context.CancelFunc
 	done        chan struct{}
 	closeOnce   sync.Once
+	reaper      *time.Timer
 	sendMu      sync.Mutex
 	stateMu     sync.Mutex
 	highestSent int64
 	lastAcked   int64
+
+	candidates     *datachannel.CandidateQueue
+	opened         atomic.Bool
+	iceMu          sync.Mutex
+	remoteComplete bool
 }
 
 func (s *rtcSession) close() {
 	s.closeOnce.Do(func() {
+		if s.reaper != nil {
+			s.reaper.Stop()
+		}
 		s.cancel()
+		if s.candidates != nil {
+			s.candidates.Close()
+		}
 		_ = s.pc.Close()
 		close(s.done)
 	})
+}
+
+func (s *rtcSession) NextCandidate(ctx context.Context) (datachannel.CandidateSignal, error) {
+	return s.candidates.Next(ctx)
 }
 
 func (s *rtcSession) sent(seq int64) {
@@ -65,39 +82,27 @@ func (s *rtcSession) acked() int64 {
 type rtcSessionRequest struct {
 	Offer          webrtc.SessionDescription `json:"offer"`
 	AfterStreamSeq int64                     `json:"after_stream_seq"`
+	RTCSessionID   string                    `json:"rtc_session_id"`
 }
 
-type rtcSessionResponse struct {
-	RTCSessionID string                    `json:"rtc_session_id"`
-	Answer       webrtc.SessionDescription `json:"answer"`
-}
-
-func (h *Hub) createRTCSession(w http.ResponseWriter, r *http.Request) {
-	created, ok := h.ownedTask(w, r)
-	if !ok {
-		return
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	var request rtcSessionRequest
-	if err := decodeJSON(w, r, &request, 1024*1024); err != nil {
-		writeProblem(w, r, err)
-		return
-	}
+func (h *Hub) newRTCSession(created task.Task, request rtcSessionRequest) (*rtcSession, webrtc.SessionDescription, error) {
 	if request.Offer.Type != webrtc.SDPTypeOffer || request.Offer.SDP == "" || request.AfterStreamSeq < 0 {
-		writeProblem(w, r, &task.ValidationError{Field: "offer", Message: "a non-empty SDP offer and non-negative after_stream_seq are required"})
-		return
+		return nil, webrtc.SessionDescription{}, fmt.Errorf("invalid Task RTC offer")
 	}
 	if request.AfterStreamSeq > created.LastEventSeq {
-		writeProblem(w, r, fmt.Errorf("%w: cursor exceeds committed watermark", task.ErrConflict))
-		return
+		return nil, webrtc.SessionDescription{}, fmt.Errorf("cursor exceeds committed watermark")
+	}
+	sessionID := request.RTCSessionID
+	if _, err := uuid.Parse(sessionID); err != nil {
+		return nil, webrtc.SessionDescription{}, fmt.Errorf("a UUID is required for trickle ICE")
 	}
 	pc, err := h.webrtcAPI.NewPeerConnection(webrtc.Configuration{ICETransportPolicy: h.config.ICETransportPolicy})
 	if err != nil {
-		writeProblem(w, r, fmt.Errorf("create WebRTC peer: %w", err))
-		return
+		return nil, webrtc.SessionDescription{}, fmt.Errorf("create WebRTC peer: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	session := &rtcSession{id: uuid.NewString(), taskID: created.TaskID, ownerID: created.Owner.OwnerID, pc: pc, cancel: cancel, done: make(chan struct{}), lastAcked: request.AfterStreamSeq}
+	session := &rtcSession{id: sessionID, taskID: created.TaskID, ownerID: created.Owner.OwnerID, pc: pc, cancel: cancel, done: make(chan struct{}), lastAcked: request.AfterStreamSeq}
+	session.candidates = datachannel.NewCandidateQueue(pc, task.SchemaVersion, sessionID)
 	keep := false
 	defer func() {
 		if !keep {
@@ -119,33 +124,66 @@ func (h *Hub) createRTCSession(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 	if err := pc.SetRemoteDescription(request.Offer); err != nil {
-		writeProblem(w, r, &task.ValidationError{Field: "offer", Message: "Pion rejected the SDP offer"})
-		return
+		return nil, webrtc.SessionDescription{}, fmt.Errorf("set remote Task offer: %w", err)
 	}
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
-		writeProblem(w, r, fmt.Errorf("create WebRTC answer: %w", err))
-		return
+		return nil, webrtc.SessionDescription{}, fmt.Errorf("create WebRTC answer: %w", err)
 	}
-	gathered := webrtc.GatheringCompletePromise(pc)
 	if err := pc.SetLocalDescription(answer); err != nil {
-		writeProblem(w, r, fmt.Errorf("set WebRTC answer: %w", err))
-		return
-	}
-	select {
-	case <-gathered:
-	case <-r.Context().Done():
-		writeProblem(w, r, r.Context().Err())
-		return
-	case <-time.After(h.config.SignalingTimeout):
-		writeProblem(w, r, context.DeadlineExceeded)
-		return
+		return nil, webrtc.SessionDescription{}, fmt.Errorf("set WebRTC answer: %w", err)
 	}
 	h.sessionMu.Lock()
+	if _, exists := h.sessions[session.id]; exists {
+		h.sessionMu.Unlock()
+		return nil, webrtc.SessionDescription{}, fmt.Errorf("RTC session ID already exists")
+	}
 	h.sessions[session.id] = session
 	h.sessionMu.Unlock()
+	session.reaper = time.AfterFunc(h.config.SignalingTimeout, func() {
+		if !session.opened.Load() {
+			h.removeSession(session.id)
+		}
+	})
 	keep = true
-	writeJSON(w, http.StatusCreated, rtcSessionResponse{RTCSessionID: session.id, Answer: *pc.LocalDescription()})
+	return session, answer, nil
+}
+
+func (h *Hub) AnswerTaskOffer(ctx context.Context, subject string, offer datachannel.SubscriptionOffer) (datachannel.CandidateSource, *datachannel.Signal, error) {
+	created, err := h.store.GetTask(ctx, offer.TaskID, "subject:"+subject)
+	if err != nil {
+		return nil, nil, err
+	}
+	session, answer, err := h.newRTCSession(created, rtcSessionRequest{Offer: offer.Description, AfterStreamSeq: offer.AfterStreamSeq, RTCSessionID: offer.SessionID})
+	if err != nil {
+		return nil, nil, err
+	}
+	return session, &datachannel.Signal{ProtocolVersion: task.SchemaVersion, SessionID: session.id, Description: answer}, nil
+}
+
+func (h *Hub) AddTaskCandidate(sessionID string, signal datachannel.CandidateSignal) error {
+	h.sessionMu.Lock()
+	session := h.sessions[sessionID]
+	h.sessionMu.Unlock()
+	if session == nil {
+		return fmt.Errorf("Task RTC session not found")
+	}
+	session.iceMu.Lock()
+	defer session.iceMu.Unlock()
+	if session.remoteComplete {
+		return fmt.Errorf("candidate arrived after end-of-candidates")
+	}
+	if err := datachannel.AddRemoteCandidate(session.pc, signal, task.SchemaVersion, session.id); err != nil {
+		return err
+	}
+	if signal.EndOfCandidates {
+		session.remoteComplete = true
+	}
+	return nil
+}
+
+func (h *Hub) CloseTaskSession(sessionID string) {
+	h.removeSession(sessionID)
 }
 
 func closeDataChannel(session *rtcSession, channel *webrtc.DataChannel) {
@@ -205,6 +243,7 @@ func (h *Hub) configureDataChannel(ctx context.Context, session *rtcSession, cha
 	channel.OnClose(func() { session.close() })
 	channel.OnError(func(error) { session.close() })
 	channel.OnOpen(func() {
+		session.opened.Store(true)
 		go func() {
 			err := ServeStream(ctx, h.store, session.taskID, session.id, after, true, h.config.HeartbeatInterval, send)
 			if err != nil && ctx.Err() == nil {

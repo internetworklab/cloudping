@@ -51,6 +51,15 @@ func (registry *Registry) Registered(connectionKey string) bool {
 	return registry.entries[connectionKey] != nil
 }
 
+func (registry *Registry) Peer(connectionKey string) *Peer {
+	registry.mu.RLock()
+	defer registry.mu.RUnlock()
+	if entry := registry.entries[connectionKey]; entry != nil {
+		return entry.peer
+	}
+	return nil
+}
+
 func (registry *Registry) Attach(connectionKey string, peer *Peer) error {
 	if peer == nil {
 		return fmt.Errorf("IPInfo peer is required")

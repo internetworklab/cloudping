@@ -176,7 +176,7 @@ To rotate a signing or webhook secret, empty the corresponding `JWT_SECRET`, `MC
 ## Security notes
 
 - `.env` and `certs/peer-key.pem` are sensitive. Never commit or copy them to agent nodes. The CA private key exists only in a temporary setup directory.
-- Agent receives only its token and `ca.pem`; hub never receives `MCP_JWT_SECRET`, and bot never receives `JWT_SECRET`.
+- Agent receives only its token and uses the explicit `--insecure` local-test switch; no private CA is generated or mounted. Hub never receives `MCP_JWT_SECRET`, and bot never receives `JWT_SECRET`.
 - Agent and MCP default external IPInfo endpoints that could receive bearer tokens are explicitly disabled. Hub and agent use the local MaxMind MMDB files.
 - The example agent has no restrictive `--respond-range` or `--domain-respond-range`; add target policy appropriate to your network before exposing the service to untrusted users.
 - Keep Caddy's `/data` and `/config` volumes to retain ACME certificates and state.

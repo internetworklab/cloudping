@@ -86,31 +86,18 @@ for f in GeoLite2-City.mmdb GeoLite2-ASN.mmdb; do
   [ -f "$f" ] || { echo "missing $f — run scripts/fetch-mmdb-files.sh first" >&2; exit 2; }
 done
 
-# Use the checked-in dev certs from test/certs when present AND unexpired.
-# Otherwise generate a throwaway CA + peer pair inside the temp workdir.
-# NEVER run confed/hub/gen-ca.sh here: it would overwrite the published hub CA
-# that downstream consumers rely on.
-CERT_DIR="$PROJECT_ROOT/test/certs"
-certs_usable() {
-  [ -f "$CERT_DIR/ca.pem" ] && [ -f "$CERT_DIR/peer.pem" ] && [ -f "$CERT_DIR/peer-key.pem" ] \
-    && openssl x509 -checkend 0 -noout -in "$CERT_DIR/peer.pem" 2>/dev/null
-}
-if ! certs_usable; then
-  command -v cfssl >/dev/null || { echo "test/certs unusable and cfssl not installed" >&2; exit 2; }
-  log "test/certs missing or expired — generating throwaway CA + peer certs in workdir ..."
-  CERT_DIR="$WORKDIR/certs"
-  mkdir -p "$CERT_DIR"
-  cat > "$CERT_DIR/ca.json" <<'EOF'
-{"CN":"cloudping-hub","key":{"algo":"ecdsa","size":256},"names":[{"C":"US","L":"San Francisco","O":"Internet Widgets, Inc.","OU":"WWW","ST":"California"}]}
-EOF
-  cat > "$CERT_DIR/peer.json" <<'EOF'
-{"CN":"cloudping-hub","hosts":["cloudping-hub.example.com","localhost","127.0.0.1","::1"],"key":{"algo":"rsa","size":2048},"names":[{"C":"US","L":"San Francisco","O":"Internet Widgets, Inc.","OU":"WWW","ST":"California"}]}
-EOF
-  ( cd "$CERT_DIR"
-    cfssl gencert -initca ca.json | cfssljson -bare ca
-    cfssl gencert -ca ca.pem -ca-key ca-key.pem peer.json | cfssljson -bare peer )
-fi
-CA_PEM="$CERT_DIR/ca.pem"; PEER_PEM="$CERT_DIR/peer.pem"; PEER_KEY_PEM="$CERT_DIR/peer-key.pem"
+# Use one throwaway self-signed server certificate. Clients explicitly use
+# --insecure for this local-only test; no private CA is created or trusted.
+CERT_DIR="$WORKDIR/certs"
+mkdir -p "$CERT_DIR"
+command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 2; }
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+  -keyout "$CERT_DIR/peer-key.pem" \
+  -out "$CERT_DIR/peer.pem" \
+  -subj "/CN=cloudping-hub.example.com" \
+  -addext "subjectAltName=DNS:cloudping-hub.example.com,DNS:localhost,IP:127.0.0.1,IP:0:0:0:0:0:0:0:1" \
+  -addext "extendedKeyUsage=serverAuth"
+PEER_PEM="$CERT_DIR/peer.pem"; PEER_KEY_PEM="$CERT_DIR/peer-key.pem"
 
 # raw-socket privilege detection (needed for ICMP/TCP ping on macOS)
 RAW_OK=0
@@ -175,7 +162,6 @@ log "starting hub (public :${HUB_PUBLIC_PORT}, quic :${HUB_QUIC_PORT}) ..."
 nohup "$BIN" hub \
   --server-cert="$PEER_PEM" \
   --server-cert-key="$PEER_KEY_PEM" \
-  --peer-ca="$CA_PEM" \
   --public-http-listen-address=":${HUB_PUBLIC_PORT}" \
   --jwt-quic-listen-address=":${HUB_QUIC_PORT}" \
   --min-pkt-interval=30ms \
@@ -196,7 +182,7 @@ log "starting software IPInfo provider ..."
 nohup "$BIN" ipinfo register \
   --quic-server-address="127.0.0.1:${HUB_QUIC_PORT}" \
   --server-name=cloudping-hub.example.com \
-  --peer-ca="$CA_PEM" \
+  --insecure \
   --node-name=ipinfo-itest-1 \
   --provider-name=auto \
   --maxmind-city-mmdb=GeoLite2-City.mmdb \
@@ -213,7 +199,7 @@ log "starting agent '$NODE_NAME' ..."
 nohup "$BIN" agent \
   --quic-server-address="127.0.0.1:${HUB_QUIC_PORT}" \
   --server-name=cloudping-hub.example.com \
-  --peer-ca="$CA_PEM" \
+  --insecure \
   --node-name="$NODE_NAME" \
   --exact-location-lat-lon="34.0200392,-118.7413874" \
   --country-code=US --city-name="Los Angeles" --asn=AS12345 --isp="Example LLC" \

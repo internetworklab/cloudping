@@ -37,13 +37,9 @@ type AgentCmd struct {
 	ServerAddress     string `help:"WebSocket endpoint of the hub"`
 	QUICServerAddress string `help:"QUIC endpoint of the hub" default:"globalping-hub.exploro.one:18448"`
 
-	// PeerCA are use to verify certs presented by the peer,
-	// For agent, the peer is the hub, for hub, the peer is the agent.
-	// Simply put, PeerCA are what agent is use to verify the hub's cert, and what hub is use to verify the agent's cert.
-	PeerCA []string `name:"peer-ca" help:"PeerCAs are custom CAs use to verify the hub (server)'s certificate, when none are provided, system CAs are used to do the job. PeerCAs are also use to verify the client's certificate when functioning as a server." default:"https://github.com/internetworklab/cloudping/raw/refs/heads/master/confed/hub/ca.pem"`
-
 	// Agent will connect to the hub (sometimes), so this is the TLS name (mostly CN field or DNS Alt Name) of the hub.
 	ServerName string `help:"We connect to the server via TLS, this is to verify the server's certificate, at least one of the DNSAltName fields in the server-presented certificate must match this value"`
+	Insecure   bool   `name:"insecure" help:"Skip TLS certificate verification for control connections (testing only)"`
 
 	AgentTickInterval string `help:"The interval between node registration agent's tick" default:"5s"`
 
@@ -60,12 +56,11 @@ type AgentCmd struct {
 	MetricsPath          string `help:"Path of the Prometheus metrics endpoint, e.g. /metrics" default:"/metrics"`
 
 	// Probing capabilities declaration
-	SupportUDP            bool     `help:"Declare supportness for UDP traceroute" default:"true"`
-	SupportPMTU           bool     `help:"Declare supportness for PMTU discovery" default:"true"`
-	SupportTCP            bool     `help:"Declare supportness for TCP-flavored ping" default:"true"`
-	SupportDNS            bool     `help:"Declare supportness for DNS probing" default:"true"`
-	SupportHTTP           bool     `name:"support-http" help:"Declare supportness for HTTP probing" default:"true"`
-	HTTPProbeAdditionalCA []string `name:"http-probe-add-ca" help:"CAs to trust in addition to the systems' default CA store when doing DNS probe (DoT) or HTTP probe"`
+	SupportUDP  bool `help:"Declare supportness for UDP traceroute" default:"true"`
+	SupportPMTU bool `help:"Declare supportness for PMTU discovery" default:"true"`
+	SupportTCP  bool `help:"Declare supportness for TCP-flavored ping" default:"true"`
+	SupportDNS  bool `help:"Declare supportness for DNS probing" default:"true"`
+	SupportHTTP bool `name:"support-http" help:"Declare supportness for HTTP probing" default:"true"`
 
 	// Some Debugging features
 	LogEchoReplies bool `help:"Log echo replies" default:"false"`
@@ -128,11 +123,6 @@ func (agentCmd *AgentCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 
 	counterStore.StartedTime.Set(float64(time.Now().Unix()))
 
-	customCAs, err := pkgutils.NewCustomCAPool(agentCmd.PeerCA)
-	if err != nil {
-		log.Fatalf("Failed to load custom CA pool: %v", err)
-	}
-
 	respondRangeNet := make([]net.IPNet, 0)
 	for _, rangeStr := range agentCmd.RespondRange {
 		_, nw, err := net.ParseCIDR(rangeStr)
@@ -153,7 +143,7 @@ func (agentCmd *AgentCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 
 	probeRunner := agentpkg.NewLocalProbeRunner(agentpkg.LocalProbeConfig{
 		RespondRange: respondRangeNet, DomainRespondRange: domaonRespondRange,
-		HTTPProbeAdditionalCA: agentCmd.HTTPProbeAdditionalCA, RateLimiter: sharedRateLimitEnforcer, CounterStore: counterStore,
+		RateLimiter: sharedRateLimitEnforcer, CounterStore: counterStore,
 	})
 
 	if promListenAddr := agentCmd.MetricsListenAddress; promListenAddr != "" {
@@ -272,17 +262,17 @@ func (agentCmd *AgentCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			rtcConfig := backhaul.Config{}
 
 			agent := &pkgnodereg.NodeRegistrationAgent{
-				ProbeRunner:       probeRunner,
-				BackhaulConfig:    rtcConfig,
-				ServerAddress:     agentCmd.ServerAddress,
-				QUICServerAddress: agentCmd.QUICServerAddress,
-				UseQUIC:           agentCmd.QUICServerAddress != "",
-				NodeName:          agentCmd.NodeName,
-				ClientCert:        agentCmd.ClientCert,
-				ClientCertKey:     agentCmd.ClientCertKey,
-				LogEchoReplies:    agentCmd.LogEchoReplies,
-				ServerName:        agentCmd.ServerName,
-				CustomCertPool:    customCAs,
+				ProbeRunner:        probeRunner,
+				BackhaulConfig:     rtcConfig,
+				ServerAddress:      agentCmd.ServerAddress,
+				QUICServerAddress:  agentCmd.QUICServerAddress,
+				UseQUIC:            agentCmd.QUICServerAddress != "",
+				NodeName:           agentCmd.NodeName,
+				ClientCert:         agentCmd.ClientCert,
+				ClientCertKey:      agentCmd.ClientCertKey,
+				LogEchoReplies:     agentCmd.LogEchoReplies,
+				ServerName:         agentCmd.ServerName,
+				InsecureSkipVerify: agentCmd.Insecure,
 			}
 
 			if token := agentCmd.getJWTToken(); token != "" {

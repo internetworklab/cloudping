@@ -10,7 +10,7 @@ HUB_SERVER_NAME=cloudping-hub.example.com
 go run ./cmd/globalping agent \
   --quic-server-address="127.0.0.1:18449" \
   --server-name="${HUB_SERVER_NAME}" \
-  --peer-ca="test/certs/ca.pem" \
+  --insecure \
   --node-name="us-lax1" \
   --exact-location-lat-lon="34.0200392,-118.7413874" \
   --country-code="US" \

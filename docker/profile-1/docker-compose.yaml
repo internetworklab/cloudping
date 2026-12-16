@@ -50,14 +50,12 @@ services:
       - NET_RAW
     environment:
       JWT_TOKEN: "${AGENT_JWT_TOKEN:-}"
-    volumes:
-      - "./certs/ca.pem:/certs/ca.pem:ro"
     command:
       - /usr/local/bin/globalping
       - agent
       - --quic-server-address=hub:18448
       - --server-name=cloudping-hub.internal
-      - --peer-ca=/certs/ca.pem
+      - --insecure
       - --node-name=${NODE_NAME:-demo-agent-1}
       - --exact-location-lat-lon=${EXACT_LOCATION_LAT_LON:-34.0200392,-118.7413874}
       - --country-code=${COUNTRY_CODE:-US}
@@ -77,7 +75,6 @@ services:
     environment:
       JWT_TOKEN: "${AGENT_JWT_TOKEN:-}"
     volumes:
-      - "./certs/ca.pem:/certs/ca.pem:ro"
       - "./mmdb:/mmdb:ro"
     command:
       - /usr/local/bin/globalping
@@ -85,7 +82,7 @@ services:
       - register
       - --quic-server-address=hub:18448
       - --server-name=cloudping-hub.internal
-      - --peer-ca=/certs/ca.pem
+      - --insecure
       - --provider-name=auto
       - --maxmind-city-mmdb=/mmdb/GeoLite2-City.mmdb
       - --maxmind-asn-mmdb=/mmdb/GeoLite2-ASN.mmdb

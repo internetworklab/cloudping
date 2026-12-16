@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -32,7 +34,7 @@ type TaskCLICmd struct {
 	BackhaulURL         string        `name:"backhaul-url" env:"CLOUDPING_BACKHAUL_URL" help:"WebSocket control URL for a dynamic agent; derived from --hub-url when empty"`
 	BackhaulQUICAddress string        `name:"backhaul-quic-address" env:"CLOUDPING_BACKHAUL_QUIC_ADDRESS" help:"Optional hub QUIC control address for a dynamic agent"`
 	BackhaulServerName  string        `name:"backhaul-server-name" help:"TLS server name used by dynamic agent control connections"`
-	BackhaulPeerCA      []string      `name:"backhaul-peer-ca" help:"Custom CA for dynamic agent control connections; repeat as needed"`
+	Insecure            bool          `name:"insecure" help:"Skip TLS certificate verification for hub API and dynamic agent control (testing only)"`
 	BackhaulTimeout     time.Duration `name:"backhaul-timeout" default:"15s" help:"Dynamic agent signaling and DataChannel open timeout"`
 
 	dynamicAgentFactory dynamicAgentFactoryFunc
@@ -60,7 +62,24 @@ func (c *TaskCLICmd) newClient() (*taskclient.Client, error) {
 	if envName == "" {
 		envName = "CLOUDPING_JWT_TOKEN"
 	}
-	return taskclient.New(hubURL, os.Getenv(envName), nil)
+	var httpClient *http.Client
+	if c.Insecure {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		tlsConfig := transport.TLSClientConfig.Clone()
+		if tlsConfig == nil {
+			tlsConfig = &tls.Config{}
+		}
+		tlsConfig.InsecureSkipVerify = true
+		transport.TLSClientConfig = tlsConfig
+		httpClient = &http.Client{Transport: transport}
+	}
+	client, err := taskclient.New(hubURL, os.Getenv(envName), httpClient)
+	if err != nil {
+		return nil, err
+	}
+	client.QUICServerAddress = c.BackhaulQUICAddress
+	client.InsecureSkipVerify = c.Insecure
+	return client, nil
 }
 
 func runWithSignals(run func(context.Context) error) error {

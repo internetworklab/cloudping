@@ -71,7 +71,7 @@ Probe backhaul 与 IPInfo backhaul 是两条不同的 DataChannel，使用不同
 
 将现有 backhaul 中与业务无关的部分提取到 `pkg/datachannel`：
 
-- non-trickle SDP offer／answer，双方等待 ICE gathering 完成；
+- Trickle ICE：初始 SDP offer／answer 立即交换，candidate 与 end-of-candidates 通过已认证控制连接增量发送；
 - ordered、reliable、non-negotiated DataChannel；
 - offerer 携带 `a=setup:actpass`，Hub answerer 通过 Pion `SetAnsweringDTLSRole(DTLSRoleServer)` 回复 `a=setup:passive`；
 - session ID 校验、DataChannel ready／done、连接状态、显式 Close；
@@ -80,7 +80,7 @@ Probe backhaul 与 IPInfo backhaul 是两条不同的 DataChannel，使用不同
 
 `pkg/backhaul` 继续拥有探测 request／event／cancel／end 语义；IPInfo 包拥有查询 RPC 语义。共享层不得 import `pinger`、`ipinfo`、`nodereg` 或 HTTP。
 
-首版仍是 non-trickle，不引入双 offerer glare 或 Perfect Negotiation。若实现 ICE restart，也必须通过同一已认证控制连接上的新 offer 完成；查询本身不等待 restart 成功。
+当前只使用 Trickle ICE，不引入双 offerer glare 或 Perfect Negotiation。若实现 ICE restart，也必须通过同一已认证控制连接上的新 offer 完成；查询本身不等待 restart 成功。控制面 TLS 统一使用系统 CA store，不提供私有 CA 配置入口。
 
 ## 5. Provider 控制面
 
@@ -360,4 +360,4 @@ Hub 的 `/ip-query/` 改用动态 Provider registry；`/proxy/maxmind`、`/proxy
 - 未做公网双栈 UDPMux 下的 Provider 专项验收，也未注入真实 ICE restart 或 DTLS 丢包；已用未 ready、查询超时和 DataChannel 关闭验证尽力降级。loopback E2E 不等同于公网 Provider 验收。
 - 未对真实第三方 GeoIP 服务做凭据计费或可用性测试；集成使用本地 MaxMind 和可控 Provider。
 - 未部署生产，也未做跨机器多实例容量测试。Compose 已支持 `--scale ipinfo=N`，但水平扩容结果需在实际部署中复核。
-- 当前仍是 non-trickle、控制客户端断线重连模式，不承诺 ICE restart 期间零中断；失败查询不重试，也不承诺 exactly-once。
+- 当前使用 Trickle ICE 和控制客户端断线重连模式，不承诺 ICE restart 期间零中断；失败查询不重试，也不承诺 exactly-once。

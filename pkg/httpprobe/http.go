@@ -217,18 +217,13 @@ func doDNSLookup(ctx context.Context, logger *Logger, resolver *net.Resolver, ne
 	return reJoinedAddr, nil
 }
 
-func getHTTP3Transport(logger *Logger, resolver *net.Resolver, pref *InetFamilyPreference, addCA []string) (*quicHTTP3.Transport, error) {
+func getHTTP3Transport(logger *Logger, resolver *net.Resolver, pref *InetFamilyPreference) (*quicHTTP3.Transport, error) {
 	tr := &quicHTTP3.Transport{}
-
-	if len(addCA) > 0 {
-		caPool, err := pkgutils.GetExtendedCAPool(addCA)
-		if err != nil {
-			return nil, err
-		}
-		tr.TLSClientConfig = &tls.Config{
-			RootCAs: caPool,
-		}
+	caPool, err := pkgutils.LoadSystemCAPool()
+	if err != nil {
+		return nil, err
 	}
+	tr.TLSClientConfig = &tls.Config{RootCAs: caPool}
 
 	dialFunc := func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quicGo.Config) (*quicGo.Conn, error) {
 		nw := "quic"
@@ -253,7 +248,7 @@ func getHTTP3Transport(logger *Logger, resolver *net.Resolver, pref *InetFamilyP
 	return tr, nil
 }
 
-func getTransport(httpProto HTTPProto, logger *Logger, resolver *net.Resolver, pref *InetFamilyPreference, addCA []string) (http.RoundTripper, error) {
+func getTransport(httpProto HTTPProto, logger *Logger, resolver *net.Resolver, pref *InetFamilyPreference) (http.RoundTripper, error) {
 	// Clone the system's default transport
 	defaultTransport, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -291,15 +286,13 @@ func getTransport(httpProto HTTPProto, logger *Logger, resolver *net.Resolver, p
 		return conn, err
 	}
 
+	caPool, err := pkgutils.LoadSystemCAPool()
+	if err != nil {
+		return nil, err
+	}
 	defaultTransport.TLSClientConfig = &tls.Config{
 		NextProtos: []string{"http/1.1"},
-	}
-	if len(addCA) > 0 {
-		caPool, err := pkgutils.GetExtendedCAPool(addCA)
-		if err != nil {
-			return nil, err
-		}
-		defaultTransport.TLSClientConfig.RootCAs = caPool
+		RootCAs:    caPool,
 	}
 
 	defaultTransport.Protocols.SetHTTP1(false)
@@ -316,7 +309,7 @@ func getTransport(httpProto HTTPProto, logger *Logger, resolver *net.Resolver, p
 		defaultTransport.ForceAttemptHTTP2 = true
 		defaultTransport.TLSClientConfig.NextProtos = []string{"h2"}
 	case HTTPProtoHTTP3:
-		return getHTTP3Transport(logger, resolver, pref, addCA)
+		return getHTTP3Transport(logger, resolver, pref)
 	default:
 		panic("Invalid HTTP protocol")
 	}
@@ -360,9 +353,6 @@ type HTTPProbe struct {
 	// CorrelationIDs are for identifying targets.
 	// A (agent_id, correlation_id) tuple uniquely identifies a http probing event stream in the global scope.
 	CorrelationID string `json:"correlationId,omitempty"`
-
-	// list of paths to additional CAs to trust in addition to the system's default CAs
-	AddCA []string
 }
 
 func (probe *HTTPProbe) Do(ctx context.Context) <-chan Event {
@@ -416,7 +406,7 @@ func sendRequest(ctx context.Context, probe HTTPProbe) (<-chan TransportEvent, <
 		logger := NewLogger(eventChan)
 		defer logger.Close()
 
-		defaultTransport, err := getTransport(httpProto, logger, pkgutils.NewCustomResolver(probe.Resolver, 10*time.Second), probe.IPPref, probe.AddCA)
+		defaultTransport, err := getTransport(httpProto, logger, pkgutils.NewCustomResolver(probe.Resolver, 10*time.Second), probe.IPPref)
 		if err != nil {
 			errChan <- err
 			return

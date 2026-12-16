@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/internetworklab/cloudping/pkg/backhaul"
+	"github.com/internetworklab/cloudping/pkg/datachannel"
 	"github.com/internetworklab/cloudping/pkg/handler"
 	"github.com/internetworklab/cloudping/pkg/nodereg"
 	"github.com/internetworklab/cloudping/pkg/pinger"
@@ -63,6 +64,8 @@ func newMockAgent(t *testing.T, registry *nodereg.ConnRegistry, name string, ser
 	if err := agent.AcceptAnswer(*answer); err != nil {
 		t.Fatal(err)
 	}
+	go func() { _ = datachannel.ForwardCandidates(ctx, agent, peer.AddCandidate) }()
+	go func() { _ = datachannel.ForwardCandidates(ctx, peer, agent.AddCandidate) }()
 	if err := peer.WaitReady(ctx); err != nil {
 		t.Fatal(err)
 	}

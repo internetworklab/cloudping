@@ -91,7 +91,7 @@ mkdir -p certs
 chmod 700 certs
 
 cert_count=0
-for cert in ca.pem peer.pem peer-key.pem; do
+for cert in peer.pem peer-key.pem; do
   if [[ -e "certs/$cert" ]]; then
     cert_count=$((cert_count + 1))
   fi
@@ -99,53 +99,26 @@ done
 
 if [[ "$cert_count" -eq 0 ]]; then
   workdir="$(mktemp -d "${TMPDIR:-/tmp}/cloudping-profile-certs.XXXXXX")"
-
-  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
-    -out "$workdir/ca-key.pem"
-  openssl req -x509 -new -sha256 -days 3650 \
-    -key "$workdir/ca-key.pem" \
-    -subj '/CN=cloudping-profile-internal-ca' \
-    -addext 'basicConstraints=critical,CA:TRUE' \
-    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
-    -out "$workdir/ca.pem"
-
-  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
-    -out "$workdir/peer-key.pem"
-  openssl req -new -sha256 \
-    -key "$workdir/peer-key.pem" \
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
+    -keyout "$workdir/peer-key.pem" \
+    -out "$workdir/peer.pem" \
     -subj '/CN=cloudping-hub.internal' \
-    -out "$workdir/peer.csr"
-
-  cat >"$workdir/peer-ext.cnf" <<'EOF'
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,keyEncipherment
-extendedKeyUsage=serverAuth
-subjectAltName=DNS:cloudping-hub.internal,DNS:hub,DNS:localhost,IP:127.0.0.1
-EOF
-
-  openssl x509 -req -sha256 -days 3650 \
-    -in "$workdir/peer.csr" \
-    -CA "$workdir/ca.pem" \
-    -CAkey "$workdir/ca-key.pem" \
-    -CAserial "$workdir/ca.srl" \
-    -CAcreateserial \
-    -extfile "$workdir/peer-ext.cnf" \
-    -out "$workdir/peer.pem"
-
-  install -m 600 "$workdir/ca.pem" certs/ca.pem
+    -addext 'basicConstraints=critical,CA:FALSE' \
+    -addext 'keyUsage=critical,digitalSignature,keyEncipherment' \
+    -addext 'extendedKeyUsage=serverAuth' \
+    -addext 'subjectAltName=DNS:cloudping-hub.internal,DNS:hub,DNS:localhost,IP:127.0.0.1'
   install -m 600 "$workdir/peer.pem" certs/peer.pem
   install -m 600 "$workdir/peer-key.pem" certs/peer-key.pem
-elif [[ "$cert_count" -ne 3 ]]; then
-  printf 'Incomplete certificate set in certs/. Expected ca.pem, peer.pem and peer-key.pem; refusing to overwrite a partial set.\n' >&2
+elif [[ "$cert_count" -ne 2 ]]; then
+  printf 'Incomplete certificate set in certs/. Expected peer.pem and peer-key.pem; refusing to overwrite a partial set.\n' >&2
   exit 1
 fi
 
-openssl verify -CAfile certs/ca.pem certs/peer.pem >/dev/null
 openssl x509 -checkend 0 -noout -in certs/peer.pem >/dev/null || {
   printf 'certs/peer.pem is expired. Replace the certificate set before continuing.\n' >&2
   exit 1
 }
-chmod 600 certs/ca.pem certs/peer.pem certs/peer-key.pem
+chmod 600 certs/peer.pem certs/peer-key.pem
 
 # Build once into the profile-local root tag. agent and gateway reuse this image;
 # agent never receives JWT_SECRET or the hub private key.
