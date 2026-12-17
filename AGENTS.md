@@ -22,12 +22,12 @@ For substantial work:
 
 1. **Start a new note.** Add `title`, `date`, and `status` frontmatter. Record the request, scope, constraints, and current status.
 2. **Investigate before designing.** Read the relevant implementation, configuration, tests, and prior notes. Distinguish verified facts from assumptions and leads.
-3. **Write the plan before executing it.** Record proposed behavior, implementation steps, validation, and important constraints. Do not begin substantial implementation with the plan existing only in chat.
-4. **Keep a living execution log.** Record material findings, failed reproductions, review feedback, validation failures, and plan corrections—not only the final successful path.
+3. **Write a short plan before executing it.** Record only the intended behavior, essential constraints, and validation approach. Do not turn the plan into a chronological action list.
+4. **Keep only material decisions and unresolved problems.** Do not keep chronological execution logs or record routine commands, routine validation, tool output, repeated reviews, or each intermediate action.
 5. **Validate the result.** Run focused tests and appropriately broader build, lint, type, race, or integration checks. Never claim a check passed unless it was actually run and observed passing.
-6. **Write back the outcome.** Finish with changed files, relevant commits, exact validation commands and outcomes, remaining risks or test blind spots, and useful next steps. Mark the note `complete`, `in_progress`, or `blocked`.
+6. **Write back a concise outcome.** Finish with the final state, significant changes, an essential validation summary, and remaining risks. Do not list every command, file, or routine check by default. Mark the note `complete`, `in_progress`, or `blocked`.
 
-Notes are part of the deliverable, not an optional postscript. Keep them factual and concise enough to help the next session. Do not record secret values, private keys, tokens, or sensitive environment contents in a note.
+Notes are decision and outcome summaries, not 流水账. Keep them short and delete anything that merely repeats `git status`, `git log`, `git diff`, CI output, or other readily available records. Do not record secret values, private keys, tokens, or sensitive environment contents in a note.
 
 ## Commit discipline
 
@@ -86,6 +86,11 @@ Notes are part of the deliverable, not an optional postscript. Keep them factual
 - Scripts under `scripts/` and example certificate helpers generate throwaway development material; do not treat them as production PKI automation.
 - `.env` files are gitignored. Inject runtime secrets explicitly and do not distribute Cloudflare management tokens or hub signing keys to untrusted agents.
 - `docker/profile-*/` examples are not a production security baseline. Review anonymous access, visitor policy, target ranges, rate limits, secret separation, and public ingress before exposing them.
+
+## 现实名称与隐私
+
+- 禁止在仓库文件、提交说明、作者／提交者元数据或标签中出现任何现实名称，包括人名、公司名和商业产品名；开源项目或周知名称除外。
+- 惩罚措施：如有再犯，则惩罚是必须无脚本手动核对过往提交的每一行文本，直到能百分百确保没有问题为止。
 
 ## Build, Testing & Debugging
 
