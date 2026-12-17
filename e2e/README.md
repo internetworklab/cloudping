@@ -60,10 +60,11 @@ go test -v ./e2e
 ### 任务型 CLI（WebRTC 优先）
 
 - `sources ls` 从 `/v1/sources` 输出稳定表格，不暴露原始 registry、endpoint 或 claims。
-- Ping、Traceroute、MTR 分别强制通过 WebRTC 和 NDJSON 跑完整 HTTP＋MongoDB 路径，检查人类可读统计和数据库连续事件。
+- Ping、Traceroute 分别强制通过 WebRTC 和 NDJSON 跑完整 HTTP＋MongoDB 路径，检查人类可读统计和数据库连续事件。
 - WebRTC 客户端主动 offer，ICEServers 为空，不请求 client-side ICE 配置；回环 hub/client 只使用各自 loopback candidate。QUIC 是默认信令，另有真实 TLS／WSS 订阅覆盖，WSS ALPN 为 HTTP/1.1。
 - `auto` 模式故意让 RTC QUIC dial 失败，随后从同一 Task 的最后连续 `stream_seq` 回退 NDJSON；事件不重复渲染，MongoDB 中不新增第二个 Task。
-- MTR 复用 `kind=traceroute`，每个 `sample_seq` 是一轮路由测量；输出 hop 级 Loss/Snt/RTT，不另造 MTR 事件协议。CLI 的 Ping／Traceroute／MTR 统一以 `-c 0` 表示持续执行并拒绝负数；MTR 默认持续，E2E 验证中断后进入 cancelled。
+- `mtr` 是 `traceroute` 的别名，复用 `kind=traceroute`，每个 `sample_seq` 是一轮路由测量；输出 hop 级 Rx/Tx/Loss 和 peer RTT，不另造 MTR 命令类型、renderer 或事件协议。CLI 的 Ping／Traceroute 统一以 `-c 0` 表示持续执行并拒绝负数，持续 Traceroute E2E 验证中断后进入 cancelled。
+- `traceroute_cli_test.go` 使用可编程 Agent、生产 executor 和真实动态 IPInfo DataChannel mock，覆盖同 hop 多 IP、额外 observation、最新 timeout 指示与后续 reply 洗白，以及 Provider rDNS／ASN／位置注入后的表格输出。
 
 ### Store 契约（内存与真实 MongoDB 共用）
 

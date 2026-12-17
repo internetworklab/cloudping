@@ -109,17 +109,17 @@ func TestProductionAgentExecutorWithMongoAndCLI(t *testing.T) {
 	if !bytes.Contains(pingOutput.Bytes(), []byte("2 packets transmitted, 2 received, 0.0% packet loss")) || !bytes.Contains(pingOutput.Bytes(), []byte("agent-e2e.example")) {
 		t.Fatalf("production executor Ping output = %s", pingOutput.String())
 	}
-	mtr := &pkgcli.TaskMTRCmd{Count: 2, FirstTTL: 1, MaxHops: 3, Target: "192.0.2.10"}
-	mtr.Probe.Source = []string{"agent-e2e"}
-	mtr.Probe.Transport = taskclient.TransportNDJSON
-	mtr.Probe.Interval = time.Millisecond
-	mtr.Probe.Timeout = 100 * time.Millisecond
-	var mtrOutput bytes.Buffer
-	if err := mtr.RunWithClient(ctx, client, &mtrOutput); err != nil {
+	trace := &pkgcli.TaskTraceCmd{Count: 2, FirstTTL: 1, MaxHops: 3, Target: "192.0.2.10"}
+	trace.Probe.Source = []string{"agent-e2e"}
+	trace.Probe.Transport = taskclient.TransportNDJSON
+	trace.Probe.Interval = time.Millisecond
+	trace.Probe.Timeout = 100 * time.Millisecond
+	var traceOutput bytes.Buffer
+	if err := trace.RunWithClient(ctx, client, &traceOutput); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(mtrOutput.Bytes(), []byte("HOST: agent-e2e")) {
-		t.Fatalf("production executor MTR output = %s", mtrOutput.String())
+	if !bytes.Contains(traceOutput.Bytes(), []byte("traceroute to 192.0.2.10 from agent-e2e")) || !bytes.Contains(traceOutput.Bytes(), []byte("Stats (Rx/Tx/Loss)")) {
+		t.Fatalf("production executor traceroute output = %s", traceOutput.String())
 	}
 	if pingRequests.Load() != 1 || routeRequests.Load() != 2 {
 		t.Fatalf("agent requests Ping=%d route=%d", pingRequests.Load(), routeRequests.Load())

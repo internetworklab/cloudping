@@ -167,30 +167,19 @@ func TestPingCountZeroCreatesContinuousTask(t *testing.T) {
 	}
 }
 
-func TestKongRouteCommandsUseSharedContinuousCountConvention(t *testing.T) {
-	for _, test := range []struct {
-		name      string
-		args      []string
-		wantCount func(TaskCLICmd) int
-	}{
-		{name: "traceroute finite default", args: []string{"traceroute", "192.0.2.1"}, wantCount: func(cmd TaskCLICmd) int { return cmd.Trace.Count }},
-		{name: "mtr continuous default", args: []string{"mtr", "192.0.2.1"}, wantCount: func(cmd TaskCLICmd) int { return cmd.MTR.Count }},
-	} {
-		t.Run(test.name, func(t *testing.T) {
+func TestKongRouteAliasesUseTracerouteDefaults(t *testing.T) {
+	for _, command := range []string{"traceroute", "trace", "mtr"} {
+		t.Run(command, func(t *testing.T) {
 			var root TaskCLICmd
 			parser, err := kong.New(&root)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := parser.Parse(test.args); err != nil {
+			if _, err := parser.Parse([]string{command, "192.0.2.1"}); err != nil {
 				t.Fatal(err)
 			}
-			want := 1
-			if test.name == "mtr continuous default" {
-				want = 0
-			}
-			if got := test.wantCount(root); got != want {
-				t.Fatalf("count = %d, want %d", got, want)
+			if got := root.Trace.Count; got != 1 {
+				t.Fatalf("count = %d, want traceroute default 1", got)
 			}
 		})
 	}
@@ -207,9 +196,6 @@ func TestProbeCommandsMapZeroToContinuousTask(t *testing.T) {
 		}},
 		{name: "traceroute", run: func(ctx context.Context, client TaskAPIClient) error {
 			return (&TaskTraceCmd{Probe: probe, Count: 0, Target: "192.0.2.1"}).RunWithClient(ctx, client, &bytes.Buffer{})
-		}},
-		{name: "mtr", run: func(ctx context.Context, client TaskAPIClient) error {
-			return (&TaskMTRCmd{Probe: probe, Count: 0, Target: "192.0.2.1"}).RunWithClient(ctx, client, &bytes.Buffer{})
 		}},
 	}
 	for _, test := range tests {
@@ -236,9 +222,6 @@ func TestProbeCommandsRejectNegativeCLICount(t *testing.T) {
 		}},
 		{name: "traceroute", run: func(ctx context.Context, client TaskAPIClient) error {
 			return (&TaskTraceCmd{Probe: probe, Count: -1, Target: "192.0.2.1"}).RunWithClient(ctx, client, &bytes.Buffer{})
-		}},
-		{name: "mtr", run: func(ctx context.Context, client TaskAPIClient) error {
-			return (&TaskMTRCmd{Probe: probe, Count: -1, Target: "192.0.2.1"}).RunWithClient(ctx, client, &bytes.Buffer{})
 		}},
 	}
 	for _, test := range tests {

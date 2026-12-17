@@ -84,7 +84,7 @@ type fakeDynamicAgentHandle struct{}
 func (fakeDynamicAgentHandle) SourceName() string { return "S1" }
 func (fakeDynamicAgentHandle) Close() error       { return nil }
 
-func TestMTRErrorRestoresCursorWithoutFinalRefresh(t *testing.T) {
+func TestTraceErrorRestoresCursorWithoutFinalRefresh(t *testing.T) {
 	client := &fakeTaskAPIClient{}
 	client.subscribe = func(_ context.Context, _ taskclient.Transport, handle func(task.StreamMessage) error) (taskclient.SubscribeReport, error) {
 		if err := handle(rendererProbe(t, client.created, "probe.traceroute.hop.v1", 1, 1, 1, "ok", 1000000)); err != nil {
@@ -95,8 +95,7 @@ func TestMTRErrorRestoresCursorWithoutFinalRefresh(t *testing.T) {
 	spec := task.Spec{Sources: []task.SourceSpec{{NodeName: "S1"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "192.0.2.1"}}, Count: 1, IntervalMS: 1, PacketTimeoutMS: 100}
 	var output bytes.Buffer
 	err := runMeasurement(context.Background(), client, task.KindTraceroute, spec, taskclient.TransportWebRTC, func(created task.Task) measurementRenderer {
-		renderer := newMTRRenderer(&output, created)
-		renderer.interactive = true
+		renderer := newTraceRendererWithCapabilities(&output, created, outputCapabilities{interactive: true, width: 80})
 		return renderer
 	})
 	if err == nil || !strings.HasSuffix(output.String(), "\x1b[?25h") {

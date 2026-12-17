@@ -7,6 +7,7 @@ require (
 	github.com/AzureAD/microsoft-authentication-library-for-go v1.7.1
 	github.com/alecthomas/kong v1.13.0
 	github.com/coreos/go-oidc/v3 v3.18.0
+	github.com/creack/pty v1.1.9
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/go-telegram/bot v1.17.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
@@ -16,6 +17,7 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/jhillyerd/enmime v1.3.0
 	github.com/joho/godotenv v1.5.1
+	github.com/mattn/go-runewidth v0.0.15
 	github.com/modelcontextprotocol/go-sdk v1.5.0
 	github.com/oschwald/maxminddb-golang/v2 v2.2.0
 	github.com/pion/ice/v4 v4.4.10
@@ -26,6 +28,7 @@ require (
 	github.com/tdewolff/canvas v0.0.0-20260406091912-5d4f7059846e
 	go.mongodb.org/mongo-driver/v2 v2.11.0
 	golang.org/x/net v0.58.0
+	golang.org/x/term v0.45.0
 )
 
 require (
@@ -54,7 +57,6 @@ require (
 	github.com/kolesa-team/go-webp v1.0.5 // indirect
 	github.com/kr/text v0.2.0 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect
-	github.com/mattn/go-runewidth v0.0.15 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/olekukonko/tablewriter v0.0.5 // indirect
 	github.com/pion/datachannel v1.6.4 // indirect

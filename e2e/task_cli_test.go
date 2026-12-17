@@ -117,17 +117,17 @@ func TestTaskCLIOverWebRTCAndNDJSONWithMongoDB(t *testing.T) {
 			if !strings.Contains(traceOutput.String(), "traceroute to 192.0.2.1 from mock-source, 3 hops max") || !strings.Contains(traceOutput.String(), "hop-1.mock.invalid") {
 				t.Fatalf("traceroute output = %s", traceOutput.String())
 			}
-			var mtrOutput bytes.Buffer
-			mtr := &pkgcli.TaskMTRCmd{Count: 2, FirstTTL: 1, MaxHops: 3, Target: "192.0.2.1"}
-			mtr.Probe.Source = []string{"mock-source"}
-			mtr.Probe.Transport = transport
-			mtr.Probe.Interval = time.Millisecond
-			mtr.Probe.Timeout = 100 * time.Millisecond
-			if err := mtr.RunWithClient(ctx, client, &mtrOutput); err != nil {
+			var repeatedTraceOutput bytes.Buffer
+			repeatedTrace := &pkgcli.TaskTraceCmd{Count: 2, FirstTTL: 1, MaxHops: 3, Target: "192.0.2.1"}
+			repeatedTrace.Probe.Source = []string{"mock-source"}
+			repeatedTrace.Probe.Transport = transport
+			repeatedTrace.Probe.Interval = time.Millisecond
+			repeatedTrace.Probe.Timeout = 100 * time.Millisecond
+			if err := repeatedTrace.RunWithClient(ctx, client, &repeatedTraceOutput); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(mtrOutput.String(), "HOST: mock-source") || !strings.Contains(mtrOutput.String(), "Loss%") {
-				t.Fatalf("MTR output = %s", mtrOutput.String())
+			if !strings.Contains(repeatedTraceOutput.String(), "traceroute to 192.0.2.1 from mock-source") || !strings.Contains(repeatedTraceOutput.String(), "Stats (Rx/Tx/Loss)") {
+				t.Fatalf("repeated traceroute output = %s", repeatedTraceOutput.String())
 			}
 			assertPersistedCLIResults(t, environment, 3)
 		})
@@ -189,23 +189,23 @@ func TestTaskCLIContinuousPingCanBeInterrupted(t *testing.T) {
 	}
 }
 
-func TestTaskCLIContinuousMTRCanBeInterrupted(t *testing.T) {
+func TestTaskCLIContinuousTraceCanBeInterrupted(t *testing.T) {
 	environment := newTestEnvironmentWithOptions(t, testEnvironmentOptions{mockTasks: true})
 	client := newTaskCLIClient(t, environment, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	time.AfterFunc(100*time.Millisecond, cancel)
 	var output bytes.Buffer
-	mtr := &pkgcli.TaskMTRCmd{Count: 0, FirstTTL: 1, MaxHops: 3, Target: "192.0.2.1"}
-	mtr.Probe.Source = []string{"mock-source"}
-	mtr.Probe.Transport = taskclient.TransportNDJSON
-	mtr.Probe.Interval = time.Millisecond
-	mtr.Probe.Timeout = 100 * time.Millisecond
-	if err := mtr.RunWithClient(ctx, client, &output); err != nil {
+	trace := &pkgcli.TaskTraceCmd{Count: 0, FirstTTL: 1, MaxHops: 3, Target: "192.0.2.1"}
+	trace.Probe.Source = []string{"mock-source"}
+	trace.Probe.Transport = taskclient.TransportNDJSON
+	trace.Probe.Interval = time.Millisecond
+	trace.Probe.Timeout = 100 * time.Millisecond
+	if err := trace.RunWithClient(ctx, client, &output); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(output.String(), "HOST: mock-source") || !strings.Contains(output.String(), "Loss%") {
-		t.Fatalf("interrupted continuous MTR output = %s", output.String())
+	if !strings.Contains(output.String(), "traceroute to 192.0.2.1 from mock-source") || !strings.Contains(output.String(), "Stats (Rx/Tx/Loss)") {
+		t.Fatalf("interrupted continuous traceroute output = %s", output.String())
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -217,7 +217,7 @@ func TestTaskCLIContinuousMTRCanBeInterrupted(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("continuous MTR after interruption = %+v", page.Items)
+			t.Fatalf("continuous traceroute after interruption = %+v", page.Items)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

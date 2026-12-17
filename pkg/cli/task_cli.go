@@ -43,8 +43,7 @@ type TaskCLICmd struct {
 
 	Sources SourcesCmd   `cmd:"sources" help:"List measurement sources"`
 	Ping    TaskPingCmd  `cmd:"ping" help:"Ping a host through CloudPing"`
-	Trace   TaskTraceCmd `cmd:"" name:"traceroute" aliases:"trace" help:"Trace the route to a host through CloudPing"`
-	MTR     TaskMTRCmd   `cmd:"mtr" help:"Show repeated route and latency statistics through CloudPing"`
+	Trace   TaskTraceCmd `cmd:"" name:"traceroute" aliases:"trace,mtr" help:"Trace the route to a host through CloudPing"`
 }
 
 func (c *TaskCLICmd) resolvedHubURL() string {
@@ -149,14 +148,6 @@ type TaskTraceCmd struct {
 	FirstTTL int        `name:"first-ttl" default:"1" help:"TTL of the first hop"`
 	MaxHops  int        `name:"max-hops" short:"m" default:"30" help:"Maximum TTL/hop"`
 	Target   string     `arg:"" name:"target" help:"Hostname or IP address to trace"`
-}
-
-type TaskMTRCmd struct {
-	Probe    probeFlags `embed:""`
-	Count    int        `name:"count" short:"c" default:"0" help:"Number of route measurement rounds; 0 means continuous"`
-	FirstTTL int        `name:"first-ttl" default:"1" help:"TTL of the first hop"`
-	MaxHops  int        `name:"max-hops" short:"m" default:"30" help:"Maximum TTL/hop"`
-	Target   string     `arg:"" name:"target" help:"Hostname or IP address to measure"`
 }
 
 func milliseconds(name string, value time.Duration) (int, error) {
@@ -315,41 +306,6 @@ func (cmd *TaskTraceCmd) runWithClientUI(ctx context.Context, client TaskAPIClie
 	spec.FirstTTL, spec.MaxHops = cmd.FirstTTL, cmd.MaxHops
 	return runMeasurementWithUI(ctx, client, task.KindTraceroute, spec, cmd.Probe.transport(), func(created task.Task) measurementRenderer {
 		return newTraceRenderer(out, created)
-	}, ui)
-}
-
-func (cmd *TaskMTRCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedContext) error {
-	ui := &cliUI{out: os.Stdout}
-	ui.banner(sharedCtx.BuildVersion)
-	client, err := root.newClient()
-	if err != nil {
-		return err
-	}
-	return runWithSignals(func(ctx context.Context) error {
-		return root.withDynamicSourceProgress(ctx, cmd.Probe, func(probe probeFlags) error {
-			updated := *cmd
-			updated.Probe = probe
-			return updated.runWithClientUI(ctx, client, os.Stdout, ui)
-		}, ui)
-	})
-}
-
-func (cmd *TaskMTRCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
-	return cmd.runWithClientUI(ctx, client, out, nil)
-}
-
-func (cmd *TaskMTRCmd) runWithClientUI(ctx context.Context, client TaskAPIClient, out io.Writer, ui *cliUI) error {
-	count, err := taskCount(cmd.Count)
-	if err != nil {
-		return err
-	}
-	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, count)
-	if err != nil {
-		return err
-	}
-	spec.FirstTTL, spec.MaxHops = cmd.FirstTTL, cmd.MaxHops
-	return runMeasurementWithUI(ctx, client, task.KindTraceroute, spec, cmd.Probe.transport(), func(created task.Task) measurementRenderer {
-		return newMTRRenderer(out, created)
 	}, ui)
 }
 
