@@ -1,91 +1,41 @@
-"use client";
-
+import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import InitColorSchemeScript from "@mui/material/InitColorSchemeScript";
+import { AppRouterCacheProvider } from "@mui/material-nextjs/v16-appRouter";
+import { Providers } from "@/components/Providers";
+import { tokenVarsCSS } from "@/design/tokens";
+import { siteName } from "@/lib/site";
 import "./globals.css";
-import { CssBaseline, createTheme, ThemeProvider } from "@mui/material";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useSiteName } from "@/components/sitename";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
-});
+const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
+const geistMono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"] });
 
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
+export const metadata: Metadata = {
+  title: siteName,
+  description: "Ping and traceroute from distributed locations",
+};
 
-const queryClient = new QueryClient();
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#f5f6f8" },
+    { media: "(prefers-color-scheme: dark)", color: "#0b0d11" },
+  ],
+};
 
-const theme = createTheme({
-  colorSchemes: {
-    light: {
-      palette: {
-        background: {
-          default: "#f5f5f5",
-          paper: "#ffffff",
-        },
-      },
-    },
-    dark: true,
-  },
-  components: {
-    MuiCard: {
-      styleOverrides: {
-        root: {
-          borderRadius: 16,
-        },
-      },
-    },
-    MuiDialog: {
-      styleOverrides: {
-        paper: {
-          borderRadius: 16,
-        },
-      },
-    },
-    MuiButton: {
-      styleOverrides: {
-        root: {
-          borderRadius: 8,
-        },
-      },
-    },
-  },
-});
-
-function WithMUITheme(props: { children: React.ReactNode }) {
+export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <ThemeProvider theme={theme}>
-      <QueryClientProvider client={queryClient}>
-        <CssBaseline />
-        {props.children}
-      </QueryClientProvider>
-    </ThemeProvider>
-  );
-}
-
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
-  const { siteName } = useSiteName();
-  return (
-    <html lang="en">
+    // The color-scheme script sets an attribute on <html> before hydration.
+    <html lang="en" suppressHydrationWarning>
       <head>
-        <title key="mytitle">{siteName}</title>
-        <meta
-          key="mydescription"
-          name="description"
-          content="Web-based Ping & Traceroute Tool"
-        />
+        <style dangerouslySetInnerHTML={{ __html: tokenVarsCSS() }} />
       </head>
-      <body
-        className={`${geistSans.variable} ${geistMono.variable} antialiased`}
-      >
-        <WithMUITheme>{children}</WithMUITheme>
+      <body className={`${geistSans.variable} ${geistMono.variable}`}>
+        <InitColorSchemeScript defaultMode="system" />
+        <AppRouterCacheProvider>
+          <Providers>{children}</Providers>
+        </AppRouterCacheProvider>
       </body>
     </html>
   );

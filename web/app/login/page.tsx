@@ -1,23 +1,24 @@
 "use client";
 
 import {
-  Dialog,
-  DialogContent,
   Box,
   Button,
+  Card,
+  Stack,
   SvgIcon,
+  Typography,
   useColorScheme,
   useMediaQuery,
 } from "@mui/material";
-import PersonOutlineIcon from "@mui/icons-material/PersonOutline";
 import MicrosoftIcon from "@mui/icons-material/Microsoft";
+import PersonOutlineRounded from "@mui/icons-material/PersonOutlineRounded";
+import Image from "next/image";
+import { BrandMark } from "@/components/BrandMark";
+import { siteName } from "@/lib/site";
+import { useHydrated } from "@/lib/useHydrated";
+import iedonLoginSVG from "./iedon-login.svg";
 import kioubitLoginSVGDark from "./kioubit-login-dark.svg";
 import kioubitLoginSVGLight from "./kioubit-login-light.svg";
-import iedonLoginSVG from "./iedon-login.svg";
-import Image from "next/image";
-import { Fragment, ReactNode } from "react";
-
-const defaultIconLen = 20;
 
 function GitHubIcon(props: React.ComponentProps<typeof SvgIcon>) {
   return (
@@ -51,52 +52,30 @@ function GoogleIcon(props: React.ComponentProps<typeof SvgIcon>) {
 }
 
 function KioubitLoginIcon() {
-  const prefersDarkMode: boolean = useMediaQuery(
-    "(prefers-color-scheme: dark)"
+  const prefersDark = useMediaQuery("(prefers-color-scheme: dark)");
+  const { mode } = useColorScheme();
+  const hydrated = useHydrated();
+  // The first render matches the server; the scheme-specific asset follows after mount.
+  const dark = hydrated && (mode === "dark" || (mode !== "light" && prefersDark));
+  return (
+    <Image
+      width={20}
+      height={20}
+      alt=""
+      src={dark ? kioubitLoginSVGDark : kioubitLoginSVGLight}
+    />
   );
-  const colorScheme = useColorScheme();
-  const color: "light" | "dark" =
-    colorScheme.mode === "dark"
-      ? "dark"
-      : colorScheme.mode === "light"
-      ? "light"
-      : colorScheme.mode === "system"
-      ? prefersDarkMode
-        ? "dark"
-        : "light"
-      : "dark";
-
-  if (color === "dark") {
-    return (
-      <Image
-        width={defaultIconLen}
-        height={defaultIconLen}
-        alt={"Kioubit Auth"}
-        src={kioubitLoginSVGDark}
-      />
-    );
-  } else {
-    return (
-      <Image
-        width={defaultIconLen}
-        height={defaultIconLen}
-        alt={"Kioubit Auth"}
-        src={kioubitLoginSVGLight}
-      />
-    );
-  }
 }
 
 interface LoginOption {
-  icon: () => ReactNode;
   name: string;
-  displayName: string;
-  label?: string;
+  icon: () => React.ReactNode;
+  label: string;
   loginURL: string;
 }
 
-// Existing public environment entries now act only as provider feature flags.
-// Every authentication action stays on the same Hub under /api/login.
+// Public environment entries act only as provider feature flags. Every
+// authentication action stays on the same Hub under /api/login.
 function hubLoginURL(configured: string | undefined, path: string): string {
   return configured ? `/api/login/${path}` : "";
 }
@@ -105,105 +84,90 @@ const loginOptions: LoginOption[] = [
   {
     name: "github",
     icon: () => <GitHubIcon />,
-    displayName: "Github",
+    label: "Continue with GitHub",
     loginURL: hubLoginURL(process.env["NEXT_PUBLIC_GITHUB_LOGIN_URL"], "as/github/start"),
   },
   {
     name: "google",
     icon: () => <GoogleIcon />,
-    displayName: "Google",
+    label: "Continue with Google",
     loginURL: hubLoginURL(process.env["NEXT_PUBLIC_GOOGLE_LOGIN_URL"], "as/google/start"),
   },
   {
     name: "entra",
     icon: () => <MicrosoftIcon />,
-    displayName: "Entra ID",
+    label: "Continue with Entra ID",
     loginURL: hubLoginURL(process.env["NEXT_PUBLIC_ENTRA_LOGIN_URL"], "as/entra/start"),
   },
   {
     name: "iedon",
     icon: () => (
-      <Image
-        width={defaultIconLen}
-        height={defaultIconLen}
-        alt={"iEdon Auth"}
-        src={iedonLoginSVG}
-      />
+      <Image width={20} height={20} alt="" src={iedonLoginSVG} />
     ),
-    displayName: "iEdon",
+    label: "Continue with iEdon",
     loginURL: hubLoginURL(process.env["NEXT_PUBLIC_IEDON_LOGIN_URL"], "as/iedon/start"),
   },
   {
     name: "kioubit",
     icon: () => <KioubitLoginIcon />,
-    displayName: "Kioubit",
+    label: "Continue with Kioubit",
     loginURL: hubLoginURL(process.env["NEXT_PUBLIC_KIOUBIT_LOGIN_URL"], "as/kioubit/start"),
   },
   {
     name: "visitor",
-    icon: () => <PersonOutlineIcon />,
-    displayName: "",
-    label: "Sign in as Visitor",
+    icon: () => <PersonOutlineRounded />,
+    label: "Continue as a visitor",
     loginURL: hubLoginURL(process.env["NEXT_PUBLIC_VISITOR_LOGIN_URL"], "as/visitor"),
   },
 ];
 
 export default function LoginPage() {
-  const handleLogin = (loginURL: string) => {
-    if (loginURL) {
-      window.location.assign(loginURL);
-    } else {
-      alert("no supported");
-    }
-  };
-
-  const activeLoginOptions = loginOptions.filter((option) => !!option.loginURL);
-
+  const active = loginOptions.filter((option) => Boolean(option.loginURL));
   return (
-    <Dialog
-      open
-      fullWidth
-      maxWidth="xs"
-      onClose={() => {
-        // ignore cancle event here
+    <Box
+      sx={{
+        minHeight: "100vh",
+        display: "grid",
+        placeItems: "center",
+        px: 2,
+        py: 6,
+        backgroundColor: "var(--cp-page)",
       }}
     >
-      <DialogContent sx={{ py: 4 }}>
-        <Box
-          sx={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 2,
-            alignItems: "stretch",
-          }}
-        >
-          {activeLoginOptions.length > 0 ? (
-            activeLoginOptions.map((option) => (
-              <Fragment key={option.name}>
+      <Card sx={{ width: "100%", maxWidth: 380, p: { xs: 3, sm: 4 } }}>
+        <Stack spacing={3}>
+          <Stack spacing={1.25} alignItems="center" textAlign="center">
+            <BrandMark />
+            <Typography component="h1" sx={{ fontSize: 20, fontWeight: 650, letterSpacing: "-0.015em" }}>
+              Sign in to {siteName}
+            </Typography>
+            <Typography variant="body2" color="text.secondary">
+              Choose how you would like to continue.
+            </Typography>
+          </Stack>
+          <Stack spacing={1.25}>
+            {active.length > 0 ? (
+              active.map((option) => (
                 <Button
+                  key={option.name}
                   variant="outlined"
                   size="large"
+                  fullWidth
                   startIcon={option.icon()}
-                  onClick={() => handleLogin(option.loginURL)}
-                  sx={{ textTransform: "none" }}
+                  onClick={() => window.location.assign(option.loginURL)}
+                  sx={{ justifyContent: "flex-start", px: 2.5, color: "var(--cp-text)" }}
                 >
-                  {option.label || `Sign in with ${option.displayName}`}
+                  {option.label}
                 </Button>
-              </Fragment>
-            ))
-          ) : (
-            <Box
-              sx={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              No viable login options.
-            </Box>
-          )}
-        </Box>
-      </DialogContent>
-    </Dialog>
+              ))
+            ) : (
+              <Typography variant="body2" color="text.secondary" textAlign="center">
+                No sign-in methods are enabled on this server.
+              </Typography>
+            )}
+          </Stack>
+        </Stack>
+      </Card>
+    </Box>
   );
 }
