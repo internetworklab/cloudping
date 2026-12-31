@@ -21,6 +21,28 @@ CloudPing is a web-based ping and traceroute tool that provides an easy-to-use i
 - BGP Route Lookup via MRT data
 - Prometheus Metrics
 
+### Client support matrix
+
+This matrix covers probe and query types only. `Y` means the probe or query type is fully or reasonably fully usable, `Y[n]` means usable with a significant limitation described in note `n`, and `N` means unsupported. A blank cell means not applicable or not implementable in principle.
+
+| Client | Ping | Traceroute | TCP Ping | DNS | HTTP | IPInfo Query | MRT Route Query |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Web | Y | Y | N | N | N | Y[1] | Y[2] |
+| CLI | Y | Y | N | N | N | Y[1] | N |
+| Bot | Y[3] | Y[3] | N | N | N | N | N |
+| TUI | Y[3] | Y[3] | N | N | N | N | N |
+| MCP | Y[5] | Y[5] | N | N | N | Y[4] | N |
+
+Some features remain unsupported because the project is in a transitional window of a broad, architecture-wide refactor, and migration is not yet complete.
+
+Partial-support notes:
+
+- [1] Web and CLI accept multiple IPs per query, but only one logical provider group per request; users cannot fan out one query to every provider at once.
+- [2] Web exposes MRT only when `NEXT_PUBLIC_ENABLE_ROUTE_QUERY=true` is set at build time; the entry is hidden by default and requires a separately operated MRT service, PostgreSQL, and ingestion.
+- [3] Bot and TUI accept one target per measurement and use bounded, non-streaming execution: at most five Ping rounds, two Traceroute rounds, four sources, and 45 seconds, returning only the final text frame.
+- [4] MCP accepts only one IP address per IPInfo query, although it can query selected or all providers.
+- [5] MCP measurements are bounded to at most four sources and four targets, five Ping rounds, two Traceroute rounds, and 45 seconds.
+
 ## Architecture
 
 CloudPing separates access adapters, the hub, remote agents, and independent data services:

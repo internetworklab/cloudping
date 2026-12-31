@@ -20,7 +20,7 @@ Every substantial conversation must be completed end to end: create at most one 
 
 **No 流水账 and no micro-operation notes.** Never create a note for each event, small change, subtask, command, tool call, review round, failed attempt, retest, commit fix, file merge, or other micro-operation. The single conversation note is a concise decision and outcome summary, not an activity log; update it only with material decisions, final results, and unresolved risks.
 
-The canonical location for all notes is **`.ai/memories/`**. Only when the conversation has no note and one is warranted, use the next unused numbered filename, such as `6.md` after notes `1.md` through `5.md`. The historical `.ai/memory/sessions/` notes have been migrated into this directory with their original numbers preserved. Do not recreate the old path or renumber/rewrite historical notes merely for consistency.
+The canonical location for all notes is **`.ai/memories/`**. Only when the conversation has no note and one is warranted, inspect the directory and choose a new numbered filename that does not collide with any existing note. The historical `.ai/memory/sessions/` notes were migrated into this directory, and their substantive content is now consolidated in the surviving notes. Do not recreate the old path or renumber surviving notes merely for consistency.
 
 For substantial work:
 
