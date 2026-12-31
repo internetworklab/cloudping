@@ -2,15 +2,16 @@ package pinger
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log"
-	"math/rand"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/internetworklab/cloudping/pkg/probe"
+	"github.com/internetworklab/cloudping/pkg/probe/rawtransport"
 	pkgratelimit "github.com/internetworklab/cloudping/pkg/ratelimit"
 	pkgtcping "github.com/internetworklab/cloudping/pkg/tcping"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
@@ -22,36 +23,8 @@ type TCPSYNPinger struct {
 	OnReceived   pkgtcping.TCPSYNSenderHook
 	RespondRange []net.IPNet
 	RateLimiter  pkgratelimit.RateLimiter
-}
 
-func throttleTicker(ctx context.Context, src <-chan time.Time, rateLimit pkgratelimit.RateLimiter) <-chan time.Time {
-	inC, outC := rateLimit.GetIO(ctx)
-
-	tick := make(chan time.Time)
-
-	go func() {
-		defer close(tick)
-		for t := range outC {
-			tick <- t.(time.Time)
-		}
-	}()
-
-	go func(ctx context.Context) {
-		defer close(inC)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case t, ok := <-src:
-				if !ok {
-					return
-				}
-				inC <- t
-			}
-		}
-	}(ctx)
-
-	return tick
+	newSender func(context.Context, net.IP) (pkgtcping.Sender, error)
 }
 
 func (pinger *TCPSYNPinger) getHostAndPort(ctx context.Context, destination string) (net.IP, int, error) {
@@ -59,183 +32,125 @@ func (pinger *TCPSYNPinger) getHostAndPort(ctx context.Context, destination stri
 	if destination == "" {
 		return nil, 0, fmt.Errorf("destination is required")
 	}
-
 	host, port, err := net.SplitHostPort(destination)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to split host and port from destination %s: %v", destination, err)
 	}
-
 	resolver := pkgutils.NewCustomResolver(pinger.PingRequest.Resolver, 10*time.Second)
 	dstIPAddr, err := pkgutils.SelectDstIP(ctx, resolver, host, pinger.PingRequest.PreferV4, pinger.PingRequest.PreferV6, pinger.RespondRange)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to select dst ip: %v", err)
 	}
-
 	if dstIPAddr == nil {
 		return nil, 0, fmt.Errorf("no dst ip available for %s", host)
 	}
-
-	dstIP := dstIPAddr.IP
 	dstPort, err := strconv.Atoi(port)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to convert port to int: %v", err)
 	}
-	return dstIP, dstPort, nil
+	return dstIPAddr.IP, dstPort, nil
+}
+
+func (pinger *TCPSYNPinger) senderFor(ctx context.Context, dstIP net.IP) (pkgtcping.Sender, error) {
+	if pinger.newSender != nil {
+		return pinger.newSender(ctx, dstIP)
+	}
+	config := &pkgtcping.TCPSYNSenderConfig{OnSent: pinger.OnSent}
+	if dstIP.To4() == nil {
+		return pkgtcping.NewTCPSYNSender6(ctx, config)
+	}
+	return pkgtcping.NewTCPSYNSender(ctx, config)
+}
+
+func tcpEventFromTrack(track probe.Track) (pkgtcping.TrackerEvent, error) {
+	receipt, ok := track.State.(*pkgtcping.TCPSYNSentReceipt)
+	if !ok {
+		return pkgtcping.TrackerEvent{}, fmt.Errorf("unexpected TCP probe state %T", track.State)
+	}
+	snapshot := &pkgtcping.TCPSYNSentReceipt{
+		Seq: track.Request.Seq - 1, SrcIP: receipt.SrcIP, SrcPort: receipt.SrcPort,
+		Request: receipt.Request, SentAt: track.SentAt, SentTTL: track.Request.TTL,
+	}
+	eventType := pkgtcping.TrackerEVTimeout
+	if len(track.Replies) > 0 {
+		last := track.Replies[len(track.Replies)-1]
+		pkt, ok := last.Value.(*pkgtcping.PacketInfo)
+		if !ok {
+			return pkgtcping.TrackerEvent{}, fmt.Errorf("unexpected TCP reply type %T", last.Value)
+		}
+		snapshot.ReceivedAt = last.ReceivedAt
+		snapshot.ReceivedPkt = pkt
+		snapshot.RTT = last.RTT
+		eventType = pkgtcping.TrackerEVReceived
+	}
+	return pkgtcping.TrackerEvent{Type: eventType, Details: snapshot}, nil
+}
+
+func (pinger *TCPSYNPinger) pingTarget(ctx context.Context, destination string, evCh chan<- PingEvent) {
+	dstIP, dstPort, err := pinger.getHostAndPort(ctx, destination)
+	if err != nil {
+		select {
+		case evCh <- PingEvent{Error: err}:
+		case <-ctx.Done():
+		}
+		return
+	}
+	sender, err := pinger.senderFor(ctx, dstIP)
+	if err != nil {
+		select {
+		case evCh <- PingEvent{Error: fmt.Errorf("failed to create tcp syn sender: %w", err)}:
+		case <-ctx.Done():
+		}
+		return
+	}
+	driver := rawtransport.NewTCP(ctx, sender, dstPort, pinger.RateLimiter)
+	timeout := time.Duration(pinger.PingRequest.PktTimeoutMilliseconds) * time.Millisecond
+	interval := time.Duration(pinger.PingRequest.IntvMilliseconds) * time.Millisecond
+	planner := newRequestPlanner(probe.ProtocolTCPSYN, pinger.PingRequest, net.IPAddr{IP: dstIP}, dstPort, nil, timeout)
+	count := -1
+	if pinger.PingRequest.TotalPkts != nil {
+		count = *pinger.PingRequest.TotalPkts
+	}
+	engine := probe.Engine{Count: count, InitialDelay: interval, Interval: interval, Timeout: timeout, EventBuffer: 16}
+	err = engine.Run(ctx, driver, planner.next, func(event probe.Event) error {
+		tcpEvent, err := tcpEventFromTrack(event.Track)
+		if err != nil {
+			return err
+		}
+		if event.Kind == probe.EventReceived && pinger.OnReceived != nil && tcpEvent.Details.ReceivedPkt != nil {
+			pkt := tcpEvent.Details.ReceivedPkt
+			pinger.OnReceived(ctx, pkt.SrcIP, int(pkt.TCP.SrcPort), pkt.DstIP, int(pkt.TCP.DstPort), pkt.Size)
+		}
+		select {
+		case evCh <- PingEvent{Data: tcpEvent}:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		select {
+		case evCh <- PingEvent{Error: err}:
+		case <-ctx.Done():
+		}
+	}
 }
 
 func (pinger *TCPSYNPinger) Ping(ctx context.Context) <-chan PingEvent {
-	// pre-allocate 1 slot for error reporting, so that it can exit once there is an error
 	evCh := make(chan PingEvent, 1)
 	go func() {
 		wg := &sync.WaitGroup{}
-		defer func(wg *sync.WaitGroup) {
+		defer func() {
 			wg.Wait()
 			close(evCh)
-		}(wg)
-
+		}()
 		for _, destination := range pinger.PingRequest.Targets {
 			wg.Add(1)
-			go func(destination string) {
+			go func(target string) {
 				defer wg.Done()
-
-				dstIP, dstPort, err := pinger.getHostAndPort(ctx, destination)
-				if err != nil {
-					evCh <- PingEvent{Error: fmt.Errorf("failed to get host and port: %v", err)}
-					return
-				}
-
-				var sender pkgtcping.Sender
-				senderConfig := &pkgtcping.TCPSYNSenderConfig{
-					OnSent: pinger.OnSent,
-				}
-				if dstIP.To4() == nil {
-					sender6, err := pkgtcping.NewTCPSYNSender6(ctx, senderConfig)
-					if err != nil {
-						evCh <- PingEvent{Error: fmt.Errorf("failed to create ipv6 tcp syn sender: %v", err)}
-						return
-					}
-					defer sender6.Close()
-					sender = sender6
-				} else {
-					sender4, err := pkgtcping.NewTCPSYNSender(ctx, senderConfig)
-					if err != nil {
-						evCh <- PingEvent{Error: fmt.Errorf("failed to create ipv4 tcp syn sender: %v", err)}
-						return
-					}
-					defer sender4.Close()
-					sender = sender4
-				}
-
-				trackerConfig := &pkgtcping.TrackerConfig{}
-				tracker := pkgtcping.NewTracker(trackerConfig)
-				tracker.Run(ctx)
-
-				intvMs := pinger.PingRequest.IntvMilliseconds
-				ticker := time.NewTicker(time.Duration(intvMs) * time.Millisecond)
-				tick := ticker.C
-				if pinger.RateLimiter != nil {
-					tick = throttleTicker(ctx, ticker.C, pinger.RateLimiter)
-				}
-
-				pktTimeoutMs := pinger.PingRequest.PktTimeoutMilliseconds
-				pktTimeout := time.Duration(pktTimeoutMs) * time.Millisecond
-
-				defer ticker.Stop()
-				allConfirmedCh := make(chan interface{})
-				defer func() {
-					log.Printf("Waiting for all un-acked tcp syn packets to be acked")
-					<-allConfirmedCh
-					log.Printf("All un-acked tcp syn packets are acked")
-				}()
-
-				go func() {
-					defer log.Printf("Exiting tcp syn filtering goroutine")
-
-					requireSYN := true
-					requireACK := true
-					filteredCh := pkgtcping.FilterPackets(sender.GetPackets(), &pkgtcping.FilterRequirements{
-						SYN:     &requireSYN,
-						ACK:     &requireACK,
-						SrcPort: &dstPort,
-					})
-					for {
-						select {
-						case <-ctx.Done():
-							return
-						case pkgInfo, ok := <-filteredCh:
-							if !ok {
-								return
-							}
-							tracker.MarkReceived(pkgInfo)
-						}
-					}
-				}()
-
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case event, ok := <-tracker.EventC:
-						if !ok {
-							return
-						}
-						if event.Type != pkgtcping.TrackerEVReceived && event.Type != pkgtcping.TrackerEVTimeout {
-							log.Printf("received unexpected event type: %v", event.Type)
-							continue
-						}
-
-						if event.Type == pkgtcping.TrackerEVReceived && event.Details != nil {
-							if receivedPkt := event.Details.ReceivedPkt; receivedPkt != nil && pinger.OnReceived != nil {
-								pinger.OnReceived(
-									ctx,
-									receivedPkt.SrcIP,
-									int(receivedPkt.TCP.SrcPort),
-									receivedPkt.DstIP,
-									int(receivedPkt.TCP.DstPort),
-									receivedPkt.Size,
-								)
-							}
-						}
-
-						evCh <- PingEvent{Data: event}
-
-						if totalPkts := pinger.PingRequest.TotalPkts; totalPkts != nil {
-							if *totalPkts == event.Details.Seq+1 {
-								close(allConfirmedCh)
-								return
-							}
-						}
-					case _, ok := <-tick:
-						if !ok {
-							return
-						}
-						initSeqNum := rand.Uint32()
-						synRequest := &pkgtcping.TCPSYNRequest{
-							DstIP:   dstIP,
-							DstPort: dstPort,
-							Timeout: pktTimeout,
-							Seq:     initSeqNum,
-							Ack:     0,
-							Window:  0xffff,
-						}
-						receipt, err := sender.Send(ctx, synRequest, tracker)
-						if err != nil {
-							evCh <- PingEvent{Error: fmt.Errorf("failed to send tcp syn: %v", err)}
-							return
-						}
-
-						if totalPkts := pinger.PingRequest.TotalPkts; totalPkts != nil {
-							if receipt.Seq+1 == *totalPkts {
-								log.Printf("No more tcp syn packets to send")
-								ticker.Stop()
-							}
-						}
-					}
-				}
-
+				pinger.pingTarget(ctx, target, evCh)
 			}(destination)
 		}
-
 	}()
 	return evCh
 }

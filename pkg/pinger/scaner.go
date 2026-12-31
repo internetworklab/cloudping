@@ -4,12 +4,13 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"math"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
 	pkgmyprom "github.com/internetworklab/cloudping/pkg/myprom"
+	"github.com/internetworklab/cloudping/pkg/probe"
 	pkgratelimit "github.com/internetworklab/cloudping/pkg/ratelimit"
 	pkgraw "github.com/internetworklab/cloudping/pkg/raw"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
@@ -31,32 +32,109 @@ type IPProbeEvent struct {
 	Peer string
 }
 
-func (sp *SimpleBlockScanner) withRateLimiter(unthrottled <-chan net.IP, rateLimiter pkgratelimit.RateLimiter) <-chan net.IP {
-	// Use context.Background() so the rate limiter is NOT tied to any parent
-	// context lifecycle.  The only way to cancel it is closing the source channel
-	// (unthrottled), which triggers the deferred close(rlIn) below.
+func (sp *SimpleBlockScanner) withRateLimiter(ctx context.Context, unthrottled <-chan net.IP, rateLimiter pkgratelimit.RateLimiter) <-chan net.IP {
 	rlIn, rlOut := rateLimiter.GetIO(context.Background())
 
 	throttled := make(chan net.IP)
 
-	// Forward rate-limited items from the rate limiter output to the throttled channel.
 	go func() {
 		defer close(throttled)
-		for item := range rlOut {
-			throttled <- item.(net.IP)
+		for {
+			select {
+			case item, ok := <-rlOut:
+				if !ok {
+					return
+				}
+				select {
+				case throttled <- item.(net.IP):
+				case <-ctx.Done():
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 
-	// Feed items from the unthrottled channel into the rate limiter.
-	// When unthrottled closes, close rlIn to signal the rate limiter to stop.
 	go func() {
 		defer close(rlIn)
-		for ip := range unthrottled {
-			rlIn <- ip
+		for {
+			select {
+			case ip, ok := <-unthrottled:
+				if !ok {
+					return
+				}
+				select {
+				case rlIn <- ip:
+				case <-ctx.Done():
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 
 	return throttled
+}
+
+// flightCounter provides context-aware waiting without leaving a goroutine
+// blocked in sync.WaitGroup.Wait after cancellation.
+type flightCounter struct {
+	mu    sync.Mutex
+	count int
+	zero  chan struct{}
+}
+
+func newFlightCounter() *flightCounter {
+	zero := make(chan struct{})
+	close(zero)
+	return &flightCounter{zero: zero}
+}
+
+func (c *flightCounter) Add() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.count == 0 {
+		c.zero = make(chan struct{})
+	}
+	c.count++
+}
+
+func (c *flightCounter) Done() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.count == 0 {
+		return
+	}
+	c.count--
+	if c.count == 0 {
+		close(c.zero)
+	}
+}
+
+func (c *flightCounter) Wait(ctx context.Context) {
+	c.mu.Lock()
+	zero, count := c.zero, c.count
+	c.mu.Unlock()
+	if count == 0 {
+		return
+	}
+	select {
+	case <-zero:
+	case <-ctx.Done():
+	}
+}
+
+func waitScannerInterval(ctx context.Context, interval time.Duration) bool {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (sp *SimpleBlockScanner) Ping(ctx context.Context) <-chan PingEvent {
@@ -89,21 +167,19 @@ func (sp *SimpleBlockScanner) pingCIDR(ctx context.Context, ipCidrStr string) <-
 	counterStore := sp.CounterStore
 
 	go func() {
-		var goroutineWG sync.WaitGroup   // goroutine lifecycle
-		var inFlightPktWg sync.WaitGroup // in-flight pings awaiting pong or timeout
-		defer goroutineWG.Wait()         // 3. wait for all goroutines to exit
-		defer close(ch)                  // 2. close output channel
-		defer func() {                   // 1. wait for in-flight pings to settle
-			// Context-aware wait: when ctx is cancelled the tracker stops
-			// producing events, so we must not block on inFlightPktWg forever.
-			done := make(chan struct{})
-			go func() {
-				inFlightPktWg.Wait()
-				close(done)
-			}()
-			select {
-			case <-done:
-			case <-ctx.Done():
+		var goroutineWG sync.WaitGroup
+		inFlight := newFlightCounter()
+		var tracker *probe.Tracker
+		var transceiver pkgraw.GeneralICMPTransceiver
+		defer close(ch)
+		defer goroutineWG.Wait()
+		defer func() {
+			inFlight.Wait(ctx)
+			if tracker != nil {
+				tracker.Close()
+			}
+			if transceiver != nil {
+				_ = transceiver.Close()
 			}
 		}()
 
@@ -111,15 +187,7 @@ func (sp *SimpleBlockScanner) pingCIDR(ctx context.Context, ipCidrStr string) <-
 
 		pkgTimeout := time.Duration(pingRequest.PktTimeoutMilliseconds) * time.Millisecond
 		pkgInterval := time.Duration(pingRequest.IntvMilliseconds) * time.Millisecond
-		trackerConfig := &pkgraw.ICMPTrackerConfig{
-			PacketTimeout:                 pkgTimeout,
-			TimeoutChannelEventBufferSize: 2 * int(pkgTimeout.Seconds()/math.Max(1, pkgInterval.Seconds())),
-		}
-		tracker, err := pkgraw.NewICMPTracker(trackerConfig)
-		if err != nil {
-			log.Fatalf("failed to create ICMP tracker: %v", err)
-		}
-		tracker.Run(ctx)
+		tracker = probe.NewTracker(ctx, probe.TrackerConfig{Timeout: pkgTimeout, EventBuffer: 16})
 
 		nwAddr, ipNet, err := net.ParseCIDR(ipCidrStr)
 		if err != nil {
@@ -152,7 +220,6 @@ func (sp *SimpleBlockScanner) pingCIDR(ctx context.Context, ipCidrStr string) <-
 		useUDP := pingRequest.L4PacketType != nil && *pingRequest.L4PacketType == "udp"
 		udpPort := pingRequest.UDPDstPort
 
-		var transceiver pkgraw.GeneralICMPTransceiver
 		if nwAddr.To4() != nil {
 			icmp4tr, err := pkgraw.NewICMP4Transceiver(pkgraw.ICMP4TransceiverConfig{
 				UDPBasePort: udpPort,
@@ -196,7 +263,10 @@ func (sp *SimpleBlockScanner) pingCIDR(ctx context.Context, ipCidrStr string) <-
 					if !ok {
 						return
 					}
-					if err := tracker.MarkReceived(rxPkt.Seq, rxPkt); err != nil {
+					if err := tracker.MarkReceived(probe.Response{
+						Key: strconv.Itoa(rxPkt.Seq), Value: rxPkt, ReceivedAt: rxPkt.ReceivedAt,
+						Peer: rxPkt.Peer, LastHop: rxPkt.LastHop, PMTU: rxPkt.SetMTUTo,
+					}); err != nil {
 						log.Printf("failed to mark received for seq %d: %v", rxPkt.Seq, err)
 						return
 					}
@@ -210,22 +280,20 @@ func (sp *SimpleBlockScanner) pingCIDR(ctx context.Context, ipCidrStr string) <-
 			}
 		}()
 
-		// Tracker event drain goroutine: consume events from the tracker and
-		// forward them as PingEvents.  This runs independently so RecvEvC is
-		// always drained — preventing the deadlock cascade where RecvEvC fills
-		// up → tracker blocks → MarkReceived blocks → receiver goroutine blocks
-		// → transceiver blocks on outC → nobody reads inC.
+		// Tracker event drain goroutine: consume events from the shared tracker
+		// and forward them as PingEvents, keeping the receive path unblocked.
 		goroutineWG.Add(1)
 		go func() {
 			defer goroutineWG.Done()
-			for ev := range tracker.RecvEvC {
+			for ev := range tracker.Events() {
 				select {
-				case ch <- PingEvent{Data: sp.newProbeEvent(&ev)}:
-					inFlightPktWg.Done()
+				case ch <- PingEvent{Data: sp.newProbeEvent(ev.Track)}:
+					if ev.First {
+						inFlight.Done()
+					}
 				case <-ctx.Done():
 					// Context cancelled — stop draining. The defer in the
-					// parent goroutine handles the context-aware wait on
-					// inFlightPktWg so it won't deadlock.
+					// parent goroutine handles the context-aware in-flight wait.
 					return
 				}
 			}
@@ -235,7 +303,7 @@ func (sp *SimpleBlockScanner) pingCIDR(ctx context.Context, ipCidrStr string) <-
 		addressesChRaw := pkgutils.GetMemberAddresses32(ctx, *ipNet)
 		var addressesCh <-chan net.IP
 		if sp.RateLimiter != nil {
-			addressesCh = sp.withRateLimiter(addressesChRaw, sp.RateLimiter)
+			addressesCh = sp.withRateLimiter(ctx, addressesChRaw, sp.RateLimiter)
 		} else {
 			addressesCh = addressesChRaw
 		}
@@ -259,37 +327,58 @@ func (sp *SimpleBlockScanner) pingCIDR(ctx context.Context, ipCidrStr string) <-
 				pingRequest.TTL.Forward()
 
 				seq := numPktsSent + 1
+				sendCtx, cancelSend := context.WithTimeout(ctx, pkgTimeout)
 				req := pkgraw.ICMPSendRequest{
-					Seq: seq,
-					TTL: nextTTL,
-					Dst: dstIPAddr,
+					Seq:      seq,
+					TTL:      nextTTL,
+					Dst:      dstIPAddr,
+					Context:  sendCtx,
+					WireSent: make(chan time.Time, 1),
 				}
 
 				// MarkSent first, then actually send it.
 				// If we send before marking, and the reply arrives too early,
 				// the reply packet can't find the corresponding sent entry.
-				if err := tracker.MarkSent(req.Seq, req.TTL, &dstIPAddr); err != nil {
+				protocol := probe.ProtocolICMP
+				if useUDP {
+					protocol = probe.ProtocolUDP
+				}
+				trackRequest := probe.Request{Protocol: protocol, Seq: seq, TTL: nextTTL, Dst: dstIPAddr, Timeout: pkgTimeout}
+				if err := tracker.MarkSent(trackRequest, probe.Prepared{Key: strconv.Itoa(seq), State: req}); err != nil {
 					log.Printf("failed to mark sent for %s: %v", dstIPAddr, err)
+					cancelSend()
 					return
 				}
-				inFlightPktWg.Add(1)
+				inFlight.Add()
 
 				select {
 				case inC <- req:
-				case <-ctx.Done():
-					// MarkSent succeeded so the tracker has a pending entry,
-					// but we never sent the actual packet.  The tracker will
-					// eventually emit a timeout event for it — unless its Run
-					// loop also exits due to this same context cancellation.
-					// In either case we are on the ctx-cancelled path; the
-					// deferred in-flight wait selects ctx.Done() so there is
-					// no deadlock.
+				case <-sendCtx.Done():
+					tracker.Cancel(strconv.Itoa(seq))
+					inFlight.Done()
+					cancelSend()
 					return
 				}
 
+				select {
+				case sentAt := <-req.WireSent:
+					if err := tracker.MarkSentAt(strconv.Itoa(seq), sentAt); err != nil {
+						log.Printf("failed to handle early response for %s: %v", dstIPAddr, err)
+						cancelSend()
+						return
+					}
+				case <-sendCtx.Done():
+					tracker.Cancel(strconv.Itoa(seq))
+					inFlight.Done()
+					cancelSend()
+					return
+				}
+				cancelSend()
 				numPktsSent++
 				counterStore.LogPktSent(commonLabels)
-				<-time.After(pkgInterval)
+				if !waitScannerInterval(ctx, pkgInterval) {
+					return
+				}
 			}
 		}
 	}()
@@ -297,17 +386,13 @@ func (sp *SimpleBlockScanner) pingCIDR(ctx context.Context, ipCidrStr string) <-
 	return ch
 }
 
-func (sp *SimpleBlockScanner) newProbeEvent(ev *pkgraw.ICMPTrackerEntry) *IPProbeEvent {
+func (sp *SimpleBlockScanner) newProbeEvent(track probe.Track) *IPProbeEvent {
 	outEv := &IPProbeEvent{
 		RTT: -1,
 	}
-	if len(ev.ReceivedAt) > 0 {
-		tRx := ev.ReceivedAt[len(ev.ReceivedAt)-1]
-		tTx := ev.SentAt
-		outEv.RTT = tRx.Sub(tTx).Milliseconds()
+	if len(track.Replies) > 0 {
+		outEv.RTT = track.Replies[len(track.Replies)-1].RTT.Milliseconds()
 	}
-	if ev.OriginDstAddr != nil {
-		outEv.Peer = ev.OriginDstAddr.String()
-	}
+	outEv.Peer = track.Request.Dst.String()
 	return outEv
 }

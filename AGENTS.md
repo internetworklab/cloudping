@@ -14,17 +14,17 @@ CloudPing is a distributed network diagnostic and looking-glass platform. It pro
 
 ## Session-note workflow for substantial work
 
-Every substantial task must be completed end to end: start with at most one session note and finish by writing the outcome back to that same note. Simple tasks do not require a note; do not create one for a trivial or tightly scoped change. Stopping a review loop or another subtask does not stop the task.
+Every substantial conversation must be completed end to end: create at most one session note for the entire conversation and finish by writing the outcome back to that same note. Simple conversations do not require a note; do not create one for a trivial or tightly scoped change. Once a note exists, every later request, follow-up, review, documentation pass, commit, and context-compacted continuation in that conversation belongs to it.
 
-**One task = one note.** Never create multiple notes for the same task or its follow-up work. Implementation changes, review findings, fixes, test reruns, E2E acceptance, documentation updates, and amend/squash operations all belong in the original task note. Only a genuinely independent task may start a new note.
+**One conversation = at most one note, not one note per task or request.** Never create multiple notes in the same conversation, even for a seemingly independent follow-up. A context checkpoint or compaction, automatic continuation, new development phase, review/fix cycle, test rerun, E2E acceptance, documentation update, commit, amend/squash, or file merge never resets this limit. Before creating a note, check whether this conversation already has one; if it does, update that note instead. Only a new conversation may start another note.
 
-Do not create notes in a 流水账 style: no new note for each small change, subtask, command, review round, failed attempt, retest, commit fix, or file merge. The note is a decision and outcome summary, not an activity log.
+**No 流水账 and no micro-operation notes.** Never create a note for each event, small change, subtask, command, tool call, review round, failed attempt, retest, commit fix, file merge, or other micro-operation. The single conversation note is a concise decision and outcome summary, not an activity log; update it only with material decisions, final results, and unresolved risks.
 
-The canonical location for all notes is **`.ai/memories/`**. Use the next unused numbered filename, such as `6.md` after notes `1.md` through `5.md`. The historical `.ai/memory/sessions/` notes have been migrated into this directory with their original numbers preserved. Do not recreate the old path or renumber/rewrite historical notes merely for consistency.
+The canonical location for all notes is **`.ai/memories/`**. Only when the conversation has no note and one is warranted, use the next unused numbered filename, such as `6.md` after notes `1.md` through `5.md`. The historical `.ai/memory/sessions/` notes have been migrated into this directory with their original numbers preserved. Do not recreate the old path or renumber/rewrite historical notes merely for consistency.
 
 For substantial work:
 
-1. **Start or update the task's single note.** Add `title`, `date`, and `status` frontmatter when creating it. Record the request, scope, constraints, and current status; update this same note for all later work on the task.
+1. **Start or update the conversation's single note.** Add `title`, `date`, and `status` frontmatter only when creating it. Record the request, scope, constraints, and current status; update this same note for all later work in the conversation, including after context compaction.
 2. **Investigate before designing.** Read the relevant implementation, configuration, tests, and prior notes. Distinguish verified facts from assumptions and leads.
 3. **Write a short plan before executing it.** Record only the intended behavior, essential constraints, and validation approach. Do not turn the plan into a chronological action list.
 4. **Keep only material decisions and unresolved problems.** Do not keep chronological execution logs or record routine commands, routine validation, tool output, repeated reviews, or each intermediate action.
@@ -49,7 +49,7 @@ Notes are decision and outcome summaries, not 流水账. Keep them short and del
 1. Reviews must not be overly theoretical. Report issues only when they are reproducible or confirmed directly from code/configuration, with concrete evidence.
 2. Make the first review round as comprehensive as practical. Minimize review rounds; seven is a hard maximum, not a target.
 3. If issues remain after the seventh round, fix them directly instead of requesting another review cycle.
-4. Record material review findings and corrections in the task note.
+4. Record material review findings and corrections in the conversation's existing note; never create a review-specific note.
 
 ## Critical Architecture Rules
 

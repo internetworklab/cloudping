@@ -1,16 +1,15 @@
 package tcping
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"log"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
-	"github.com/google/btree"
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	pkgipinfo "github.com/internetworklab/cloudping/pkg/ipinfo"
@@ -63,272 +62,41 @@ type FilterRequirements struct {
 	SrcPort *int
 }
 
-func FilterPackets(rbCh <-chan *PacketInfo, requirements *FilterRequirements) <-chan *PacketInfo {
-	filteredCh := make(chan *PacketInfo)
-	go func() {
-		defer close(filteredCh)
-		for pktInfo := range rbCh {
-
-			packet := gopacket.NewPacket(pktInfo.Payload, layers.LayerTypeTCP, gopacket.Default)
-			if packet == nil {
-				continue
-			}
-
-			tcpLayer := packet.Layer(layers.LayerTypeTCP)
-			if tcpLayer == nil {
-				continue
-			}
-
-			tcp, ok := tcpLayer.(*layers.TCP)
-			if !ok || tcp == nil {
-				continue
-			}
-
-			if requirements.SYN != nil && tcp.SYN != *requirements.SYN {
-				continue
-			}
-
-			if requirements.ACK != nil && tcp.ACK != *requirements.ACK {
-				continue
-			}
-
-			if requirements.SrcPort != nil && int(tcp.SrcPort) != *requirements.SrcPort {
-				continue
-			}
-
-			newPacket := new(PacketInfo)
-			*newPacket = *pktInfo
-			newPacket.TCP = tcp
-
-			dataOffset := int(tcp.DataOffset) * 4
-			newPacket.TCPHeaderLen = &dataOffset
-
-			for _, opt := range tcp.Options {
-				if opt.OptionType == layers.TCPOptionKindMSS {
-					if len(opt.OptionData) == 2 {
-						mss := int(binary.BigEndian.Uint16(opt.OptionData))
-						newPacket.MSS = &mss
-					}
-				}
-			}
-
-			filteredCh <- newPacket
-		}
-	}()
-
-	return filteredCh
-}
-
-type TrackEntry struct {
-	Key   []byte
-	Value *TCPSYNSentReceipt
-}
-
-func (tent *TrackEntry) Less(other btree.Item) bool {
-	otherEntry, ok := other.(*TrackEntry)
-	if !ok {
-		panic("other is not a TrackEntry")
+// MatchPacket decodes one TCP packet without introducing a filtering goroutine.
+func MatchPacket(pktInfo *PacketInfo, requirements *FilterRequirements) (*PacketInfo, bool) {
+	if pktInfo == nil {
+		return nil, false
 	}
-
-	if len(tent.Key) != len(otherEntry.Key) {
-		panic(fmt.Sprintf("keys are not of the same length: %d != %d", len(tent.Key), len(otherEntry.Key)))
+	packet := gopacket.NewPacket(pktInfo.Payload, layers.LayerTypeTCP, gopacket.Default)
+	tcpLayer := packet.Layer(layers.LayerTypeTCP)
+	if tcpLayer == nil {
+		return nil, false
 	}
-
-	return bytes.Compare(tent.Key, otherEntry.Key) < 0
-}
-
-type ServiceRequest struct {
-	Fn func(ctx context.Context) error
-	// Result channel is provided by the caller
-	Result chan error
-}
-
-type TrackerEventType string
-
-const (
-	TrackerEVTimeout  TrackerEventType = "timeout"
-	TrackerEVReceived TrackerEventType = "received"
-)
-
-type TrackerEvent struct {
-	Type    TrackerEventType
-	Details *TCPSYNSentReceipt
-}
-
-type Tracker struct {
-	serviceChan chan chan ServiceRequest
-	EventC      chan TrackerEvent
-	store       *btree.BTree
-	counter     int
-}
-
-type TrackerConfig struct {
-	EVBufferSize *int
-	InitialSeq   *int
-}
-
-func NewTracker(config *TrackerConfig) *Tracker {
-	tracker := new(Tracker)
-	tracker.serviceChan = make(chan chan ServiceRequest)
-	tracker.store = btree.New(2)
-	tracker.EventC = make(chan TrackerEvent)
-	if config != nil {
-		if config.EVBufferSize != nil {
-			tracker.EventC = make(chan TrackerEvent, *config.EVBufferSize)
-		}
-		if config.InitialSeq != nil {
-			tracker.counter = *config.InitialSeq
+	tcp, ok := tcpLayer.(*layers.TCP)
+	if !ok || tcp == nil {
+		return nil, false
+	}
+	if requirements.SYN != nil && tcp.SYN != *requirements.SYN {
+		return nil, false
+	}
+	if requirements.ACK != nil && tcp.ACK != *requirements.ACK {
+		return nil, false
+	}
+	if requirements.SrcPort != nil && int(tcp.SrcPort) != *requirements.SrcPort {
+		return nil, false
+	}
+	newPacket := new(PacketInfo)
+	*newPacket = *pktInfo
+	newPacket.TCP = tcp
+	dataOffset := int(tcp.DataOffset) * 4
+	newPacket.TCPHeaderLen = &dataOffset
+	for _, opt := range tcp.Options {
+		if opt.OptionType == layers.TCPOptionKindMSS && len(opt.OptionData) == 2 {
+			mss := int(binary.BigEndian.Uint16(opt.OptionData))
+			newPacket.MSS = &mss
 		}
 	}
-	return tracker
-}
-
-func (tk *Tracker) Run(ctx context.Context) {
-	go func() {
-		defer close(tk.serviceChan)
-		defer close(tk.EventC)
-
-		for {
-			requestCh := make(chan ServiceRequest)
-			select {
-			case <-ctx.Done():
-				return
-			case tk.serviceChan <- requestCh:
-				request := <-requestCh
-				request.Result <- request.Fn(ctx)
-			}
-		}
-	}()
-}
-
-func encodePort(port int) []byte {
-	if port < 0 || port > 65535 {
-		panic("port is out of range")
-	}
-
-	portBytes := make([]byte, 2)
-	binary.BigEndian.PutUint16(portBytes, uint16(port))
-	return portBytes
-}
-
-func buildKey(srcIP net.IP, srcPort int, dstIP net.IP, dstPort int) []byte {
-	key := make([]byte, 0)
-	if srcIP.To4() == nil {
-		srcIP = srcIP.To16()
-		dstIP = dstIP.To16()
-		key = append(key, srcIP...)
-		key = append(key, encodePort(srcPort)...)
-		key = append(key, dstIP...)
-		key = append(key, encodePort(dstPort)...)
-	} else {
-		srcIP = srcIP.To4()
-		dstIP = dstIP.To4()
-		key = append(key, srcIP...)
-		key = append(key, encodePort(srcPort)...)
-		key = append(key, dstIP...)
-		key = append(key, encodePort(dstPort)...)
-	}
-
-	return key
-}
-
-func (tk *Tracker) handleTimeout(ent *TrackEntry) {
-
-	requestCh, ok := <-tk.serviceChan
-	if !ok {
-		log.Printf("tracker is closed")
-		return
-	}
-
-	request := ServiceRequest{
-		Result: make(chan error),
-		Fn: func(ctx context.Context) error {
-			if item := tk.store.Delete(&TrackEntry{Key: ent.Key}); item != nil {
-				ent, ok := item.(*TrackEntry)
-				if !ok {
-					panic("item is not a *TrackEntry")
-				}
-				tk.EventC <- TrackerEvent{Type: TrackerEVTimeout, Details: ent.Value}
-			}
-			return nil
-		},
-	}
-	requestCh <- request
-	if err := <-request.Result; err != nil {
-		log.Printf("failed to untrack: %v", err)
-	}
-
-}
-
-func (tk *Tracker) MarkSent(sentReceipt *TCPSYNSentReceipt) {
-	key := buildKey(sentReceipt.SrcIP, sentReceipt.SrcPort, sentReceipt.Request.DstIP, sentReceipt.Request.DstPort)
-
-	ent := &TrackEntry{Key: key, Value: sentReceipt}
-
-	requestCh, ok := <-tk.serviceChan
-	if !ok {
-		log.Printf("tracker is closed")
-		return
-	}
-
-	request := ServiceRequest{
-		Result: make(chan error),
-		Fn: func(ctx context.Context) error {
-			ent.Value.Seq = tk.counter
-			tk.counter++
-			tk.store.ReplaceOrInsert(ent)
-			go func() {
-				for range ent.Value.TimeoutC {
-					tk.handleTimeout(ent)
-				}
-			}()
-			return nil
-		},
-	}
-	requestCh <- request
-	if err := <-request.Result; err != nil {
-		log.Printf("failed to mark sent: %v", err)
-	}
-}
-
-func (tk *Tracker) MarkReceived(receivedPkt *PacketInfo) {
-	if receivedPkt == nil || receivedPkt.TCP == nil {
-		log.Printf("received packet is nil, or some inner headers are nil")
-		return
-	}
-	requestCh, ok := <-tk.serviceChan
-	if !ok {
-		log.Printf("tracker is closed")
-		return
-	}
-
-	key := buildKey(receivedPkt.DstIP, int(receivedPkt.TCP.DstPort), receivedPkt.SrcIP, int(receivedPkt.TCP.SrcPort))
-	receivedAt := time.Now()
-
-	request := ServiceRequest{
-		Fn: func(ctx context.Context) error {
-
-			if item := tk.store.Delete(&TrackEntry{Key: key}); item != nil {
-				ent, ok := item.(*TrackEntry)
-				if !ok {
-					panic("item is not a *TrackEntry")
-				}
-
-				ent.Value.ReceivedAt = receivedAt
-				ent.Value.ReceivedPkt = receivedPkt
-				ent.Value.ReceivedC <- receivedPkt
-				ent.Value.RTT = receivedAt.Sub(ent.Value.SentAt)
-				tk.EventC <- TrackerEvent{Type: TrackerEVReceived, Details: ent.Value}
-			}
-
-			return nil
-		},
-		Result: make(chan error),
-	}
-	requestCh <- request
-	if err := <-request.Result; err != nil {
-		log.Printf("failed to mark received: %v", err)
-	}
+	return newPacket, true
 }
 
 type TCPSYNSentReceipt struct {
@@ -341,18 +109,63 @@ type TCPSYNSentReceipt struct {
 	SentAt      time.Time
 	ReceivedAt  time.Time
 	ReceivedPkt *PacketInfo
-	TimeoutC    chan time.Time   `json:"-"`
-	ReceivedC   chan *PacketInfo `json:"-"`
 	RTT         time.Duration
 	SentTTL     int
+
+	listener    net.Listener
+	ipv4Header  *ipv4.Header
+	ipv6Control *ipv6.ControlMessage
+	frame       []byte
+	releaseOnce sync.Once
+}
+
+// TrackerEventType is retained as the public result discriminator used by the
+// existing Agent enrichment path. It no longer has a separate tracker behind it.
+type TrackerEventType string
+
+const (
+	TrackerEVTimeout  TrackerEventType = "timeout"
+	TrackerEVReceived TrackerEventType = "received"
+)
+
+type TrackerEvent struct {
+	Type    TrackerEventType
+	Details *TCPSYNSentReceipt
 }
 
 func NewTCPSYNSentReceipt(request *TCPSYNRequest) *TCPSYNSentReceipt {
-	receipt := new(TCPSYNSentReceipt)
-	receipt.TimeoutC = make(chan time.Time, 1)
-	receipt.ReceivedC = make(chan *PacketInfo, 1)
-	receipt.Request = request
-	return receipt
+	return &TCPSYNSentReceipt{Request: request}
+}
+
+// Release frees the source port reserved for this probe.
+func (receipt *TCPSYNSentReceipt) Release() {
+	receipt.releaseOnce.Do(func() {
+		if receipt.listener != nil {
+			_ = receipt.listener.Close()
+		}
+	})
+}
+
+func synKey(srcIP net.IP, srcPort int, dstIP net.IP, dstPort int, ack uint32) string {
+	source := net.JoinHostPort(srcIP.String(), strconv.Itoa(srcPort))
+	destination := net.JoinHostPort(dstIP.String(), strconv.Itoa(dstPort))
+	return fmt.Sprintf("%s|%s|%d", source, destination, ack)
+}
+
+// SYNRequestKey correlates a request with the expected SYN-ACK acknowledgement.
+func SYNRequestKey(receipt *TCPSYNSentReceipt) string {
+	if receipt == nil || receipt.Request == nil {
+		return ""
+	}
+	return synKey(receipt.SrcIP, receipt.SrcPort, receipt.Request.DstIP, receipt.Request.DstPort, receipt.Request.Seq+1)
+}
+
+// SYNResponseKey accepts only SYN-ACK packets and correlates their ACK number.
+func SYNResponseKey(pkt *PacketInfo) (string, bool) {
+	if pkt == nil || pkt.TCP == nil || !pkt.TCP.SYN || !pkt.TCP.ACK {
+		return "", false
+	}
+	return synKey(pkt.DstIP, int(pkt.TCP.DstPort), pkt.SrcIP, int(pkt.TCP.SrcPort), pkt.TCP.Ack), true
 }
 
 func (receipt *TCPSYNSentReceipt) String() string {
@@ -485,86 +298,79 @@ func buildTCPHdr(srcIP net.IP, srcPort int, dstIP net.IP, dstPort int, ttl int, 
 const tcpHdrLenNWords int = 5
 
 type Sender interface {
-	Send(ctx context.Context, request *TCPSYNRequest, tracker *Tracker) (*TCPSYNSentReceipt, error)
+	Prepare(*TCPSYNRequest) (*TCPSYNSentReceipt, error)
+	SendPrepared(context.Context, *TCPSYNSentReceipt) (time.Time, error)
+	Reset(context.Context, *TCPSYNSentReceipt, *PacketInfo) error
 	GetPackets() <-chan *PacketInfo
+	Close() error
 }
 
 type TCPSYNSender struct {
-	RawConn  *ipv4.RawConn
-	listener net.PacketConn
-	OnSent   TCPSYNSenderHook
+	RawConn   *ipv4.RawConn
+	listener  net.PacketConn
+	OnSent    TCPSYNSenderHook
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
-func (sender *TCPSYNSender) Send(ctx context.Context, request *TCPSYNRequest, tracker *Tracker) (*TCPSYNSentReceipt, error) {
-	rawConn := sender.RawConn
-	receipt := NewTCPSYNSentReceipt(request)
-
-	dstIP := request.DstIP
-	srcIP, err := getSrcIP(dstIP)
-	if err != nil {
-		return nil, fmt.Errorf("failed to determine src IP for %s: %v", dstIP.String(), err)
+func (sender *TCPSYNSender) Prepare(request *TCPSYNRequest) (*TCPSYNSentReceipt, error) {
+	if request == nil {
+		return nil, fmt.Errorf("tcp syn request is required")
 	}
-
+	receipt := NewTCPSYNSentReceipt(request)
+	srcIP, err := getSrcIP(request.DstIP)
+	if err != nil {
+		return nil, fmt.Errorf("failed to determine src IP for %s: %w", request.DstIP.String(), err)
+	}
 	tcpListener, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
-		log.Fatalf("failed to listen on tcp: %v", err)
+		return nil, fmt.Errorf("reserve tcp source port: %w", err)
 	}
-	localPort := tcpListener.Addr().(*net.TCPAddr).Port
+	receipt.listener = tcpListener
 	receipt.SrcIP = srcIP
-	receipt.SrcPort = localPort
-
-	var ttl int = defaultTTL
+	receipt.SrcPort = tcpListener.Addr().(*net.TCPAddr).Port
+	receipt.SentTTL = defaultTTL
 	if request.TTL != nil {
-		ttl = *request.TTL
+		receipt.SentTTL = *request.TTL
 	}
-	receipt.SentTTL = ttl
-
-	hdr, wb, err := buildTCPHdr(srcIP, localPort, dstIP, request.DstPort, ttl, true, false, request.Seq, request.Ack, request.Window)
+	receipt.ipv4Header, receipt.frame, err = buildTCPHdr(srcIP, receipt.SrcPort, request.DstIP, request.DstPort, receipt.SentTTL, true, false, request.Seq, request.Ack, request.Window)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build tcp syn: %v", err)
+		receipt.Release()
+		return nil, fmt.Errorf("failed to build tcp syn: %w", err)
 	}
-
-	tracker.MarkSent(receipt)
-
-	err = rawConn.WriteTo(hdr, wb, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to write syn to raw connection: %v", err)
-	}
-	receipt.SentAt = time.Now()
-	timer := time.NewTimer(request.Timeout)
-	if sender.OnSent != nil {
-		sender.OnSent(ctx, srcIP, localPort, dstIP, request.DstPort, len(wb)+ipv4.HeaderLen)
-	}
-
-	go func() {
-		defer tcpListener.Close()
-		defer timer.Stop()
-		defer close(receipt.TimeoutC)
-
-		select {
-		case time := <-timer.C:
-			receipt.TimeoutC <- time
-		case pkt, ok := <-receipt.ReceivedC:
-			if ok && pkt != nil && pkt.TCP != nil {
-				hdr, wb, err := buildTCPHdr(pkt.DstIP, int(pkt.TCP.DstPort), pkt.SrcIP, int(pkt.TCP.SrcPort), ttl, false, true, 0, 0, request.Window)
-				if err != nil {
-					log.Printf("failed to build tcp rst: %v", err)
-					return
-				}
-				err = rawConn.WriteTo(hdr, wb, nil)
-				if err != nil {
-					log.Printf("failed to write rst to raw connection: %v", err)
-				}
-				if sender.OnSent != nil {
-					sender.OnSent(ctx, pkt.DstIP, int(pkt.TCP.DstPort), pkt.SrcIP, int(pkt.TCP.SrcPort), len(wb)+ipv4.HeaderLen)
-				}
-			}
-			return
-		}
-	}()
 	return receipt, nil
 }
 
+func (sender *TCPSYNSender) SendPrepared(ctx context.Context, receipt *TCPSYNSentReceipt) (time.Time, error) {
+	if receipt == nil || receipt.ipv4Header == nil {
+		return time.Time{}, fmt.Errorf("invalid prepared tcp syn")
+	}
+	if err := sender.RawConn.WriteTo(receipt.ipv4Header, receipt.frame, nil); err != nil {
+		return time.Time{}, fmt.Errorf("failed to write syn to raw connection: %w", err)
+	}
+	receipt.SentAt = time.Now()
+	if sender.OnSent != nil {
+		sender.OnSent(ctx, receipt.SrcIP, receipt.SrcPort, receipt.Request.DstIP, receipt.Request.DstPort, len(receipt.frame)+ipv4.HeaderLen)
+	}
+	return receipt.SentAt, nil
+}
+
+func (sender *TCPSYNSender) Reset(ctx context.Context, receipt *TCPSYNSentReceipt, pkt *PacketInfo) error {
+	if receipt == nil || pkt == nil || pkt.TCP == nil {
+		return fmt.Errorf("invalid tcp syn response")
+	}
+	hdr, frame, err := buildTCPHdr(pkt.DstIP, int(pkt.TCP.DstPort), pkt.SrcIP, int(pkt.TCP.SrcPort), receipt.SentTTL, false, true, 0, 0, receipt.Request.Window)
+	if err != nil {
+		return fmt.Errorf("failed to build tcp rst: %w", err)
+	}
+	if err := sender.RawConn.WriteTo(hdr, frame, nil); err != nil {
+		return fmt.Errorf("failed to write rst to raw connection: %w", err)
+	}
+	if sender.OnSent != nil {
+		sender.OnSent(ctx, pkt.DstIP, int(pkt.TCP.DstPort), pkt.SrcIP, int(pkt.TCP.SrcPort), len(frame)+ipv4.HeaderLen)
+	}
+	return nil
+}
 func (sender *TCPSYNSender) GetPackets() <-chan *PacketInfo {
 	rawConn := sender.RawConn
 	rbCh := make(chan *PacketInfo)
@@ -592,7 +398,11 @@ func (sender *TCPSYNSender) GetPackets() <-chan *PacketInfo {
 			copy(pktInfo.Payload, payload)
 			pktInfo.TTL = int(hdr.TTL)
 			pktInfo.Size = hdr.TotalLen
-			rbCh <- pktInfo
+			select {
+			case rbCh <- pktInfo:
+			case <-sender.done:
+				return
+			}
 		}
 
 	}()
@@ -600,87 +410,82 @@ func (sender *TCPSYNSender) GetPackets() <-chan *PacketInfo {
 }
 
 func (sender *TCPSYNSender) Close() error {
-	return sender.listener.Close()
+	var err error
+	sender.closeOnce.Do(func() {
+		if sender.done != nil {
+			close(sender.done)
+		}
+		err = sender.listener.Close()
+	})
+	return err
 }
 
 type TCPSYNSender6 struct {
-	RawConn  *ipv6.PacketConn
-	listener net.PacketConn
-	OnSent   TCPSYNSenderHook
+	RawConn   *ipv6.PacketConn
+	listener  net.PacketConn
+	OnSent    TCPSYNSenderHook
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
-func (sender *TCPSYNSender6) Send(ctx context.Context, request *TCPSYNRequest, tracker *Tracker) (*TCPSYNSentReceipt, error) {
-	rawConn := sender.RawConn
-	receipt := NewTCPSYNSentReceipt(request)
-
-	dstIP := request.DstIP
-	srcIP, err := getSrcIP(dstIP)
-	if err != nil {
-		return nil, fmt.Errorf("failed to determine src IP for %s: %v", dstIP.String(), err)
+func (sender *TCPSYNSender6) Prepare(request *TCPSYNRequest) (*TCPSYNSentReceipt, error) {
+	if request == nil {
+		return nil, fmt.Errorf("tcp syn request is required")
 	}
-
+	receipt := NewTCPSYNSentReceipt(request)
+	srcIP, err := getSrcIP(request.DstIP)
+	if err != nil {
+		return nil, fmt.Errorf("failed to determine src IP for %s: %w", request.DstIP.String(), err)
+	}
 	tcpListener, err := net.Listen("tcp", "[::]:0")
 	if err != nil {
-		log.Fatalf("failed to listen on tcp: %v", err)
+		return nil, fmt.Errorf("reserve tcp source port: %w", err)
 	}
-	localPort := tcpListener.Addr().(*net.TCPAddr).Port
+	receipt.listener = tcpListener
 	receipt.SrcIP = srcIP
-	receipt.SrcPort = localPort
-
-	var ttl int = defaultTTL
+	receipt.SrcPort = tcpListener.Addr().(*net.TCPAddr).Port
+	receipt.SentTTL = defaultTTL
 	if request.TTL != nil {
-		ttl = *request.TTL
+		receipt.SentTTL = *request.TTL
 	}
-	receipt.SentTTL = ttl
-
-	wcm, wb, err := buildTCPHdr6(srcIP, localPort, dstIP, request.DstPort, ttl, true, false, 1000, 0)
+	receipt.ipv6Control, receipt.frame, err = buildTCPHdr6(srcIP, receipt.SrcPort, request.DstIP, request.DstPort, receipt.SentTTL, true, false, request.Seq, request.Ack)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build tcp syn: %v", err)
+		receipt.Release()
+		return nil, fmt.Errorf("failed to build tcp syn: %w", err)
 	}
-
-	tracker.MarkSent(receipt)
-
-	dstIPAddr := &net.IPAddr{IP: dstIP}
-	_, err = rawConn.WriteTo(wb, wcm, dstIPAddr)
-	if err != nil {
-		return nil, fmt.Errorf("failed to write syn to raw connection: %v", err)
-	}
-	receipt.SentAt = time.Now()
-	timer := time.NewTimer(request.Timeout)
-	if sender.OnSent != nil {
-		sender.OnSent(ctx, srcIP, localPort, dstIP, request.DstPort, len(wb)+ipv6.HeaderLen)
-	}
-
-	go func() {
-		defer tcpListener.Close()
-		defer timer.Stop()
-		defer close(receipt.TimeoutC)
-
-		select {
-		case time := <-timer.C:
-			receipt.TimeoutC <- time
-		case pkt, ok := <-receipt.ReceivedC:
-			if ok && pkt != nil && pkt.TCP != nil {
-				wcm, wb, err := buildTCPHdr6(pkt.DstIP, int(pkt.TCP.DstPort), pkt.SrcIP, int(pkt.TCP.SrcPort), ttl, false, true, 1000, 0)
-				if err != nil {
-					log.Printf("failed to build tcp rst: %v", err)
-					return
-				}
-				dstIPAddr := &net.IPAddr{IP: pkt.SrcIP}
-				_, err = rawConn.WriteTo(wb, wcm, dstIPAddr)
-				if err != nil {
-					log.Printf("failed to write rst to raw connection: %v", err)
-				}
-				if sender.OnSent != nil {
-					sender.OnSent(ctx, pkt.DstIP, int(pkt.TCP.DstPort), pkt.SrcIP, int(pkt.TCP.SrcPort), len(wb)+ipv6.HeaderLen)
-				}
-			}
-			return
-		}
-	}()
 	return receipt, nil
 }
 
+func (sender *TCPSYNSender6) SendPrepared(ctx context.Context, receipt *TCPSYNSentReceipt) (time.Time, error) {
+	if receipt == nil || receipt.ipv6Control == nil {
+		return time.Time{}, fmt.Errorf("invalid prepared tcp syn")
+	}
+	if _, err := sender.RawConn.WriteTo(receipt.frame, receipt.ipv6Control, &net.IPAddr{IP: receipt.Request.DstIP}); err != nil {
+		return time.Time{}, fmt.Errorf("failed to write syn to raw connection: %w", err)
+	}
+	receipt.SentAt = time.Now()
+	if sender.OnSent != nil {
+		sender.OnSent(ctx, receipt.SrcIP, receipt.SrcPort, receipt.Request.DstIP, receipt.Request.DstPort, len(receipt.frame)+ipv6.HeaderLen)
+	}
+	return receipt.SentAt, nil
+}
+
+func (sender *TCPSYNSender6) Reset(ctx context.Context, receipt *TCPSYNSentReceipt, pkt *PacketInfo) error {
+	if receipt == nil || pkt == nil || pkt.TCP == nil {
+		return fmt.Errorf("invalid tcp syn response")
+	}
+	control, frame, err := buildTCPHdr6(pkt.DstIP, int(pkt.TCP.DstPort), pkt.SrcIP, int(pkt.TCP.SrcPort), receipt.SentTTL, false, true, 0, 0)
+	if err != nil {
+		return fmt.Errorf("failed to build tcp rst: %w", err)
+	}
+	if _, err := sender.RawConn.WriteTo(frame, control, &net.IPAddr{IP: pkt.SrcIP}); err != nil {
+		return fmt.Errorf("failed to write rst to raw connection: %w", err)
+	}
+	if sender.OnSent != nil {
+		sender.OnSent(ctx, pkt.DstIP, int(pkt.TCP.DstPort), pkt.SrcIP, int(pkt.TCP.SrcPort), len(frame)+ipv6.HeaderLen)
+	}
+	return nil
+}
 func (sender *TCPSYNSender6) GetPackets() <-chan *PacketInfo {
 	rawConn := sender.RawConn
 	rbCh := make(chan *PacketInfo)
@@ -691,6 +496,7 @@ func (sender *TCPSYNSender6) GetPackets() <-chan *PacketInfo {
 
 		if err := rawConn.SetControlMessage(ipv6.FlagHopLimit|ipv6.FlagSrc|ipv6.FlagDst, true); err != nil {
 			log.Printf("failed to set control message: %v", err)
+			return
 		}
 
 		for {
@@ -700,6 +506,9 @@ func (sender *TCPSYNSender6) GetPackets() <-chan *PacketInfo {
 				return
 			}
 
+			if cm == nil || cm.Dst == nil {
+				continue
+			}
 			srcIP, ok := src.(*net.IPAddr)
 			if !ok {
 				log.Printf("failed to cast src to *net.IPAddr")
@@ -714,7 +523,11 @@ func (sender *TCPSYNSender6) GetPackets() <-chan *PacketInfo {
 			copy(pktInfo.Payload, rb[:n])
 			pktInfo.TTL = int(cm.HopLimit)
 			pktInfo.Size = n + ipv6.HeaderLen
-			rbCh <- pktInfo
+			select {
+			case rbCh <- pktInfo:
+			case <-sender.done:
+				return
+			}
 		}
 
 	}()
@@ -722,7 +535,14 @@ func (sender *TCPSYNSender6) GetPackets() <-chan *PacketInfo {
 }
 
 func (sender *TCPSYNSender6) Close() error {
-	return sender.listener.Close()
+	var err error
+	sender.closeOnce.Do(func() {
+		if sender.done != nil {
+			close(sender.done)
+		}
+		err = sender.listener.Close()
+	})
+	return err
 }
 
 func NewTCPSYNSender6(ctx context.Context, config *TCPSYNSenderConfig) (*TCPSYNSender6, error) {
@@ -738,12 +558,14 @@ func NewTCPSYNSender6(ctx context.Context, config *TCPSYNSenderConfig) (*TCPSYNS
 
 	rawConn := ipv6.NewPacketConn(ln)
 	if rawConn == nil {
+		_ = ln.Close()
 		return nil, fmt.Errorf("failed to create raw connection")
 	}
 
 	sender := &TCPSYNSender6{
 		RawConn:  rawConn,
 		listener: ln,
+		done:     make(chan struct{}),
 	}
 	if config != nil && config.OnSent != nil {
 		sender.OnSent = config.OnSent
@@ -765,12 +587,14 @@ func NewTCPSYNSender(ctx context.Context, config *TCPSYNSenderConfig) (*TCPSYNSe
 
 	rawConn, err := ipv4.NewRawConn(ln)
 	if err != nil {
+		_ = ln.Close()
 		return nil, fmt.Errorf("failed to create raw connection: %v", err)
 	}
 
 	sender := &TCPSYNSender{
 		RawConn:  rawConn,
 		listener: ln,
+		done:     make(chan struct{}),
 	}
 	if config != nil && config.OnSent != nil {
 		sender.OnSent = config.OnSent

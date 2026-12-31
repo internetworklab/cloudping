@@ -96,10 +96,12 @@ func (icmp4tr *ICMP4Transceiver) getRawConn() (*ipv4.RawConn, int, error) {
 	// Create a raw IP connection for sending UDP packets
 	rawConn, err := ipv4.NewRawConn(conn)
 	if err != nil {
+		_ = conn.Close()
 		return nil, 0, fmt.Errorf("failed to create raw connection: %v", err)
 	}
 
 	if err := rawConn.SetControlMessage(ipv4.FlagTTL|ipv4.FlagSrc|ipv4.FlagDst|ipv4.FlagInterface, true); err != nil {
+		_ = rawConn.Close()
 		return nil, 0, fmt.Errorf("failed to set control message: %v", err)
 	}
 
@@ -177,7 +179,12 @@ func (icmp4tr *ICMP4Transceiver) getPackets(ctx context.Context, rawConn *ipv4.R
 			}
 
 			if pkt != nil {
-				packetsCh <- *pkt
+				select {
+				case packetsCh <- *pkt:
+				case <-ctx.Done():
+				case <-icmp4tr.closeCh:
+					return
+				}
 
 				if icmp4tr.onReceived != nil {
 					if err := icmp4tr.onReceived(ctx, nil, pkt, pkt.Peer, nBytes); err != nil {
@@ -193,6 +200,9 @@ func (icmp4tr *ICMP4Transceiver) getPackets(ctx context.Context, rawConn *ipv4.R
 }
 
 func (icmp4tr *ICMP4Transceiver) sendPacket(ctx context.Context, rawConn *ipv4.RawConn, traceId int, req ICMPSendRequest) error {
+	if req.Context != nil && req.Context.Err() != nil {
+		return req.Context.Err()
+	}
 	var wb []byte = nil
 	var err error = nil
 	var ipProtoNum int
@@ -263,8 +273,17 @@ func (icmp4tr *ICMP4Transceiver) sendPacket(ctx context.Context, rawConn *ipv4.R
 	}
 
 	var cm *ipv4.ControlMessage = nil
+	if req.Context != nil && req.Context.Err() != nil {
+		return req.Context.Err()
+	}
 	if err := rawConn.WriteTo(iph, wb, cm); err != nil && isFatalErr(err) {
 		return fmt.Errorf("failed to write to connection: %v", err)
+	}
+	if req.WireSent != nil {
+		select {
+		case req.WireSent <- time.Now():
+		default:
+		}
 	}
 
 	if icmp4tr.onSent != nil {
@@ -303,6 +322,8 @@ func (icmp4tr *ICMP4Transceiver) GetIO(ctx context.Context) (chan<- ICMPSendRequ
 			select {
 			case <-ctx.Done():
 				return
+			case <-icmp4tr.closeCh:
+				return
 			case rxErr, ok := <-rxErrCh:
 				if ok && rxErr != nil {
 					errCh <- rxErr
@@ -312,7 +333,13 @@ func (icmp4tr *ICMP4Transceiver) GetIO(ctx context.Context) (chan<- ICMPSendRequ
 				if !ok {
 					return
 				}
-				outC <- rxPkt
+				select {
+				case outC <- rxPkt:
+				case <-ctx.Done():
+					return
+				case <-icmp4tr.closeCh:
+					return
+				}
 
 			case req, ok := <-inC:
 
@@ -366,9 +393,14 @@ func (icmp4tr *ICMP4Transceiver) Run(ctx context.Context) <-chan error {
 				if !ok {
 					return
 				}
-				icmp4tr.ReceiveC <- rxPkt
+				select {
+				case icmp4tr.ReceiveC <- rxPkt:
+				case <-ctx.Done():
+					return
+				case <-icmp4tr.closeCh:
+					return
+				}
 			case <-icmp4tr.closeCh:
-				icmp4tr.closed = true
 				return
 			case icmp4tr.SendC <- reqCh:
 				req, ok := <-reqCh
@@ -393,7 +425,7 @@ func (icmp4tr *ICMP4Transceiver) Close() error {
 	if icmp4tr.closed {
 		return fmt.Errorf("icmp4 transceiver is already closed")
 	}
-
+	icmp4tr.closed = true
 	close(icmp4tr.closeCh)
 	return nil
 }
@@ -474,7 +506,9 @@ func (icmp6tr *ICMP6Transceiver) getSenderAndTraceId() (ipv6PacketConn *ipv6.Pac
 
 		udpAddr, ok := packetConn.LocalAddr().(*net.UDPAddr)
 		if !ok {
-			panic("failed to cast local address to *net.UDPAddr")
+			_ = packetConn.Close()
+			err = fmt.Errorf("unexpected UDP local address type %T", packetConn.LocalAddr())
+			return
 		}
 		traceId = udpAddr.Port
 		ipv6PacketConn = ipv6.NewPacketConn(packetConn)
@@ -502,6 +536,7 @@ func (icmp6tr *ICMP6Transceiver) getPacketListener() (*ipv6.PacketConn, error) {
 
 	packetConn := ipv6.NewPacketConn(conn)
 	if err := packetConn.SetControlMessage(ipv6.FlagHopLimit|ipv6.FlagSrc|ipv6.FlagDst|ipv6.FlagInterface|ipv6.FlagPathMTU, true); err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("failed to set control message: %v", err)
 	}
 
@@ -514,6 +549,7 @@ func (icmp6tr *ICMP6Transceiver) getPacketListener() (*ipv6.PacketConn, error) {
 	// when use udp for traceroute, expect to see a port-unreachable when packet reaches the end
 	f.Accept(ipv6.ICMPTypeDestinationUnreachable)
 	if err := packetConn.SetICMPFilter(&f); err != nil {
+		_ = conn.Close()
 		return nil, fmt.Errorf("failed to set icmp filter: %v", err)
 	}
 
@@ -639,6 +675,9 @@ func (icmp6tr *ICMP6Transceiver) getPacket6(rxIPv6PacketConn *ipv6.PacketConn, t
 }
 
 func (icmp6tr *ICMP6Transceiver) sendPacket6(ctx context.Context, req ICMPSendRequest, txIPv6PacketConn *ipv6.PacketConn, traceId int) error {
+	if req.Context != nil && req.Context.Err() != nil {
+		return req.Context.Err()
+	}
 	var dst net.Addr = &req.Dst
 	var wcm ipv6.ControlMessage
 	var err error
@@ -676,6 +715,9 @@ func (icmp6tr *ICMP6Transceiver) sendPacket6(ctx context.Context, req ICMPSendRe
 	}
 
 	wcm.HopLimit = req.TTL
+	if req.Context != nil && req.Context.Err() != nil {
+		return req.Context.Err()
+	}
 	nbytes, err := txIPv6PacketConn.WriteTo(wb, &wcm, dst)
 	if err != nil {
 		log.Printf("failed to write to connection, wcm: %v, dst: %v, error: %v", wcm, dst, err)
@@ -683,6 +725,12 @@ func (icmp6tr *ICMP6Transceiver) sendPacket6(ctx context.Context, req ICMPSendRe
 
 	if err != nil && isFatalErr(err) {
 		return fmt.Errorf("failed to write to connection: %v", err)
+	}
+	if req.WireSent != nil {
+		select {
+		case req.WireSent <- time.Now():
+		default:
+		}
 	}
 
 	if icmp6tr.onSent != nil {
@@ -716,7 +764,12 @@ func (icmp6tr *ICMP6Transceiver) getPackets6(ctx context.Context, rxIPv6PacketCo
 			}
 
 			if replyObject != nil {
-				outCh <- *replyObject
+				select {
+				case outCh <- *replyObject:
+				case <-ctx.Done():
+				case <-icmp6tr.closeCh:
+					return
+				}
 				if icmp6tr.onReceived != nil {
 					if err := icmp6tr.onReceived(ctx, nil, replyObject, replyObject.Peer, replyObject.Size); err != nil {
 						errCh <- fmt.Errorf("failed to call onReceived callback: %v", err)
@@ -762,6 +815,8 @@ func (icmp6tr *ICMP6Transceiver) GetIO(ctx context.Context) (chan<- ICMPSendRequ
 			select {
 			case <-ctx.Done():
 				return
+			case <-icmp6tr.closeCh:
+				return
 			case rxErr, ok := <-rxErrCh:
 				if ok && rxErr != nil {
 					errCh <- rxErr
@@ -771,7 +826,13 @@ func (icmp6tr *ICMP6Transceiver) GetIO(ctx context.Context) (chan<- ICMPSendRequ
 				if !ok {
 					return
 				}
-				receiveC <- rxPkt
+				select {
+				case receiveC <- rxPkt:
+				case <-ctx.Done():
+					return
+				case <-icmp6tr.closeCh:
+					return
+				}
 			case req, ok := <-sendC:
 				if !ok {
 					return
@@ -800,6 +861,7 @@ func (icmp6tr *ICMP6Transceiver) Run(ctx context.Context) <-chan error {
 
 	rxIPv6PacketConn, err := icmp6tr.getPacketListener()
 	if err != nil {
+		_ = txIPv6PacketConn.Close()
 		errCh <- fmt.Errorf("failed to obtain packet listener: %v", err)
 		return errCh
 	}
@@ -818,7 +880,13 @@ func (icmp6tr *ICMP6Transceiver) Run(ctx context.Context) <-chan error {
 			}
 
 			if replyObject != nil {
-				icmp6tr.ReceiveC <- *replyObject
+				select {
+				case icmp6tr.ReceiveC <- *replyObject:
+				case <-ctx.Done():
+					return
+				case <-icmp6tr.closeCh:
+					return
+				}
 				if icmp6tr.onReceived != nil {
 					if err := icmp6tr.onReceived(ctx, nil, replyObject, replyObject.Peer, replyObject.Size); err != nil {
 						errCh <- fmt.Errorf("failed to call onReceived callback: %v", err)
@@ -841,7 +909,6 @@ func (icmp6tr *ICMP6Transceiver) Run(ctx context.Context) <-chan error {
 			case <-ctx.Done():
 				return
 			case <-icmp6tr.closeCh:
-				icmp6tr.closed = true
 				return
 			case icmp6tr.SendC <- reqCh:
 				req, ok := <-reqCh
@@ -874,7 +941,7 @@ func (icmp6tr *ICMP6Transceiver) Close() error {
 	if icmp6tr.closed {
 		return fmt.Errorf("icmp6 transceiver is already closed")
 	}
-
+	icmp6tr.closed = true
 	close(icmp6tr.closeCh)
 	return nil
 }

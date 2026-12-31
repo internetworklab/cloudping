@@ -20,6 +20,11 @@ type ICMPSendRequest struct {
 	// pkgutils.MaxIPPacketLen, the maximum size of an IP (or IPv6) packet,
 	// header included.
 	MTUCap int
+
+	// Context optionally bounds admission of this request to the wire.
+	Context context.Context `json:"-"`
+	// WireSent receives the post-write timestamp used for RTT accounting.
+	WireSent chan time.Time `json:"-"`
 }
 
 type ICMPReceiveReply struct {

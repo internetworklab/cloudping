@@ -14,7 +14,7 @@
 
 agent／CLI 位于 NAT 后是默认场景。任何实现都不得要求 agent 暴露公共 HTTP／HTTPS 探测端点，也不得在控制面 QUIC 连接上反向启动 HTTP 服务。WebRTC 的候选收集与连通性检查由 ICE 完成；Hub 通过固定公网 UDPMux host candidate 接收检查并学习客户端 prflx 地址，客户端不需要 STUN／TURN 配置。
 
-本次不要求 hub 与 agent 向后兼容，二者必须成对升级。CLI 的 Task 事件订阅是另一条通道：默认经 JWT-over-QUIC，显式选择时经公共 WSS `/api/ws` 协商 SDP 与 Trickle ICE candidate，再由 `cloudping.task-events.v1` DataChannel 承载业务事件，不与 backhaul 共用 DataChannel label、消息或生命周期。Web 当前使用 `/api/v1` NDJSON，不接入浏览器 Task WebRTC 通道。
+本次不要求 hub 与 agent 向后兼容，二者必须成对升级。CLI 的 Task 事件订阅是另一条通道：默认经 JWT-over-QUIC，显式选择时经公共 WSS `/api/ws` 协商 SDP 与 Trickle ICE candidate，再由 `cloudping.task-events.v1` DataChannel 承载业务事件，不与 backhaul 共用 DataChannel label、消息或生命周期。Web 当前同样使用该 DataChannel：主线程持有 RTC，Dedicated Worker 优先 WebTransport、失败回退 WebSocket 信令，浏览器不使用 NDJSON 作为事件数据面。
 
 首版保留现有 `pinger.PingEvent` 作为探测业务 payload，但改为“一条 DataChannel message 携带一个完整 JSON value”。NDJSON 换行分帧不再是 hub-agent 数据面协议。当前 `/api/v1` Task 的 HTTP NDJSON 只用于客户端事件订阅；旧公网 `/ping` 已删除，hub 内部只能通过新 backhaul 获取 Agent 结果。
 
@@ -210,7 +210,7 @@ hub/agent 成对升级，因此不保留旧 `/simpleping`、HTTP endpoint fallba
 
 当前保留的外部行为：
 
-- CLI 的 TaskEvent 仍可从 MongoDB replay，并通过 Task NDJSON 或 Task WebRTC 订阅；Web 的 Source、Ping/Traceroute 已接入同一 Task 模型，当前使用 NDJSON 重放与连续游标恢复；
+- CLI 的 TaskEvent 仍可从 MongoDB replay，并通过 Task NDJSON 或 Task WebRTC 订阅；Web 的 Source、Ping/Traceroute 已接入同一 Task 模型，当前使用 `cloudping.task-events.v1` DataChannel 重放与连续游标恢复，浏览器不使用 NDJSON 作为事件数据面；
 - 控制面注册、能力和 echo 的基本语义；
 - QUIC JWT 与 mTLS 两种认证边界。
 

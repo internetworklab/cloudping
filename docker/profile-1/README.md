@@ -101,7 +101,7 @@ Hub serves its embedded frontend and all dynamic public handlers. Caddy routes a
 /*               -> hub:8082 embedded Web catch-all
 ```
 
-The API route is explicitly unbuffered for current `/api/v1` NDJSON streams. `/login` is the static login page; OAuth, visitor, profile, and logout actions use `/api/login/*`. Web supports Source selection, Ping/Traceroute Tasks, NDJSON recovery, and remote cancellation. TCP Ping/DNS/HTTP creation entries are hidden pending complete server-side Task support; IP/MRT remain independent. The removed `/ping` and `/conns` endpoints are not available.
+The API route is explicitly unbuffered for current `/api/v1` NDJSON streams. `/login` is the static login page; OAuth, visitor, profile, and logout actions use `/api/login/*`. Web supports Source selection, Ping/Traceroute Tasks, WebRTC DataChannel cursor recovery with per-event commit/ACK, and explicit remote cancellation; browsers do not use NDJSON as an event-data fallback. TCP Ping/DNS/HTTP creation entries are hidden pending complete server-side Task support; IP/MRT remain independent. The removed `/ping` and `/conns` endpoints are not available.
 
 ## 5. Smoke test
 
