@@ -154,28 +154,6 @@ services:
       - --upstream-jwt-sec-env=TUI_UPSTREAM_JWT_TOKEN
       - --upstream-api-prefix=http://hub:8082
 
-  mcp:
-    image: cloudping-profile-2:local
-    pull_policy: never
-    restart: unless-stopped
-    depends_on:
-      - hub
-    environment:
-      MCP_JWT_SECRET: "${MCP_JWT_SECRET:-}"
-      MCP_UPSTREAM_JWT_TOKEN: "${MCP_UPSTREAM_JWT_TOKEN:-}"
-    command:
-      - /usr/local/bin/globalping
-      - mcp
-      - --listen-address=:8090
-      - --authentication=jwt
-      - --reject-visitor=false
-      - --jwt-auth-secret-from-env=MCP_JWT_SECRET
-      - --ping-resolver=127.0.0.11:53
-      - --upstream-jwt-sec-env=MCP_UPSTREAM_JWT_TOKEN
-      - --upstream-api-prefix=http://hub:8082
-      - --ipregistry-api-endpoint=
-      - --dn42-ip2location-api-endpoint=
-
   bot:
     image: cloudping-profile-2:local
     pull_policy: never
@@ -213,7 +191,6 @@ services:
       - hub
       - gateway
       - bot
-      - mcp
     environment:
       DOMAIN: "${DOMAIN:-cloudping.example.com}"
       BOT_DOMAIN: "${BOT_DOMAIN:-bot.cloudping.example.com}"

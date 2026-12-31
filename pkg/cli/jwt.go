@@ -17,7 +17,9 @@ type JWTSignCommand struct {
 	JWTAuthSecretFromFile string        `name:"jwt-auth-secret-from-file" help:"Path to the file that contains the JWT secret"`
 }
 
-func getJWTSecFromSomewhere(envVar string, filePath string) ([]byte, error) {
+// GetJWTSecret loads a JWT signing secret from the named environment variable
+// or, when envVar is empty, from filePath.
+func GetJWTSecret(envVar string, filePath string) ([]byte, error) {
 	if envVar != "" {
 		secret := os.Getenv(envVar)
 		if secret == "" {
@@ -38,6 +40,10 @@ func getJWTSecFromSomewhere(envVar string, filePath string) ([]byte, error) {
 	}
 
 	return nil, fmt.Errorf("no JWT secret is set")
+}
+
+func getJWTSecFromSomewhere(envVar string, filePath string) ([]byte, error) {
+	return GetJWTSecret(envVar, filePath)
 }
 
 func (jwtSignCmd *JWTSignCommand) getJWTSecret() ([]byte, error) {

@@ -33,7 +33,7 @@ func (function backhaulRunnerFunc) Probe(ctx context.Context, request *pinger.Si
 	return function(ctx, request)
 }
 
-func TestProductionAgentExecutorWithMongoAndCLI(t *testing.T) {
+func TestProductionAgentExecutorWithCLI(t *testing.T) {
 	registry := nodereg.NewConnRegistry(safemap.NewSafeMap())
 	var pingRequests, routeRequests atomic.Int32
 	runner := backhaulRunnerFunc(func(ctx context.Context, request *pinger.SimplePingRequest) <-chan pinger.PingEvent {

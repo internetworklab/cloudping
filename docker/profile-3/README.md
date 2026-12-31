@@ -4,14 +4,14 @@
 
 Profile-3 records the planned extension points on top of profile-2: an external MRT query backend, Cloudflare Access in front of TUI, and the account-side email chain. It does **not** provide MRT, PostgreSQL, MRT ingest, Cloudflare Email Routing, an Email Worker deployment, or a Cloudflare account configuration.
 
-Use profile-2 for the runnable local Web/TUI/MCP/Telegram profile.
+Use profile-2 for the runnable local Web/TUI/Telegram profile with Hub-hosted MCP.
 
 ## Draft topology
 
 ```text
-DOMAIN      → Caddy → Web gateway / hub API
+DOMAIN      → Caddy → Web gateway / hub API / Hub MCP (/mcp)
 BOT_DOMAIN  → Caddy → Telegram bot
-MCP_DOMAIN  → Caddy → MCP with independent JWT authentication
+MCP_DOMAIN  → Caddy → hub:8082/mcp (same Hub MCP)
 TUI_DOMAIN  → Cloudflare Access → Caddy → TUI :8088 (authentication=cloudflare)
 hub         → required MongoDB rs0 (included in the draft Compose topology)
 hub         → optional /proxy/mrt → external MRT HTTP backend
@@ -19,6 +19,8 @@ hub         → optional /proxy/mrt → external MRT HTTP backend
 Email Routing → workers/email → Cloudflare Access service token
               → https://TUI_DOMAIN/mail → TUI → hub
 ```
+
+There is no standalone `mcp` service or `:8090` listener. The draft routes both `https://YOUR_DOMAIN/mcp` and `https://YOUR_MCP_DOMAIN/mcp` through Caddy on public ports 80/443 to `hub:8082`; the main-domain `/mcp` route is unbuffered. The Hub-hosted endpoint uses MCP protocol version `2026-07-28` over Streamable HTTP, with tools `ping`, `traceroute`, `ip-query`, `task-get`, and `task-cancel`, and resources `cloudping://sources`, `cloudping://ipinfo-providers`, and `cloudping://tasks/{taskID}`.
 
 The Compose file retains the profile-2 local-build model:
 
@@ -29,7 +31,7 @@ The Compose file retains the profile-2 local-build model:
 - GitHub is the only third-party OAuth login URL build ARG, while `/login/as/visitor` remains the authenticated visitor fallback;
 - `NEXT_PUBLIC_ENABLE_ROUTE_QUERY=false` remains the default even in this draft.
 
-The Compose draft uses the repository's root and Web Dockerfiles directly; their shared build script applies all six login URL build ARGs. Unauthenticated requests remain disabled, while visitor JWT subjects are accepted.
+The Compose draft uses the repository's root and Web Dockerfiles directly; their shared build script applies all six login URL build ARGs. Unauthenticated requests remain disabled, while visitor JWT subjects are accepted. MCP uses Hub JWT authentication: `MCP_CLIENT_JWT_TOKEN` denotes a Hub-signed client credential, while `MCP_JWT_SECRET` remains solely the Bot `/token` signing key. The bot never receives `JWT_SECRET`, and no MCP upstream credential is used.
 
 ## 1. External MRT integration point
 
@@ -84,7 +86,7 @@ The `.env.example` email fields are an **inventory of planned external settings 
 
 ## 4. Variable status
 
-In addition to profile-2's required domains, GitHub OAuth credentials, Telegram token, MaxMind files, signing keys, and generated tokens, the draft records:
+In addition to profile-2's required domains, GitHub OAuth credentials, Telegram token, MaxMind files, Bot-only signing key, and Hub-signed client token inventory, the draft records:
 
 | Variable                        | Planned consumer              | Status                                            |
 | ------------------------------- | ----------------------------- | ------------------------------------------------- |

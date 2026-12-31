@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alecthomas/kong"
 	"github.com/internetworklab/cloudping/pkg/backhaul"
 	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
@@ -103,18 +104,25 @@ func runWithSignals(run func(context.Context) error) error {
 	return err
 }
 
+func commandOutput(kongCtx *kong.Context) io.Writer {
+	if kongCtx != nil && kongCtx.Stdout != nil {
+		return kongCtx.Stdout
+	}
+	return os.Stdout
+}
+
 type SourcesCmd struct {
 	LS SourcesListCmd `cmd:"ls" aliases:"list" help:"List available sources"`
 }
 
 type SourcesListCmd struct{}
 
-func (cmd *SourcesListCmd) Run(root *TaskCLICmd) error {
+func (cmd *SourcesListCmd) Run(root *TaskCLICmd, kongCtx *kong.Context) error {
 	client, err := root.newClient()
 	if err != nil {
 		return err
 	}
-	return runWithSignals(func(ctx context.Context) error { return cmd.RunWithClient(ctx, client, os.Stdout) })
+	return runWithSignals(func(ctx context.Context) error { return cmd.RunWithClient(ctx, client, commandOutput(kongCtx)) })
 }
 
 func (cmd *SourcesListCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
@@ -230,8 +238,9 @@ func (cmd *probeFlags) transport() taskclient.Transport {
 	return cmd.Transport
 }
 
-func (cmd *TaskPingCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedContext) error {
-	ui := &cliUI{out: os.Stdout}
+func (cmd *TaskPingCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedContext, kongCtx *kong.Context) error {
+	out := commandOutput(kongCtx)
+	ui := &cliUI{out: out}
 	ui.banner(sharedCtx.BuildVersion)
 	client, err := root.newClient()
 	if err != nil {
@@ -241,7 +250,7 @@ func (cmd *TaskPingCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedCo
 		return root.withDynamicSourceProgress(ctx, cmd.Probe, func(probe probeFlags) error {
 			updated := *cmd
 			updated.Probe = probe
-			return updated.runWithClientUI(ctx, client, os.Stdout, ui)
+			return updated.runWithClientUI(ctx, client, out, ui)
 		}, ui)
 	})
 }
@@ -274,8 +283,9 @@ func (cmd *TaskPingCmd) runWithClientUI(ctx context.Context, client TaskAPIClien
 	}, ui)
 }
 
-func (cmd *TaskTraceCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedContext) error {
-	ui := &cliUI{out: os.Stdout}
+func (cmd *TaskTraceCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedContext, kongCtx *kong.Context) error {
+	out := commandOutput(kongCtx)
+	ui := &cliUI{out: out}
 	ui.banner(sharedCtx.BuildVersion)
 	client, err := root.newClient()
 	if err != nil {
@@ -285,7 +295,7 @@ func (cmd *TaskTraceCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedC
 		return root.withDynamicSourceProgress(ctx, cmd.Probe, func(probe probeFlags) error {
 			updated := *cmd
 			updated.Probe = probe
-			return updated.runWithClientUI(ctx, client, os.Stdout, ui)
+			return updated.runWithClientUI(ctx, client, out, ui)
 		}, ui)
 	})
 }
@@ -351,7 +361,7 @@ func runMeasurementWithUI(ctx context.Context, client TaskAPIClient, kind task.K
 			ui.finish("failed")
 		}
 	}
-	if ctx.Err() != nil && (subscribeErr == nil || errors.Is(subscribeErr, context.Canceled)) {
+	if ctx.Err() != nil {
 		if interrupted, ok := renderer.(interface{ ignoreCancellation() }); ok {
 			interrupted.ignoreCancellation()
 		}
@@ -365,7 +375,7 @@ func runMeasurementWithUI(ctx context.Context, client TaskAPIClient, kind task.K
 		return finishErr
 	}
 	if subscribeErr != nil {
-		return subscribeErr
+		return errors.Join(subscribeErr, renderer.Finish())
 	}
 	return renderer.Finish()
 }

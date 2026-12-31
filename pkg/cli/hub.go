@@ -22,6 +22,7 @@ import (
 	"github.com/internetworklab/cloudping/pkg/hubrtc"
 	pkgipinfo "github.com/internetworklab/cloudping/pkg/ipinfo"
 	"github.com/internetworklab/cloudping/pkg/ipinfobackhaul"
+	"github.com/internetworklab/cloudping/pkg/mcpserver"
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
 	pkgproxy "github.com/internetworklab/cloudping/pkg/proxy"
 	pkgsafemap "github.com/internetworklab/cloudping/pkg/safemap"
@@ -362,6 +363,20 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		defer cancelClose()
 		_ = store.Close(closeCtx)
 	}()
+	mcpVersion := "dev"
+	if sharedCtx != nil && sharedCtx.BuildVersion != nil {
+		if len(sharedCtx.BuildVersion.Tags) > 0 {
+			mcpVersion = sharedCtx.BuildVersion.Tags[0]
+		} else if sharedCtx.BuildVersion.HEAD != nil {
+			mcpVersion = *sharedCtx.BuildVersion.HEAD
+		}
+	}
+	mcpHandler, err := mcpserver.NewHandler(mcpserver.Config{Tasks: taskHub, IPInfo: ipInfoRegistry, Version: mcpVersion})
+	if err != nil {
+		return fmt.Errorf("create Hub MCP service: %w", err)
+	}
+	muxerPublic.Handle("/mcp", mcpHandler)
+	log.Printf("Registered Hub MCP service at /mcp using protocol %s", mcpserver.ProtocolVersion)
 	log.Printf("Registered persistent Task, NDJSON and WebRTC APIs using database %s with %s executor", hubCmd.MongoDBDatabase, executorName)
 
 	ctx := context.Background()

@@ -52,7 +52,8 @@ func (validator testControlJWTValidator) ValidateToken(ctx context.Context, toke
 }
 
 type testEnvironment struct {
-	store        *taskmongo.Store
+	store        task.Store
+	backend      string
 	hub          *taskapi.Hub
 	server       *httptest.Server
 	quicAddress  string
@@ -88,20 +89,30 @@ func newTestEnvironment(t *testing.T) *testEnvironment {
 
 func newTestEnvironmentWithOptions(t *testing.T, environmentOptions testEnvironmentOptions) *testEnvironment {
 	t.Helper()
+	backend := "memory"
+	var store task.Store = task.NewMemoryStore()
+	var cleanupStore func()
 	uri := os.Getenv("CLOUDPING_TEST_MONGODB_URI")
-	if uri == "" {
-		t.Skip("start e2e MongoDB and set CLOUDPING_TEST_MONGODB_URI")
-	}
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
-	if err != nil {
-		t.Fatal(err)
-	}
-	databaseName := fmt.Sprintf("cloudping_e2e_%d", time.Now().UnixNano())
-	store := taskmongo.NewStore(client, databaseName)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := store.EnsureIndexes(ctx); err != nil {
-		t.Fatal(err)
+	if uri != "" {
+		client, err := mongo.Connect(options.Client().ApplyURI(uri))
+		if err != nil {
+			t.Fatal(err)
+		}
+		databaseName := fmt.Sprintf("cloudping_e2e_%d", time.Now().UnixNano())
+		mongoStore := taskmongo.NewStore(client, databaseName)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := mongoStore.EnsureIndexes(ctx); err != nil {
+			t.Fatal(err)
+		}
+		store = mongoStore
+		backend = "mongodb"
+		cleanupStore = func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = client.Database(databaseName).Drop(ctx)
+			_ = client.Disconnect(ctx)
+		}
 	}
 	hubConfig := taskapi.Config{
 		SignalingTimeout: 10 * time.Second, HeartbeatInterval: time.Hour, WebRTCAPI: filteredWebRTCAPI(nil),
@@ -130,7 +141,7 @@ func newTestEnvironmentWithOptions(t *testing.T, environmentOptions testEnvironm
 		}
 		hub.ServeHTTP(w, r)
 	}))
-	environment := &testEnvironment{store: store, hub: hub, server: server, webSocketURL: "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"}
+	environment := &testEnvironment{store: store, backend: backend, hub: hub, server: server, webSocketURL: "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"}
 	certServer := httptest.NewTLSServer(http.NotFoundHandler())
 	certificate := certServer.TLS.Certificates[0]
 	certServer.Close()
@@ -156,12 +167,22 @@ func newTestEnvironmentWithOptions(t *testing.T, environmentOptions testEnvironm
 		_ = quicListener.Close()
 		hub.Close()
 		server.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = client.Database(databaseName).Drop(ctx)
-		_ = client.Disconnect(ctx)
+		if cleanupStore != nil {
+			cleanupStore()
+		}
 	})
 	return environment
+}
+
+func TestEnvironmentDefaultsToSelfContainedStore(t *testing.T) {
+	t.Setenv("CLOUDPING_TEST_MONGODB_URI", "")
+	environment := newTestEnvironment(t)
+	if environment.backend != "memory" {
+		t.Fatalf("default backend = %q", environment.backend)
+	}
+	if _, ok := environment.store.(*task.MemoryStore); !ok {
+		t.Fatalf("default store type = %T", environment.store)
+	}
 }
 
 func createTask(t *testing.T, environment *testEnvironment) task.Task {

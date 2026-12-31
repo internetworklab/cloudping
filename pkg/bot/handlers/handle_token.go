@@ -32,13 +32,7 @@ func (handler *JWTHandler) HandleToken(ctx context.Context, b *bot.Bot, update *
 		if update.Message.Chat.Type == models.ChatTypePrivate {
 			subject := getSubjectFromMessage(update.Message)
 			if subject == "" {
-				_, err := b.SendMessage(ctx, &bot.SendMessageParams{
-					ChatID: update.Message.Chat.ID,
-					Text:   "Error: Failed to get subject from message",
-				})
-				if err != nil {
-					log.Printf("failed to send message: %v", err)
-				}
+				sendPlainText(ctx, b, update.Message.Chat.ID, update.Message.ID, "Error: Failed to get subject from message")
 				return
 			}
 			subject = fmt.Sprintf("telegram:@%s", subject)
@@ -54,23 +48,11 @@ func (handler *JWTHandler) HandleToken(ctx context.Context, b *bot.Bot, update *
 
 			tokenString, err := tokenObject.SignedString(secret)
 			if err != nil {
-				_, sendErr := b.SendMessage(ctx, &bot.SendMessageParams{
-					ChatID: update.Message.Chat.ID,
-					Text:   fmt.Sprintf("Error: Failed to sign token: %v", err.Error()),
-				})
-				if sendErr != nil {
-					log.Printf("failed to send message: %v", sendErr)
-				}
+				sendPlainText(ctx, b, update.Message.Chat.ID, update.Message.ID, fmt.Sprintf("Error: Failed to sign token: %v", err.Error()))
 				return
 			}
 
-			_, err = b.SendMessage(ctx, &bot.SendMessageParams{
-				ChatID: update.Message.Chat.ID,
-				Text:   fmt.Sprintf("Token: %s", tokenString),
-			})
-			if err != nil {
-				log.Printf("failed to send message: %v", err)
-			}
+			sendPlainText(ctx, b, update.Message.Chat.ID, update.Message.ID, fmt.Sprintf("Token: %s", tokenString))
 			defer log.Printf("issued token for %s, token id: %s", subject, tokenId)
 		}
 	}

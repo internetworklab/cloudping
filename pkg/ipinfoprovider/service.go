@@ -105,6 +105,8 @@ func (service *Service) Lookup(ctx context.Context, ip string) (*ipinfo.BasicIPI
 	if info == nil {
 		info = &ipinfo.BasicIPInfo{}
 	}
-	info.RDNS = append([]string(nil), names...)
+	if service.Resolver != nil {
+		info.RDNS = append([]string(nil), names...)
+	}
 	return info, nil
 }

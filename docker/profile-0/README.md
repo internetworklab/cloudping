@@ -7,7 +7,7 @@ This profile starts exactly four containers on one Docker host:
 - one `globalping agent`, registered to the hub with **JWT-over-QUIC** and responsible only for raw probes;
 - one scalable `globalping ipinfo register` provider, using local MaxMind MMDB lookups and performing enrichment through the hub.
 
-There is no Web, Caddy, TUI, MCP, Telegram bot, mTLS agent registration, or external IPInfo API. The root CloudPing image is built locally by Compose in the `hub` service and reused by `agent` and `ipinfo`.
+There is no Web, Caddy, TUI, Telegram bot, mTLS agent registration, or external IPInfo API. The Hub itself provides the MCP 2026-07-28 endpoint at loopback `/mcp`; no separate MCP command, process, or container exists. The root CloudPing image is built locally by Compose in the `hub` service and reused by `agent` and `ipinfo`.
 
 ## Prerequisites
 

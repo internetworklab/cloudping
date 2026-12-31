@@ -8,19 +8,23 @@ CloudPing is a distributed network diagnostic and looking-glass platform. It pro
 - **Agent**: `globalping agent`; executes measurements at remote locations and registers through outbound QUIC using JWT or mTLS, or through an explicit WebSocket control path. Probe requests/results use a WebRTC DataChannel negotiated over that control connection; agents do not expose HTTP(S) callback endpoints or perform rDNS/IPInfo enrichment.
 - **IPInfo Provider**: `globalping ipinfo register`; independently scalable software provider using the same control transports and the `cloudping.ipinfo.v1` DataChannel. The hub balances connected instances and best-effort enriches returned probe events. `globalping ipinfo query` is the manual debugging path.
 - **Web**: Next.js/React/TypeScript static export in `web/`. `globalping web` can serve embedded assets or act as an auth reverse proxy.
-- **Access adapters**: Telegram bot, TUI `/cli` and `/mail`, MCP server, and Cloudflare Email Worker.
+- **Access adapters**: Telegram bot, TUI `/cli` and `/mail`, Hub-hosted MCP, and Cloudflare Email Worker.
 - **MRT backend**: optional independent `mrtparse-stream` deployment with PostgreSQL and periodic ingestion; it is not an agent.
 - **Metrics**: Prometheus.
 
 ## Session-note workflow for substantial work
 
-Every substantial task must be completed end to end: start with a session note and finish by writing the outcome back to that note. Simple tasks do not require a note; do not create one for a trivial or tightly scoped change. Stopping a review loop or another subtask does not stop the task.
+Every substantial task must be completed end to end: start with at most one session note and finish by writing the outcome back to that same note. Simple tasks do not require a note; do not create one for a trivial or tightly scoped change. Stopping a review loop or another subtask does not stop the task.
+
+**One task = one note.** Never create multiple notes for the same task or its follow-up work. Implementation changes, review findings, fixes, test reruns, E2E acceptance, documentation updates, and amend/squash operations all belong in the original task note. Only a genuinely independent task may start a new note.
+
+Do not create notes in a 流水账 style: no new note for each small change, subtask, command, review round, failed attempt, retest, commit fix, or file merge. The note is a decision and outcome summary, not an activity log.
 
 The canonical location for all notes is **`.ai/memories/`**. Use the next unused numbered filename, such as `6.md` after notes `1.md` through `5.md`. The historical `.ai/memory/sessions/` notes have been migrated into this directory with their original numbers preserved. Do not recreate the old path or renumber/rewrite historical notes merely for consistency.
 
 For substantial work:
 
-1. **Start a new note.** Add `title`, `date`, and `status` frontmatter. Record the request, scope, constraints, and current status.
+1. **Start or update the task's single note.** Add `title`, `date`, and `status` frontmatter when creating it. Record the request, scope, constraints, and current status; update this same note for all later work on the task.
 2. **Investigate before designing.** Read the relevant implementation, configuration, tests, and prior notes. Distinguish verified facts from assumptions and leads.
 3. **Write a short plan before executing it.** Record only the intended behavior, essential constraints, and validation approach. Do not turn the plan into a chronological action list.
 4. **Keep only material decisions and unresolved problems.** Do not keep chronological execution logs or record routine commands, routine validation, tool output, repeated reviews, or each intermediate action.
@@ -53,7 +57,8 @@ Notes are decision and outcome summaries, not 流水账. Keep them short and del
 - Distinguish **JWT-over-QUIC** from **mTLS-over-QUIC**. The default JWT listener on `:18448` uses server TLS plus agent JWT, not mutual TLS. Listener ports are configurable.
 - All WebRTC channels use Trickle ICE only; do not reintroduce a non-trickle compatibility path or REST candidate exchange. Task SDP/candidate signaling uses the existing JWT-over-QUIC listener by default and the public WSS `/ws` ControlServer when explicitly selected, while business requests/events stay on the negotiated DataChannel. Control-plane TLS uses the system CA store exclusively; do not add private-CA files, URLs, or CLI options. Explicit `--insecure` is for local testing only.
 - The mTLS certificate pairs are dual-use (server-auth + client-auth). Do not generate separate client certs unless explicitly requested.
-- The current `/v1` Task API retains **HTTP NDJSON streams**, not WebSocket result emulation. Keep proxy buffering disabled on `/api` streaming routes; do not add polling fallbacks. Web/TUI/Bot/MCP legacy probe adapters are temporarily incompatible until their `/v1` migration.
+- The current `/v1` Task API retains **HTTP NDJSON streams**, not WebSocket result emulation. Keep proxy buffering disabled on `/api` streaming routes; do not add polling fallbacks. Only the Web legacy probe adapter remains temporarily incompatible pending its `/v1` migration; TUI/Bot have migrated, and Hub-hosted MCP uses the same Task service in process.
+- MCP has no standalone `globalping mcp` command/process, dedicated listener, or upstream token. The Hub public listener serves `/mcp` inside the existing JWT/owner/rate-limit chain, and the existing `/api` reverse proxy exposes it as `/api/mcp`. Support only MCP `2026-07-28` over stateless Streamable HTTP with `server/discover` (`go-sdk` v1.9.1). Ping/traceroute create bounded Tasks and wait for terminal state; keep the 4-source/4-target/45-second limits, explicitly cancel unfinished Tasks on timeout or internal failure, and use the Hub dynamic IPInfo provider registry. Early stop requires `task-cancel`: stateless transport does not reliably propagate client disconnects or `notifications/cancelled`, so never promise automatic disconnect cancellation.
 - Legacy Hub `/ping` and `/conns` have been removed. New clients must target the `/v1` Task/Source APIs. Agent probes use only the `cloudping.backhaul.v1` WebRTC DataChannel; hub/agent NDJSON and reverse HTTP callback paths remain removed.
 - MongoDB is a required Hub startup dependency. The configured URI must be nonempty and the replica set, indexes, and `/v1` initialization must succeed; do not introduce no-MongoDB deployment assumptions.
 - DNS probes support UDP, TCP, DoT (RFC 7858), and DoH (RFC 8484). Prefer DoH only when the user explicitly asks for secure DNS.

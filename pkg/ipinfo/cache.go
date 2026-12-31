@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 type IPInfoRequestStats struct {
@@ -28,6 +30,7 @@ type CacheIPInfoProvider struct {
 	mu      sync.RWMutex
 	entries map[string]cacheEntry
 	runOnce sync.Once
+	queries singleflight.Group
 }
 
 func WithCache(ctx context.Context, upstream GeneralIPInfoAdapter, maxExpireTime time.Duration, hook RequestLoggerHook) GeneralIPInfoAdapter {
@@ -134,22 +137,41 @@ func (provider *CacheIPInfoProvider) GetIPInfo(ctx context.Context, ip string) (
 			return cached, nil
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		stats.HasError = true
-		return nil, err
-	}
-	result, err := provider.Upstream.GetIPInfo(ctx, ip)
+	result, err, shared := provider.queries.Do(ip, func() (any, error) {
+		if provider.maxExpireTime > 0 {
+			if cached, ok := provider.cached(ip, time.Now()); ok {
+				stats.CacheHit = true
+				return cached, nil
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			stats.HasError = true
+			return nil, err
+		}
+		result, err := provider.Upstream.GetIPInfo(ctx, ip)
+		if err != nil {
+			stats.HasError = true
+			return nil, err
+		}
+		if result == nil {
+			return nil, nil
+		}
+		if provider.maxExpireTime > 0 {
+			provider.mu.Lock()
+			provider.entries[ip] = cacheEntry{value: cloneCachedInfo(result), expiresAt: time.Now().Add(provider.maxExpireTime)}
+			provider.mu.Unlock()
+		}
+		return result, nil
+	})
 	if err != nil {
-		stats.HasError = true
 		return nil, err
 	}
 	if result == nil {
 		return nil, nil
 	}
-	if provider.maxExpireTime > 0 {
-		provider.mu.Lock()
-		provider.entries[ip] = cacheEntry{value: cloneCachedInfo(result), expiresAt: time.Now().Add(provider.maxExpireTime)}
-		provider.mu.Unlock()
+	if shared {
+		stats.CacheHit = true
 	}
-	return cloneCachedInfo(result), nil
+	// singleflight deduplicates upstream work, not ownership of the mutable result.
+	return cloneCachedInfo(result.(*BasicIPInfo)), nil
 }

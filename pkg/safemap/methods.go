@@ -34,12 +34,27 @@ func (sm *SafeMap) run() {
 			req()
 		// The close signal is received.
 		case <-sm.closeCh:
-			// Set the closed flag and close the channel to signal completion.
-			sm.closed = true
-			close(sm.requestsCh)
 			return
 		}
 	}
+}
+
+// do runs a request while the actor is active, or safely handles it after Close.
+// The request channel is deliberately left open so late callers cannot panic.
+func (sm *SafeMap) do(req func()) {
+	select {
+	case sm.requestsCh <- req:
+	case <-sm.closeCh:
+		// Requests send their own responses. Run them asynchronously so the
+		// caller can receive that response after do returns.
+		go req()
+	}
+}
+
+func (sm *SafeMap) isClosed() bool {
+	sm.closeMutex.Lock()
+	defer sm.closeMutex.Unlock()
+	return sm.closed
 }
 
 // Get retrieves a value from the map. It is thread-safe.
@@ -54,7 +69,7 @@ func (sm *SafeMap) Get(key string, op func(value interface{}) error) (err error,
 
 	// Create the request function.
 	req := func() {
-		if sm.closed {
+		if sm.isClosed() {
 			respCh <- struct {
 				err   error
 				found bool
@@ -74,7 +89,7 @@ func (sm *SafeMap) Get(key string, op func(value interface{}) error) (err error,
 	}
 
 	// Send the request and wait for the response.
-	sm.requestsCh <- req
+	sm.do(req)
 	resp := <-respCh
 	return resp.err, resp.found
 }
@@ -86,14 +101,14 @@ func (sm *SafeMap) Set(key string, value interface{}) {
 
 	// Create the request function.
 	req := func() {
-		if !sm.closed {
+		if !sm.isClosed() {
 			sm.store[key] = value
 		}
 		close(done)
 	}
 
 	// Send the request and wait for it to complete.
-	sm.requestsCh <- req
+	sm.do(req)
 	<-done
 }
 
@@ -102,13 +117,13 @@ func (sm *SafeMap) Delete(key string) {
 	done := make(chan struct{})
 
 	req := func() {
-		if !sm.closed {
+		if !sm.isClosed() {
 			delete(sm.store, key)
 		}
 		close(done)
 	}
 
-	sm.requestsCh <- req
+	sm.do(req)
 	<-done
 }
 
@@ -118,13 +133,13 @@ func (sm *SafeMap) Len() int {
 
 	req := func() {
 		var length int
-		if !sm.closed {
+		if !sm.isClosed() {
 			length = len(sm.store)
 		}
 		respCh <- length
 	}
 
-	sm.requestsCh <- req
+	sm.do(req)
 	return <-respCh
 }
 
@@ -136,7 +151,7 @@ func (sm *SafeMap) Dump(cloner func(value interface{}) interface{}) map[string]i
 	respCh := make(chan map[string]interface{})
 
 	req := func() {
-		if sm.closed {
+		if sm.isClosed() {
 			respCh <- nil
 			return
 		}
@@ -152,7 +167,7 @@ func (sm *SafeMap) Dump(cloner func(value interface{}) interface{}) map[string]i
 		respCh <- result
 	}
 
-	sm.requestsCh <- req
+	sm.do(req)
 	return <-respCh
 }
 
@@ -160,7 +175,7 @@ func (sm *SafeMap) Walk(walkFunc WalkFunc) error {
 	respCh := make(chan error)
 
 	req := func() {
-		if sm.closed {
+		if sm.isClosed() {
 			respCh <- ErrMapClosed
 			return
 		}
@@ -178,7 +193,7 @@ func (sm *SafeMap) Walk(walkFunc WalkFunc) error {
 		respCh <- nil
 	}
 
-	sm.requestsCh <- req
+	sm.do(req)
 	return <-respCh
 }
 
@@ -191,5 +206,6 @@ func (sm *SafeMap) Close() {
 	if sm.closed {
 		return
 	}
+	sm.closed = true
 	close(sm.closeCh)
 }

@@ -11,7 +11,7 @@ Agent 是网络观测执行器，不应同时承担 GeoIP、IPInfo 或 rDNS 数�
 
 本次确立两个独立目标：
 
-1. **Hub 唯一负责 enrichment。** Agent 只产生原始探测事件；Hub 收到事件后，尽力向其中补充 rDNS、ASN／ISP、地理位置与经纬度，再交给旧 `/ping` NDJSON 或持久化 Task adapter。
+1. **Hub 唯一负责 enrichment。** Agent 只产生原始探测事件；Hub 收到事件后，尽力向其中补充 rDNS、ASN／ISP、地理位置与经纬度，再写入持久化 Task 事件，供 CLI、TUI、Bot 和 Hub 内置 MCP 等访问适配器使用。
 2. **Provider 是软件化动态组件。** 任何实现既定信令与数据协议的程序或程序片段都能成为 Provider，不要求它是常驻“真实服务”。Provider 主动连接 Hub，通过 WebRTC DataChannel 接收独立查询。
 
 同时提供：
@@ -225,7 +225,7 @@ score = SHA-256(provider_name + "\x00" + canonical_ip + "\x00" + instance_identi
 
 ### 8.1 统一入口
 
-在 Hub 接收 `probe.event.v1` 的边界执行 enrichment，旧 `/ping` 与 `agentexec` 因而共享同一行为：
+在 Hub 接收 `probe.event.v1` 的边界执行 enrichment，`agentexec` 的持久化 Task 事件与各访问适配器因而共享同一行为：
 
 1. 解码 Agent 原始 `PingEvent`；
 2. 浅拷贝事件及要修改的 reply／tracker 数据，避免改写共享快照；
@@ -304,7 +304,7 @@ Hub 的 `/ip-query/` 改用动态 Provider registry；`/proxy/maxmind`、`/proxy
 - 删除 `LocalProbeConfig.IPInfoReg`、`PingHandler.IPInfoReg` 及 Pinger 的 adapter 调用；
 - 删除 `SimplePingRequest.IPInfoProviderName` 和 backhaul wire 对应字段；
 - 删除 Agent 事件路径中的 `ResolveIPInfo`／`ResolveRDNS` 调用；纯网络解析 helpers 不再属于 Agent 热路径；
-- 旧 `/ping` 不再接受把 Provider 选择转发给 Agent 的语义，Provider 由 Hub 配置；
+- 主动探测 Task 不接受把 Provider 选择转发给 Agent 的语义，Provider 由 Hub 配置；旧 `/ping` 已删除；
 - README、集成脚本和示例 profile 改为独立 `ipinfo register` 进程；历史考古文档保持 what／历史记录，不用来冒充当前 how。
 
 ## 11. 安全与资源边界
@@ -323,11 +323,11 @@ Hub 的 `/ip-query/` 改用动态 Provider registry；`/proxy/maxmind`、`/proxy
 2. **共享 SDP**：Provider offer=`a=setup:actpass`、Hub answer=`a=setup:passive`，label／ordered／reliable 参数正确，Provider 空 ICE、Hub 使用共享 UDPMux。
 3. **真实 Pion RPC**：WSS 与 QUIC register → offer／answer → DataChannel query → result；空结果与 Provider error 正确区分。
 4. **Hub enrichment**：完整字段、部分字段、null、无 Provider、未 ready、deadline、通道关闭均交付原事件；仅 provider_error 产生每个事件至多一条日志。
-5. **事件模型**：旧 NDJSON 与 TaskEvent 都包含 rDNS／location／lat／lon；Agent 原始数据不被 enrichment 覆盖。
+5. **事件模型**：TaskEvent 与 CLI／MCP 的结构化结果都包含 rDNS／location／lat／lon；Agent 原始数据不被 enrichment 覆盖。
 6. **多实例均衡**：同组两个及以上实例同时查询均被选中；同 IP 稳定；无可用实例快速失败；失败不重试、不注销。
 7. **生命周期**：未注册查询、offer 前查询、DataChannel 关闭后查询、替换 offer、真实控制连接注销。
 8. **CLI**：`ipinfo query` 参数、认证和多 IP 输出；`ipinfo register` 独立进程真实注册与查询闭环。
-9. **回归**：backhaul、Task、旧 `/ping`、动态 Agent、race、vet、全仓测试与二进制构建；可行时运行 MongoDB 与公网 UDPMux E2E。
+9. **回归**：backhaul、Task、Hub MCP、动态 Agent、race、vet、全仓测试与二进制构建；可行时运行 MongoDB 与公网 UDPMux E2E。
 
 公网 NAT／双栈 UDPMux、真实外部 GeoIP 服务和生产水平扩容需要另行部署验收，不能由 loopback 测试推断已经通过。
 
@@ -350,7 +350,7 @@ Hub 的 `/ip-query/` 改用动态 Provider registry；`/proxy/maxmind`、`/proxy
 - QUIC 独立进程：`HUB_PUBLIC_PORT=18084 HUB_QUIC_PORT=18459 FAKE_DNS_PORT=15359 ./scripts/integration/run_integration_demo.sh`，结果为 **5 passed／0 failed／4 skipped**。`ipinfo register` 和 `ipinfo query` 实际通过；4 个跳过项均为本机未提权的 raw-socket 测试。
 - `go test -race -count=1` 覆盖 datachannel、backhaul、IPInfo、Provider、enrichment、nodereg、handler、agentexec 与 CLI，全部通过；仅有既有 macOS 链接器警告。
 - `go test -vet=off -count=1 ./...` 与相关包 `go vet` 全部通过。
-- `./e2e/run.sh` 在真实 MongoDB replica set 环境下验证 backhaul、Task、Mongo store、CLI 与 E2E；CloudPing coturn 已移除。
+- `./e2e/run.sh` 默认以 MemoryStore 验证 backhaul、Task 和 CLI；真实 MongoDB replica set 验证使用 `./e2e/run-mongodb.sh`，覆盖 Task/Mongo store、MCP 与真实 Hub 进程；CloudPing coturn 已移除。
 - `npm run build`、`go build -o bin/globalping ./cmd/globalping` 通过；`globalping ipinfo --help` 与 `globalping ipinfo query --help` 确认命令名和参数。
 - 四个 Compose profile 的 `config --quiet`、相关脚本 `bash -n`、`git diff --check` 全部通过。
 

@@ -106,3 +106,21 @@ func TestServiceAdapterErrorIsProviderFailure(t *testing.T) {
 		t.Fatal("adapter error was converted into not-found")
 	}
 }
+
+func TestServiceWithoutResolverPreservesAdapterRDNS(t *testing.T) {
+	shared := &ipinfo.BasicIPInfo{RDNS: []string{"provider-supplied.example"}}
+	service := &Service{Adapter: staticAdapter{info: shared}}
+	result, err := service.Lookup(context.Background(), "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result == shared {
+		t.Fatal("service returned the adapter's shared value instead of a clone")
+	}
+	if len(result.RDNS) != 1 || result.RDNS[0] != "provider-supplied.example" {
+		t.Fatalf("adapter RDNS was lost without a resolver: %+v", result)
+	}
+	if len(shared.RDNS) != 1 || shared.RDNS[0] != "provider-supplied.example" {
+		t.Fatalf("service mutated adapter RDNS: %+v", shared)
+	}
+}

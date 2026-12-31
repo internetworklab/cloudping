@@ -11,17 +11,21 @@ import (
 func HandleStart(ctx context.Context, b *bot.Bot, update *models.Update) {
 	if update.Message != nil {
 		if update.Message.Chat.Type == models.ChatTypePrivate {
-			_, err := b.SendMessage(ctx, &bot.SendMessageParams{
-				ChatID: update.Message.Chat.ID,
-				Text:   "Already started!",
-				ReplyParameters: &models.ReplyParameters{
-					ChatID:    update.Message.Chat.ID,
-					MessageID: update.Message.ID,
-				},
-			})
-			if err != nil {
-				log.Printf("failed to send message: %v", err)
-			}
+			sendPlainText(ctx, b, update.Message.Chat.ID, update.Message.ID, "Already started!")
 		}
+	}
+}
+
+// HandleLegacyCallback explains old location/cancel buttons instead of leaving
+// them apparently unresponsive after the non-streaming rewrite.
+func HandleLegacyCallback(ctx context.Context, b *bot.Bot, update *models.Update) {
+	if update == nil || update.CallbackQuery == nil {
+		return
+	}
+	if _, err := b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
+		CallbackQueryID: update.CallbackQuery.ID,
+		Text:            "This button is from an older command. Please send a new /ping or /traceroute command.",
+	}); err != nil {
+		log.Printf("failed to answer legacy callback: %v", err)
 	}
 }

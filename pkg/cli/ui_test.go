@@ -84,7 +84,7 @@ type fakeDynamicAgentHandle struct{}
 func (fakeDynamicAgentHandle) SourceName() string { return "S1" }
 func (fakeDynamicAgentHandle) Close() error       { return nil }
 
-func TestTraceErrorRestoresCursorWithoutFinalRefresh(t *testing.T) {
+func TestTraceErrorFinalizesLatestFrameAndRestoresCursor(t *testing.T) {
 	client := &fakeTaskAPIClient{}
 	client.subscribe = func(_ context.Context, _ taskclient.Transport, handle func(task.StreamMessage) error) (taskclient.SubscribeReport, error) {
 		if err := handle(rendererProbe(t, client.created, "probe.traceroute.hop.v1", 1, 1, 1, "ok", 1000000)); err != nil {
@@ -100,6 +100,9 @@ func TestTraceErrorRestoresCursorWithoutFinalRefresh(t *testing.T) {
 	})
 	if err == nil || !strings.HasSuffix(output.String(), "\x1b[?25h") {
 		t.Fatalf("subscription error=%v, output=%q", err, output.String())
+	}
+	if !strings.Contains(output.String(), "192.0.2.1") {
+		t.Fatalf("last model update was not finalized: %q", output.String())
 	}
 }
 

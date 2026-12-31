@@ -2,8 +2,6 @@ package taskapi
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,7 +14,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/internetworklab/cloudping/pkg/source"
 	"github.com/internetworklab/cloudping/pkg/task"
-	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -99,6 +96,8 @@ func writeProblem(w http.ResponseWriter, r *http.Request, err error) {
 	status, code, title, detail := http.StatusInternalServerError, "internal_error", "Internal Server Error", "an internal operation failed"
 	var validation *task.ValidationError
 	switch {
+	case errors.Is(err, ErrAuthenticatedOwnerRequired):
+		status, code, title, detail = http.StatusUnauthorized, "authenticated_owner_required", "Unauthorized", "a stable authenticated subject is required"
 	case errors.As(err, &validation):
 		status, code, title, detail = http.StatusUnprocessableEntity, "invalid_argument", "Unprocessable Entity", validation.Error()
 	case errors.Is(err, task.ErrNotFound):
@@ -116,11 +115,7 @@ func writeProblem(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func ownerFromRequest(r *http.Request) (task.Owner, error) {
-	subject, _ := r.Context().Value(pkgutils.CtxKeySubjectId).(string)
-	if subject == "" {
-		return task.Owner{}, fmt.Errorf("authenticated owner required")
-	}
-	return task.Owner{OwnerID: "subject:" + subject, Subject: subject}, nil
+	return OwnerFromContext(r.Context())
 }
 
 func requireOwner(w http.ResponseWriter, r *http.Request) (task.Owner, bool) {
@@ -153,49 +148,19 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-type createTaskRequest struct {
-	Kind   task.Kind    `json:"kind"`
-	Spec   task.Spec    `json:"spec"`
-	Client *task.Client `json:"client,omitempty"`
-}
-
 func (h *Hub) createTask(w http.ResponseWriter, r *http.Request) {
-	owner, ok := requireOwner(w, r)
-	if !ok {
+	if _, ok := requireOwner(w, r); !ok {
 		return
 	}
-	key := r.Header.Get("Idempotency-Key")
-	if key == "" || len(key) > 255 {
-		writeProblem(w, r, &task.ValidationError{Field: "Idempotency-Key", Message: "must contain 1 to 255 characters"})
-		return
-	}
-	var request createTaskRequest
+	var request CreateTaskRequest
 	if err := decodeJSON(w, r, &request, 1024*1024); err != nil {
 		writeProblem(w, r, err)
 		return
 	}
-	canonical, _ := json.Marshal(request)
-	digest := sha256.Sum256(canonical)
-	if normalizer, ok := h.config.Executor.(task.SpecNormalizer); ok {
-		normalized, err := normalizer.NormalizeSpec(r.Context(), request.Kind, request.Spec)
-		if err != nil {
-			writeProblem(w, r, err)
-			return
-		}
-		request.Spec = normalized
-	}
-	created, err := task.NewTask(uuid.NewString(), owner, request.Kind, request.Spec, request.Client, time.Now())
+	result, err := h.CreateTask(r.Context(), request, r.Header.Get("Idempotency-Key"))
 	if err != nil {
 		writeProblem(w, r, err)
 		return
-	}
-	result, err := h.store.CreateTask(r.Context(), created, key, hex.EncodeToString(digest[:]))
-	if err != nil {
-		writeProblem(w, r, err)
-		return
-	}
-	if result.Created && h.config.Executor != nil {
-		h.startExecutor(result.Task)
 	}
 	status := http.StatusOK
 	if result.Created {
@@ -211,19 +176,12 @@ func taskETag(created task.Task) string {
 }
 
 func (h *Hub) listSources(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requireOwner(w, r); !ok {
+	page, err := h.ListSources(r.Context())
+	if err != nil {
+		writeProblem(w, r, err)
 		return
 	}
-	items := []source.Info{}
-	if h.config.Sources != nil {
-		var err error
-		items, err = h.config.Sources.List(r.Context())
-		if err != nil {
-			writeProblem(w, r, err)
-			return
-		}
-	}
-	writeJSON(w, http.StatusOK, source.Page{Items: items})
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (h *Hub) listTasks(w http.ResponseWriter, r *http.Request) {
@@ -257,11 +215,7 @@ func (h *Hub) listTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) ownedTask(w http.ResponseWriter, r *http.Request) (task.Task, bool) {
-	owner, ok := requireOwner(w, r)
-	if !ok {
-		return task.Task{}, false
-	}
-	created, err := h.store.GetTask(r.Context(), r.PathValue("taskID"), owner.OwnerID)
+	created, err := h.GetTask(r.Context(), r.PathValue("taskID"))
 	if err != nil {
 		writeProblem(w, r, err)
 		return task.Task{}, false
@@ -305,35 +259,10 @@ func transitionTaskForCancellation(ctx context.Context, store task.Store, taskID
 }
 
 func (h *Hub) cancelTask(w http.ResponseWriter, r *http.Request) {
-	created, ok := h.ownedTask(w, r)
-	if !ok {
-		return
-	}
-	if created.Status.Terminal() {
-		writeJSON(w, http.StatusOK, created)
-		return
-	}
-	updated, err := transitionTaskForCancellation(r.Context(), h.store, created.TaskID, task.StatusCancelling)
+	updated, err := h.CancelTask(r.Context(), r.PathValue("taskID"))
 	if err != nil {
 		writeProblem(w, r, err)
 		return
-	}
-	if updated.Status.Terminal() {
-		w.Header().Set("ETag", taskETag(updated))
-		writeJSON(w, http.StatusOK, updated)
-		return
-	}
-	h.executorMu.Lock()
-	cancel := h.executorCancels[created.TaskID]
-	h.executorMu.Unlock()
-	if cancel != nil {
-		cancel()
-	} else {
-		updated, err = transitionTaskForCancellation(r.Context(), h.store, created.TaskID, task.StatusCancelled)
-		if err != nil {
-			writeProblem(w, r, err)
-			return
-		}
 	}
 	w.Header().Set("ETag", taskETag(updated))
 	writeJSON(w, http.StatusOK, updated)
@@ -457,13 +386,13 @@ func (h *Hub) getEventStream(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, fmt.Errorf("%w: cursor exceeds committed watermark", task.ErrConflict))
 		return
 	}
-	subscriptionID := uuid.NewString()
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	wrote := false
 	encoder := json.NewEncoder(w)
-	err = ServeStream(r.Context(), h.store, created.TaskID, subscriptionID, after, follow, h.config.HeartbeatInterval, func(message task.StreamMessage) error {
+	subscriptionID := uuid.NewString()
+	err = h.StreamEvents(r.Context(), created.TaskID, subscriptionID, after, follow, func(message task.StreamMessage) error {
 		if !wrote {
 			w.WriteHeader(http.StatusOK)
 			wrote = true

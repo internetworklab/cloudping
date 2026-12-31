@@ -82,7 +82,7 @@ func assertPersistedCLIResults(t *testing.T, environment *testEnvironment, wantT
 	}
 }
 
-func TestTaskCLIOverWebRTCAndNDJSONWithMongoDB(t *testing.T) {
+func TestTaskCLIOverWebRTCAndNDJSON(t *testing.T) {
 	for _, transport := range []taskclient.Transport{taskclient.TransportWebRTC, taskclient.TransportNDJSON} {
 		t.Run(string(transport), func(t *testing.T) {
 			environment := newTestEnvironmentWithOptions(t, testEnvironmentOptions{mockTasks: true})
@@ -232,7 +232,7 @@ func (dialer *failRTCDialer) dial(_ context.Context, _ string, _ *tls.Config) (*
 	return nil, context.DeadlineExceeded
 }
 
-func TestTaskCLIAutoFallsBackWithoutRecreatingMongoTask(t *testing.T) {
+func TestTaskCLIAutoFallsBackWithoutRecreatingTask(t *testing.T) {
 	environment := newTestEnvironmentWithOptions(t, testEnvironmentOptions{mockTasks: true})
 	dialer := &failRTCDialer{}
 	client := newTaskCLIClient(t, environment, nil)

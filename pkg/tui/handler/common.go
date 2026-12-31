@@ -1,14 +1,14 @@
 package handler
 
 import (
-	"encoding/json"
-	"net/http"
-
+	"fmt"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
+	"net/http"
+	"strings"
 )
 
 func writeErrorResponse(w http.ResponseWriter, message string, statusCode int) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(statusCode)
-	json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: message})
+	_, _ = fmt.Fprintln(w, pkgutils.SanitizePlainText(strings.TrimSpace(message)))
 }

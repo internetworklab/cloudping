@@ -20,6 +20,7 @@ type fakeTaskAPIClient struct {
 	created     task.Task
 	spec        task.Spec
 	cancelledID string
+	cancelErr   error
 	subscribe   func(context.Context, taskclient.Transport, func(task.StreamMessage) error) (taskclient.SubscribeReport, error)
 }
 
@@ -36,7 +37,7 @@ func (c *fakeTaskAPIClient) CreateTask(_ context.Context, kind task.Kind, spec t
 
 func (c *fakeTaskAPIClient) CancelTask(_ context.Context, taskID string) error {
 	c.cancelledID = taskID
-	return nil
+	return c.cancelErr
 }
 
 func (c *fakeTaskAPIClient) SubscribeWithProgress(ctx context.Context, _ string, transport taskclient.Transport, handle func(task.StreamMessage) error, progress taskclient.SubscribeProgress) (taskclient.SubscribeReport, error) {

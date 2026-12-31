@@ -166,13 +166,11 @@ api_token="$(sign_token 'api:local-curl')"
 upsert_env API_JWT_TOKEN "$api_token"
 tui_token="$(sign_token 'tui:upstream')"
 upsert_env TUI_UPSTREAM_JWT_TOKEN "$tui_token"
-mcp_upstream_token="$(sign_token 'mcp:upstream')"
-upsert_env MCP_UPSTREAM_JWT_TOKEN "$mcp_upstream_token"
 bot_upstream_token="$(sign_token 'bot:upstream')"
 upsert_env BOT_UPSTREAM_JWT_TOKEN "$bot_upstream_token"
-mcp_client_token="$(sign_token 'mcp:client' "$MCP_JWT_SECRET")"
+mcp_client_token="$(sign_token 'mcp:client')"
 upsert_env MCP_CLIENT_JWT_TOKEN "$mcp_client_token"
 chmod 600 .env
 
-printf 'Setup complete. Six 30-day tokens were written to .env without printing them.\n'
+printf 'Setup complete. Five 30-day tokens were written to .env without printing them.\n'
 printf 'Next: docker compose up --build -d\n'

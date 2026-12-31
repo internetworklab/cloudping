@@ -8,17 +8,15 @@ CloudPing is a web-based ping and traceroute tool that provides an easy-to-use i
 
 ## Features
 
-- Ping, Traceroute (UDP flavor or ICMP flavor)
-- TCP Ping
-- DNS Probe (UDP, TCP, RFC7858 DoT, RFC8484 DoH)
-- HTTP Probe (HTTP/1.1, HTTP/2 and HTTP/3)
+- Current `/v1` Task and Hub MCP support: Ping and Traceroute with ICMP or UDP
+- Agent-local probe implementations also include TCP Ping, DNS (UDP, TCP, RFC7858 DoT, RFC8484 DoH), and HTTP/1.1, HTTP/2, and HTTP/3; these are not yet exposed through the current `/v1` Task API or MCP
 - DN42 Dual Stack support, Internet support
 - Displaying IP information of many aspects, like ASN, Org name, City, Country, and probably Lat Lon
 - QUIC for hub-agent communication support and NAT-traversal
 - JWT authentication with multi-provider SSO login (GitHub, Google, Microsoft Entra ID, iEdon/Kioubit OIDC, and guest/visitor)
-- Telegram Bot (`/ping`, `/traceroute`, and `/probe` adapters pending `/v1` migration)
+- Telegram Bot (`/ping` and `/traceroute` use the `/v1` Task API)
 - Email Interface (Interact via Email)
-- MCP Server (StreamableHTTP + JWT)
+- Hub-hosted MCP (`/mcp` or `/api/mcp`; stateless Streamable HTTP + JWT)
 - Multiple GeoIP/IPInfo provider support: IPInfo.io, IP2Location.io, IPRegistry.co, and MaxMind MMDB
 - BGP Route Lookup via MRT data
 - Prometheus Metrics
@@ -29,12 +27,13 @@ CloudPing separates access adapters, the hub, remote agents, and independent dat
 
 ```text
 Browser → Caddy → Web auth gateway → embedded Next.js static assets
-                  └→ /api/* → hub (/v1 Task APIs, unbuffered streams)
+                  └→ /api/* → hub (/v1 Task APIs and /mcp, unbuffered streams)
+
+MCP client → Caddy ───────────→ hub /mcp (also available as /api/mcp)
 
 Telegram → bot ────────────────┐
-curl / MCP client → MCP ───────┤
 HTTP CLI client → TUI /cli ────┼→ hub → QUIC (default) or explicit WSS → agents
-Email Routing → Email Worker ──┤         (legacy adapters pending /v1 migration)
+Email Routing → Email Worker ──┤
                      ↓         │
                   TUI /mail ───┘
 
@@ -45,7 +44,8 @@ hub → dynamic IPInfo providers → configured upstreams or local MaxMind City/
 - The **hub** maintains the agent registry, authenticates API requests, and routes measurements. QUIC is the default signaling transport for agents, providers, and the task CLI; deployers can explicitly select WSS. Agent registration supports JWT-over-QUIC, mTLS-over-QUIC, and WebSocket control paths. Agents emit only raw probe observations; the hub performs best-effort rDNS/IPInfo enrichment with a configurable per-event budget (default `1s`).
 - **IPInfo providers** are independent software components registered with `globalping ipinfo register`. They use the same WSS/QUIC control entries and a dedicated `cloudping.ipinfo.v1` WebRTC DataChannel. Multiple instances can share one logical provider name; the hub distributes queries across connected instances using stable rendezvous hashing. See `docs/Hub-IPInfo注入与动态Provider设计.md`.
 - The **Web gateway** is distinct from the hub: it handles GitHub/other configured SSO and visitor sessions, while the hub independently validates the resulting JWT. The current `/v1` Task API retains HTTP NDJSON streaming; the legacy browser probe adapter is pending migration and is temporarily incompatible with the current hub.
-- **TUI** provides `/cli` and `/mail`. CloudPing does not run an SMTP/IMAP server; the optional email chain is Cloudflare Email Routing → `workers/email` → TUI `/mail` → hub. Its legacy probe datasource is also pending `/v1` migration. The removed public `/ping` and `/conns` endpoints are not available during this adapter migration window.
+- **TUI and Bot** use the shared `/v1` Task API. TUI provides `/cli` and `/mail`. CloudPing does not run an SMTP/IMAP server; the optional email chain is Cloudflare Email Routing → `workers/email` → TUI `/mail` → hub. The removed public `/ping` and `/conns` endpoints are not available.
+- **MCP** is hosted by the hub public listener at `/mcp`, inside the existing JWT/owner/rate-limit chain. The existing `/api` reverse proxy exposes the same handler as `/api/mcp`; there is no standalone MCP command/process, dedicated listener, or MCP upstream token.
 - **MRT Route Query** is not an agent-side probe. It requires a separately operated MRT service, PostgreSQL, and ingestion; the hub only provides an optional authenticated proxy. Its Web entry remains hidden by default until that service is restored.
 
 ## Try
@@ -239,7 +239,7 @@ The existing [`scripts/integration/run_integration_demo.sh`](scripts/integration
 | :-----------------------------------: | :------------------------------------: | :---------------------------------------------: |
 | ![Traceroute](docs/screenshots/1.png) | ![Ping matrix](docs/screenshots/2.png) | ![Use MRT Route Query](docs/screenshots/10.png) |
 
-|                Telegram Bot — Traceroute                |       Telegram Bot — Probe        |               Email — Traceroute                |
+|                Telegram Bot — Traceroute                |       Telegram Bot — Task Output        |               Email — Traceroute                |
 | :-----------------------------------------------------: | :-------------------------------: | :---------------------------------------------: |
 | ![Traceroute from Telegram Bot](docs/screenshots/4.png) | ![Probe](docs/screenshots/5.jpeg) | ![Traceroute via Email](docs/screenshots/6.png) |
 
@@ -250,6 +250,22 @@ The existing [`scripts/integration/run_integration_demo.sh`](scripts/integration
 |            Traceroute Canvas Export             |     |     |
 | :---------------------------------------------: | :-: | :-: |
 | ![Traceroute in Canvas](docs/screenshots/3.png) |     |     |
+
+## End-to-end acceptance
+
+Run the self-contained MCP and Task acceptance suite:
+
+```shell
+go test -run MCP -count=1 ./e2e
+```
+
+`TestMCPFullAcceptance` exercises real JWT validation, the Hub MCP endpoint, all tools/resources, dynamic IPInfo enrichment, Probe DataChannels, explicit cancellation, and 513-event pagination. `TestMCPHubProcessAcceptance` is intentionally skipped without a Mongo URI. To run it together with the Mongo Store suite, use:
+
+```shell
+./e2e/run-mongodb.sh
+```
+
+The script starts an isolated temporary MongoDB replica set, builds and starts a real `globalping hub` subprocess for the process-level MCP test, and cleans up its process, database, and temporary files. See `e2e/README.md` for the complete coverage matrix and the boundary between mock measurements and production deployment validation.
 
 ## API Design
 
@@ -267,7 +283,7 @@ The legacy Hub `/ping` and `/conns` endpoints have been removed. Current clients
 
 Task WebRTC subscriptions use Trickle ICE signaling over QUIC by default, with explicit WSS selection available. Agent probe traffic always uses the `cloudping.backhaul.v1` WebRTC DataChannel, not an HTTP endpoint; see `docs/Backhaul-WebRTC数据面与动态Agent设计.md`.
 
-For CLI Ping, Traceroute, and MTR, `-c 0` consistently means continuous execution until Ctrl-C; negative CLI counts are rejected. MTR defaults to `-c 0`, Ping retains its continuous default, and Traceroute defaults to one round.
+For CLI Ping, Traceroute, and MTR, `-c 0` consistently means continuous execution until Ctrl-C; negative CLI counts are rejected. Ping retains its continuous default, while Traceroute and its `mtr` alias default to one round.
 
 **Prometheus Metrics:**
 
@@ -289,11 +305,12 @@ Currently, only Telegram Bot is supported.
 
 | Command       | Description                                                                                                               | Example                           |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
-| `/ping`       | Ping a destination with real-time streaming statistics. Supports IPv4/IPv6 preference and interactive location switching. | `/ping -c 3 example.com`          |
-| `/traceroute` | Traceroute to a destination with hop-by-hop peer and latency details. Supports IPv4/IPv6 preference and packet count.     | `/traceroute -6 example.com`      |
-| `/probe`      | Probe a CIDR subnet and generate a bitmap visualization. Requires a source node.                                          | `/probe -s us-lax1 172.23.0.0/24` |
-| `/list`       | List all available probe nodes with their network (ASN/ISP) and location information.                                     | `/list`                           |
-| `/version`    | Show build version information as a JSON payload.                                                                         | `/version`                        |
+| `/ping`       | Run a bounded Ping Task and return one final plain-text result. Supports source selection and IPv4/IPv6 preference. | `/ping -c 3 example.com`     |
+| `/traceroute` | Run a bounded Traceroute Task with hop and latency details.                                                            | `/traceroute -6 example.com` |
+| `/list`       | List available Source DTOs.                                                                                              | `/list`                      |
+| `/version`    | Show build version information as plain text.                                                                            | `/version`                   |
+
+`/probe` and legacy interactive location buttons are retired; they return a migration hint instead of invoking the removed API.
 
 For a self-hosted bot with separate Web, bot, and MCP public domains, see [`docker/profile-2/`](docker/profile-2/).
 
@@ -304,16 +321,19 @@ Send email to [cli at ping2.sh](mailto:cli@ping2.sh) to interact with it. To dis
 | Command      | Description                                                                                                                               | Example                             |
 | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
 | `list`       | List all available probe nodes with their network (ASN/ISP) and location information.                                                     | `list`                              |
-| `ping`       | Ping one or more destinations from specified source nodes. Supports IPv4/IPv6 preference and protocol selection (ICMP/UDP/TCP).           | `ping example.com`                  |
+| `ping`       | Run bounded Ping tasks from specified source nodes. Supports IPv4/IPv6 preference and ICMP/UDP selection.                                | `ping example.com`                  |
 | `traceroute` | Traceroute to a destination from a specified source node with hop-by-hop latency details. Supports IPv4/IPv6 preference and packet count. | `traceroute -s lax1 -c example.com` |
 
 ## Connect to the MCP server
 
-First, grab a JWT token by sending a `/token` command to the bot [@as4242421771_bot](http://t.me/as4242421771_bot).
+Use either the Hub endpoint through its alternate public hostname or the existing Web `/api` proxy:
 
-Our MCP server: `https://mcp.ping2.sh/mcp` .
+```text
+https://YOUR_MCP_DOMAIN/mcp
+https://YOUR_DOMAIN/api/mcp
+```
 
-Authentication: JWT.
+Authentication is a Hub-accepted Bearer JWT; its subject becomes the Task owner. Self-hosted profile-2 setup generates `MCP_CLIENT_JWT_TOKEN` with the Hub signing key. Bot `/token` credentials use the separate Bot-only `MCP_JWT_SECRET`: they are not Hub MCP credentials, and the Hub signing secret must never be shared with the bot.
 
 Example MCP server config on Warp.dev terminal's MCP server setting page:
 
@@ -321,14 +341,20 @@ Example MCP server config on Warp.dev terminal's MCP server setting page:
 {
   "cloudping": {
     "headers": {
-      "Authorization": "bearer the_token_here"
+      "Authorization": "Bearer the_token_here"
     },
-    "url": "https://mcp.ping2.sh/mcp"
+    "url": "https://YOUR_MCP_DOMAIN/mcp"
   }
 }
 ```
 
-And the MCP client have to be able to use StreamableHTTP as transport.
+The server supports only MCP protocol `2026-07-28`, using stateless Streamable HTTP and `server/discover`; the implementation uses `github.com/modelcontextprotocol/go-sdk` v1.9.1. Clients must support that version and transport.
+
+Tools are `ping`, `traceroute`, `task-get`, `task-cancel`, and `ip-query`. Resources are `cloudping://sources`, `cloudping://ipinfo-providers`, and `cloudping://tasks/{taskID}`. IP queries use the Hub dynamic IPInfo provider registry. `task-get` accepts `after_stream_seq` and `limit` (up to 512); when `has_more` is true, pass `next_after_stream_seq` to retrieve the next page. Task resource URIs accept the same query parameters.
+
+Ping and traceroute create bounded Tasks and wait for terminal state, with at most four sources, four Ping targets (traceroute has one target), and a 45-second overall wait. Timeout or internal failure explicitly cancels an unfinished Task. If `from` is omitted, zero visible capable sources is an error, exactly one is selected automatically, and multiple sources require an explicit `from`.
+
+Stateless Streamable HTTP does not reliably propagate client disconnects or `notifications/cancelled` to a running tool handler. Automatic disconnect cancellation is not promised; call `task-cancel` to stop a Task early.
 
 ## Deployment
 
@@ -359,10 +385,12 @@ The old monolithic deployment example has been replaced by four independent prof
 | -------------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------- | --------------------- |
 | [`profile-0`](docker/profile-0/) | 1 hub + 1 agent + 1 scalable IPInfo provider; curl client; MaxMind MMDB     | MMDB files from MaxMind                                                 | Available             |
 | [`profile-1`](docker/profile-1/) | profile-0 + embedded-Web auth gateway + Caddy HTTPS                          | Public Web domain and GitHub OAuth App credentials                      | Available             |
-| [`profile-2`](docker/profile-2/) | profile-1 + 1 TUI + 1 MCP + 1 Telegram bot                                   | Web, bot, and MCP domains; GitHub OAuth credentials; Telegram bot token | Available             |
+| [`profile-2`](docker/profile-2/) | profile-1 + 1 TUI + Hub-hosted MCP + 1 Telegram bot                          | Web, bot, and MCP domains; GitHub OAuth credentials; Telegram bot token | Available             |
 | [`profile-3`](docker/profile-3/) | profile-2 + Route Query + Cloudflare Email Routing/Worker integration points | External MRT and Cloudflare resources are not supplied                  | **Unavailable draft** |
 
 Profiles 1 and 2 use GitHub as the only public third-party OAuth provider and retain `/login/as/visitor` as an authenticated visitor fallback. Unauthenticated requests remain disabled. Profile-2 does **not** require Cloudflare Email Routing, a Worker, or any other email-gateway configuration; its loopback TUI `/cli` and `/mail` endpoints remain available for local command-line/HTTP debugging.
+
+In profile-2, `MCP_DOMAIN` is an alternate reverse-proxy hostname for the Hub, not a separate MCP service. The main domain also exposes `/api/mcp` and `/mcp`. The Bot token-signing secret remains separate from the Hub signing secret.
 
 All profiles use JWT-over-QUIC rather than mTLS for their local agent and IPInfo provider. Follow the selected profile's README to prepare MMDB files, generate throwaway TLS material and 30-day tokens, build local images, and run smoke tests. Scale enrichment independently with `docker compose up --scale ipinfo=3` after the initial build; provider instance names are generated automatically and the hub balances queries across connected instances. These are single-host starting points, not production security baselines: review target ranges, authorization, rate limits, secret rotation, and public ingress before exposing them. Production agents should run at the networks and locations they are meant to measure.
 
@@ -428,7 +456,7 @@ Just don't forget to replace the informations in `.env` with that of yours, such
 JWT_TOKEN=<jwt_token>
 ```
 
-Grab the JWT token from bot [@as4242421771_bot](http://t.me/as4242421771_bot), with command `/token`.
+Use a registration JWT accepted by the target Hub, issued by its operator with `globalping jwt sign` or the deployment's secret-management flow. Do not use the Bot `/token` output: that token belongs to a separate Bot-only signing domain and is not a Hub registration credential.
 
 ## Credits
 

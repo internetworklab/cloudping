@@ -3,7 +3,6 @@ package handlers
 import (
 	"context"
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/go-telegram/bot"
@@ -19,19 +18,6 @@ func (handler *UptimeHandler) HandleUptime(ctx context.Context, b *bot.Bot, upda
 		startedAt := handler.StartedAt
 		uptime := time.Since(startedAt)
 		txt := fmt.Sprintf("Started at: %s\nUptime: %s", startedAt.Format(time.RFC3339), uptime.String())
-		_, err := b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: update.Message.Chat.ID,
-			Text:   txt,
-			Entities: []models.MessageEntity{
-				{
-					Type:   models.MessageEntityTypePre,
-					Offset: 0,
-					Length: len(txt),
-				},
-			},
-		})
-		if err != nil {
-			log.Printf("failed to send message: %v", err)
-		}
+		sendPlainText(ctx, b, update.Message.Chat.ID, update.Message.ID, txt)
 	}
 }

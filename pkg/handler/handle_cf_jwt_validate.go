@@ -18,6 +18,7 @@ type WithCloudflareJWTValidate struct {
 	CloudflareTeamName string
 	CloudflareAUD      string
 	Origin             http.Handler
+	PlainTextErrors    bool
 }
 
 func (withCfJWT *WithCloudflareJWTValidate) mustGetTeam() string {
@@ -70,22 +71,19 @@ func (handler *WithCloudflareJWTValidate) ServeHTTP(w http.ResponseWriter, r *ht
 
 	accessJWT := handler.getCFJWT(r)
 	if accessJWT == "" {
-		w.WriteHeader(http.StatusUnauthorized)
-		json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: "No token on the request"})
+		handler.writeError(w, "No token on the request")
 		return
 	}
 
 	verifier := handler.mustGetVerifier(ctx)
 	idToken, err := verifier.Verify(ctx, accessJWT)
 	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: fmt.Sprintf("Invalid token: %s", err.Error())})
+		handler.writeError(w, fmt.Sprintf("Invalid token: %s", err.Error()))
 		return
 	}
 
 	if idToken == nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: "IdToken is nil"})
+		handler.writeError(w, "IdToken is nil")
 		return
 	}
 
@@ -99,4 +97,15 @@ func (handler *WithCloudflareJWTValidate) ServeHTTP(w http.ResponseWriter, r *ht
 	// }
 
 	handler.Origin.ServeHTTP(w, r)
+}
+
+func (handler *WithCloudflareJWTValidate) writeError(w http.ResponseWriter, message string) {
+	if handler.PlainTextErrors {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = fmt.Fprintln(w, pkgutils.SanitizePlainText(message))
+		return
+	}
+	w.WriteHeader(http.StatusUnauthorized)
+	_ = json.NewEncoder(w).Encode(pkgutils.ErrorResponse{Error: message})
 }
