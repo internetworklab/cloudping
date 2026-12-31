@@ -91,7 +91,7 @@ func newClientTestEnvironment(t *testing.T, failRTC bool) *clientTestEnvironment
 	go quicHandler.Serve()
 	t.Cleanup(func() { _ = quicListener.Close() })
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/rtc/ice-servers" {
+		if r.URL.Path == "/api/v1/rtc/ice-servers" {
 			environment.iceRequests.Add(1)
 		}
 		if strings.HasSuffix(r.URL.Path, "/candidates") {
@@ -109,7 +109,7 @@ func newClientTestEnvironment(t *testing.T, failRTC bool) *clientTestEnvironment
 		if r.Header.Get("Authorization") == "Bearer test-token" {
 			r = r.WithContext(context.WithValue(r.Context(), pkgutils.CtxKeySubjectId, "owner"))
 		}
-		hub.ServeHTTP(w, r)
+		http.StripPrefix("/api", hub).ServeHTTP(w, r)
 	}))
 	client, err := New(server.URL, "test-token", nil)
 	if err != nil {

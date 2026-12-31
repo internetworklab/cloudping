@@ -7,17 +7,8 @@ import DarkModeIcon from "@mui/icons-material/DarkMode";
 import ContrastIcon from "@mui/icons-material/Contrast";
 import { firstLetterCap } from "@/utls/strings";
 
-export enum DarkModePreference {
-  PreferSystem = "system",
-  PreferDark = "dark",
-  PreferLight = "light",
-}
-
-export const modes: DarkModePreference[] = [
-  DarkModePreference.PreferSystem,
-  DarkModePreference.PreferDark,
-  DarkModePreference.PreferLight,
-];
+export const modes = ["system", "dark", "light"] as const;
+export type DarkModePreference = (typeof modes)[number];
 
 export function ModeSelector() {
   const { mode, setMode } = useColorScheme();
@@ -33,7 +24,7 @@ export function ModeSelector() {
             if (idx !== -1 && modes.length >= 1) {
               const nextIdx = (idx + 1) % modes.length;
               const nextMode = modes[nextIdx];
-              setMode(nextMode as any);
+              setMode(nextMode);
             }
           }}
         >

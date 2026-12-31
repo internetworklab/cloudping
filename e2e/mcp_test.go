@@ -90,17 +90,19 @@ func TestHubMCPWithProductionAgentExecutor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/mcp", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Test-Subject") == "owner" {
 			r = r.WithContext(context.WithValue(r.Context(), pkgutils.CtxKeySubjectId, "owner"))
 		}
 		handler.ServeHTTP(w, r)
-	}))
+	})
+	server := httptest.NewServer(mux)
 	defer server.Close()
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "e2e-client", Version: "1.0.0"}, nil)
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint: server.URL, HTTPClient: &http.Client{Transport: mcpTestSubjectTransport{}},
+		Endpoint: server.URL + "/api/mcp", HTTPClient: &http.Client{Transport: mcpTestSubjectTransport{}},
 	}, &mcp.ClientSessionOptions{ProtocolVersion: mcpserver.ProtocolVersion})
 	if err != nil {
 		t.Fatal(err)

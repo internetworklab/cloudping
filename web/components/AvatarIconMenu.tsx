@@ -42,7 +42,7 @@ export function AvatarIconMenu() {
 
   const handleLogout = useCallback(async () => {
     handleClose();
-    await fetch("/login/exit", { method: "POST" });
+    await fetch("/api/login/exit", { method: "POST" });
     window.location.reload();
   }, [handleClose]);
 

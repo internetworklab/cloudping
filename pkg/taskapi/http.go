@@ -166,7 +166,7 @@ func (h *Hub) createTask(w http.ResponseWriter, r *http.Request) {
 	if result.Created {
 		status = http.StatusCreated
 	}
-	w.Header().Set("Location", "/v1/tasks/"+result.Task.TaskID)
+	w.Header().Set("Location", "/api/v1/tasks/"+result.Task.TaskID)
 	w.Header().Set("ETag", taskETag(result.Task))
 	writeJSON(w, status, result.Task)
 }

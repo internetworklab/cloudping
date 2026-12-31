@@ -1,30 +1,22 @@
 #!/usr/bin/env bash
 #
-# run_web_integration_test.sh — integration test for `globalping web`.
+# run_web_integration_test.sh — integration test for Hub-hosted Web and API.
 #
-# Verifies that the web assets embedded into the binary via go:embed are served
-# correctly (mirroring the old nginx `try_files $uri $uri.html $uri/ =404;`
-# semantics), that the JWT auth proxy behavior is intact end-to-end (redirect
-# -> visitor login -> authenticated access), and that reverse-proxy mode
-# (--default-backend) still works.
-#
-# Three server instances are launched on loopback:
-#   1. static mode  (WEB_PORT)        embedded assets, auth wrapper disabled
-#   2. auth mode    (WEB_AUTH_PORT)   embedded assets + JWT auth + whitelist
-#   3. proxy mode   (PROXY_PORT)      reverse proxy to the built-in testing backend
-#
-# No .env mutation is performed: an ephemeral JWT_SECRET is generated per run.
+# Builds the Next.js static export into the Go binary, starts one real Hub with
+# a temporary MongoDB replica set, and verifies embedded static assets, Web/API
+# authentication, visitor login, and the public /api route boundary. The Hub is
+# the only CloudPing server process: /login is a static page, while login actions
+# and every dynamic public API live below /api.
 #
 # Env knobs (all optional):
-#   WEB_PORT=18092                  static mode listen port
-#   WEB_AUTH_PORT=18093             auth mode listen port
-#   PROXY_PORT=18095                proxy mode listen port
-#   TESTING_BACKEND_ADDR=127.0.0.1:18094
+#   HUB_PORT=18092                  loopback Hub plain-HTTP port
+#   MONGODB_PORT=27018              loopback MongoDB port when Compose starts it
+#   CLOUDPING_MONGODB_URI=...       reuse this replica set instead of starting Docker
 #   SKIP_BUILD=1                    reuse existing bin/globalping
 #   SKIP_WEB_BUILD=1                never run npm; fail if web/out is missing
 #   FORCE_WEB_BUILD=1               rebuild web/out even if it exists
-#   KEEP_RUNNING=1                  don't stop the servers on exit
-#   VERBOSE=1                       print server logs at the end
+#   KEEP_RUNNING=1                  do not stop the Hub on exit
+#   VERBOSE=1                       print the Hub log at the end
 #
 set -euo pipefail
 
@@ -33,19 +25,12 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 
 BIN="$PROJECT_ROOT/bin/globalping"
-WEB_PORT="${WEB_PORT:-18092}"
-WEB_AUTH_PORT="${WEB_AUTH_PORT:-18093}"
-PROXY_PORT="${PROXY_PORT:-18095}"
-TESTING_BACKEND_ADDR="${TESTING_BACKEND_ADDR:-127.0.0.1:18094}"
+HUB_PORT="${HUB_PORT:-18092}"
+HUB_URL="http://127.0.0.1:${HUB_PORT}"
+API_URL="${HUB_URL}/api"
 
-STATIC_URL="http://127.0.0.1:${WEB_PORT}"
-AUTH_URL="http://127.0.0.1:${WEB_AUTH_PORT}"
-PROXY_URL="http://127.0.0.1:${PROXY_PORT}"
-
-WORKDIR="$(mktemp -d /tmp/cloudping-web-itest.XXXXXX)"
-STATIC_LOG="$WORKDIR/web-static.log"
-AUTH_LOG="$WORKDIR/web-auth.log"
-PROXY_LOG="$WORKDIR/web-proxy.log"
+WORKDIR="$(mktemp -d /tmp/cloudping-hub-web-itest.XXXXXX)"
+HUB_LOG="$WORKDIR/hub.log"
 
 N_PASS=0; N_FAIL=0; N_SKIP=0
 declare -a FAILED_TESTS=()
@@ -56,26 +41,28 @@ pass() { N_PASS=$((N_PASS+1)); printf '  %sPASS%s %s\n' "$c_green" "$c_reset" "$
 fail() { N_FAIL=$((N_FAIL+1)); FAILED_TESTS+=("$1"); printf '  %sFAIL%s %s\n' "$c_red" "$c_reset" "$1"; }
 skip() { N_SKIP=$((N_SKIP+1)); printf '  %sSKIP%s %s (%s)\n' "$c_yellow" "$c_reset" "$1" "$2"; }
 
-STATIC_PID=""; AUTH_PID=""; PROXY_PID=""
+HUB_PID=""
 cleanup() {
+  local exit_status=$?
   if [ "${KEEP_RUNNING:-0}" = "1" ]; then
-    log "KEEP_RUNNING=1, leaving processes up (logs in $WORKDIR)"
-    return
+    log "KEEP_RUNNING=1, leaving the Hub running (logs in $WORKDIR)"
+    return "$exit_status"
   fi
-  for pid in "$STATIC_PID" "$AUTH_PID" "$PROXY_PID"; do
-    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
-  done
+  if [ -n "$HUB_PID" ]; then
+    kill "$HUB_PID" 2>/dev/null || true
+  fi
   wait 2>/dev/null || true
-  log "stopped demo processes (logs kept in $WORKDIR)"
+  log "stopped the Hub; MongoDB remains available for reruns (logs in $WORKDIR)"
+  return "$exit_status"
 }
 trap cleanup EXIT
 
 # ---------------------------------------------------------------- preflight
-for tool in curl jq; do
+for tool in curl jq openssl; do
   command -v "$tool" >/dev/null || { echo "missing dependency: $tool" >&2; exit 2; }
 done
 
-# Frontend static export: rebuild when forced or missing.
+./buildversion.sh
 if [ "${FORCE_WEB_BUILD:-0}" = "1" ] || [ ! -f web/out/index.html ]; then
   if [ "${SKIP_WEB_BUILD:-0}" = "1" ]; then
     echo "web/out/index.html missing and SKIP_WEB_BUILD=1" >&2
@@ -87,7 +74,6 @@ if [ "${FORCE_WEB_BUILD:-0}" = "1" ] || [ ! -f web/out/index.html ]; then
   }
   log "building frontend assets (npm ci && npm run build) ..."
   ( cd web && npm ci && npm run build )
-  # next build wipes out/; re-create the tracked placeholder so git stays clean
   touch web/out/.gitkeep
 fi
 [ -f web/out/index.html ] || { echo "web/out/index.html not found" >&2; exit 2; }
@@ -98,63 +84,50 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
 fi
 [ -x "$BIN" ] || { echo "binary not found: $BIN (run without SKIP_BUILD=1)" >&2; exit 2; }
 
-# ephemeral JWT secret; exported env beats .env (godotenv won't override)
+if [ -z "${CLOUDPING_MONGODB_URI:-}" ]; then
+  command -v docker >/dev/null || { echo "missing dependency: docker (or provide CLOUDPING_MONGODB_URI)" >&2; exit 2; }
+  ./e2e/start-mongodb.sh
+  export CLOUDPING_MONGODB_URI="mongodb://127.0.0.1:${MONGODB_PORT:-27018}/?replicaSet=rs0&directConnection=true"
+else
+  log "using the explicitly provided MongoDB replica set"
+fi
 export JWT_SECRET="$(openssl rand -hex 32)"
 
-# stop leftovers from previous runs of THIS script
-pkill -f 'bin/globalping web' 2>/dev/null || true
-sleep 0.5
-
-# dynamic fixtures from the built export (names are content-hashed)
 NEXT_CHUNK="$(cd web/out && find _next -name '*.js' | head -1 || true)"
 FLAG_FILE="$(cd web/out && find flags -name '*.svg' 2>/dev/null | head -1 || true)"
 [ -n "$NEXT_CHUNK" ] || { echo "no _next js chunks found in web/out" >&2; exit 2; }
 
 # ------------------------------------------------------------------- launch
-log "starting static-mode server on :${WEB_PORT} (embedded assets, auth disabled) ..."
-nohup "$BIN" web \
+log "starting Hub on :${HUB_PORT} (embedded Web + public /api) ..."
+nohup "$BIN" hub \
+  --public-http-listen-address=":${HUB_PORT}" \
+  --jwt-quic-listen-address= \
+  --mtls-quic-listen-address= \
+  --mtls-websocket-listen-address= \
+  --task-executor=none \
   --jwt-auth-secret-from-env=JWT_SECRET \
-  --listen-address=":${WEB_PORT}" \
-  --redirect-if-no-auth= \
-  > "$STATIC_LOG" 2>&1 &
-STATIC_PID=$!
-
-log "starting auth-mode server on :${WEB_AUTH_PORT} (embedded assets + JWT auth) ..."
-nohup "$BIN" web \
-  --jwt-auth-secret-from-env=JWT_SECRET \
-  --listen-address=":${WEB_AUTH_PORT}" \
-  --add-white-list-path=/_next/ \
-  --add-white-list-path=/login/as/ \
-  --add-white-list-path=/login/ \
+  --allow-anonymous=false \
+  --reject-visitor=false \
+  --redirect-if-no-auth=/login \
   --add-white-list-path=/login \
-  > "$AUTH_LOG" 2>&1 &
-AUTH_PID=$!
+  --add-white-list-path=/login/ \
+  --add-white-list-path=/_next/ \
+  > "$HUB_LOG" 2>&1 &
+HUB_PID=$!
 
-log "starting proxy-mode server on :${PROXY_PORT} (reverse proxy to testing backend $TESTING_BACKEND_ADDR) ..."
-nohup "$BIN" web \
-  --jwt-auth-secret-from-env=JWT_SECRET \
-  --listen-address=":${PROXY_PORT}" \
-  --redirect-if-no-auth= \
-  --default-backend="http://${TESTING_BACKEND_ADDR}" \
-  --launch-testing-backend="${TESTING_BACKEND_ADDR}" \
-  > "$PROXY_LOG" 2>&1 &
-PROXY_PID=$!
-
-wait_for() { # <url> <want-status> <logfile> <pid>
-  local url="$1" want="$2" logf="$3" pid="$4"
-  for i in $(seq 1 40); do
+wait_for() { # <url> <want-status>
+  local url="$1" want="$2"
+  for i in $(seq 1 60); do
     [ "$(curl -s -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)" = "$want" ] && return 0
-    kill -0 "$pid" 2>/dev/null || break
+    kill -0 "$HUB_PID" 2>/dev/null || break
     sleep 0.5
   done
-  echo "server failed to start (waiting for $want at $url); log:" >&2
-  tail -20 "$logf" >&2
+  echo "Hub failed to start (waiting for $want at $url); log:" >&2
+  tail -20 "$HUB_LOG" >&2
   exit 2
 }
 
-wait_for "$STATIC_URL/" 200 "$STATIC_LOG" "$STATIC_PID"
-wait_for "$AUTH_URL/login" 200 "$AUTH_LOG" "$AUTH_PID"
-wait_for "$PROXY_URL/" 200 "$PROXY_LOG" "$PROXY_PID"
+wait_for "$HUB_URL/login" 200
 
 # ------------------------------------------------------------------ helpers
 check_status() { # <name> <url> <want-status> [curl args...]
@@ -198,68 +171,67 @@ check_headers() { # <name> <url> <want-status> <header-needle> [curl args...]
 }
 
 # -------------------------------------------------------------------- tests
-log "running tests ..."
+log "running Hub Web/API tests against $HUB_URL ..."
 
-# --- 1. static mode: embedded asset serving (try_files semantics)
-check_status  "static: GET /"                        "$STATIC_URL/" 200
-check_headers "static: / is text/html"               "$STATIC_URL/" 200 '^content-type: text/html'
-check_status  "static: GET /login (clean URL)"       "$STATIC_URL/login" 200
-check_status  "static: GET /demos/demo4 (clean URL)" "$STATIC_URL/demos/demo4" 200
-check_status  "static: GET /login.txt (RSC payload)" "$STATIC_URL/login.txt" 200
-check_status  "static: GET /_next chunk"             "$STATIC_URL/$NEXT_CHUNK" 200
-check_headers "static: _next assets are immutable"   "$STATIC_URL/$NEXT_CHUNK" 200 '^cache-control: .*immutable'
-check_status  "static: GET /favicon.ico"             "$STATIC_URL/favicon.ico" 200
-if [ -n "$FLAG_FILE" ]; then
-  check_status "static: GET /$FLAG_FILE"             "$STATIC_URL/$FLAG_FILE" 200
-else
-  skip "static: flags svg" "no flags/*.svg in web/out"
-fi
-check_status  "static: GET /version.txt"             "$STATIC_URL/version.txt" 200
-check_body    "static: /version.txt has HEAD"        "$STATIC_URL/version.txt" 'HEAD:'
-check_headers "static: GET /missing -> 404 page"     "$STATIC_URL/no/such/page" 404 '^content-type: text/html'
-check_status  "static: POST / -> 405"                "$STATIC_URL/" 405 -X POST
-check_status  "static: GET /.gitkeep -> 404"         "$STATIC_URL/.gitkeep" 404
-check_status  "static: GET /.version.txt -> 404"     "$STATIC_URL/.version.txt" 404
-check_status  "static: range request -> 206"         "$STATIC_URL/login" 206 -H 'Range: bytes=0-10'
+# Static login assets are public; protected Web still redirects to /login.
+check_headers "auth: GET / without creds -> static /login" "$HUB_URL/" 307 '^location: .*/login'
+check_status  "static: GET /login is public"             "$HUB_URL/login" 200
+check_status  "static: GET /_next chunk is public"       "$HUB_URL/$NEXT_CHUNK" 200
+check_status  "api: GET /api/version requires auth"       "$API_URL/version" 401
+check_status  "api: GET /api/mcp requires auth"           "$API_URL/mcp" 401
 
-# --- 2. auth mode: JWT proxy behavior on top of embedded assets
-check_headers "auth: GET / without creds -> redirect" "$AUTH_URL/" 307 '^location: .*/login'
-check_status  "auth: GET /login is whitelisted"       "$AUTH_URL/login" 200
-check_status  "auth: GET /_next chunk is whitelisted" "$AUTH_URL/$NEXT_CHUNK" 200
-
-# visitor login flow: /login/as/visitor issues a jwt cookie
-VISIT_RESP="$(curl -s -D - -o /dev/null "$AUTH_URL/login/as/visitor")"
+# Dynamic visitor login lives below /api and issues the Hub JWT cookie.
+VISIT_RESP="$(curl -s -D - -o /dev/null "$API_URL/login/as/visitor")"
 VISIT_STATUS="$(printf '%s' "$VISIT_RESP" | head -1 | awk '{print $2}')"
 VISIT_TOKEN="$(printf '%s' "$VISIT_RESP" | grep -i '^set-cookie:' | head -1 \
   | sed -E 's/^[Ss]et-[Cc]ookie:[[:space:]]*jwt=([^;]+).*/\1/' | tr -d '\r')"
 if [ "$VISIT_STATUS" = "307" ] && [ -n "$VISIT_TOKEN" ]; then
-  pass "auth: GET /login/as/visitor issues token (307 + jwt cookie)"
+  pass "auth: GET /api/login/as/visitor issues token (307 + jwt cookie)"
 else
   fail "auth: visitor login — status=$VISIT_STATUS, token empty=${VISIT_TOKEN:+no}"
 fi
 
 if [ -n "$VISIT_TOKEN" ]; then
-  check_status "auth: GET / with bearer token"        "$AUTH_URL/" 200 -H "Authorization: Bearer $VISIT_TOKEN"
-  check_status "auth: GET / with jwt cookie"          "$AUTH_URL/" 200 -H "Cookie: jwt=$VISIT_TOKEN"
-  check_body   "auth: GET /login/profile"             "$AUTH_URL/login/profile" 'visitor-' -H "Authorization: Bearer $VISIT_TOKEN"
-fi
-check_status  "auth: GET / with garbage token -> redirect" "$AUTH_URL/" 307 -H "Authorization: Bearer not-a-token"
+  AUTH=("Authorization: Bearer $VISIT_TOKEN")
 
-# --- 3. proxy mode: reverse proxy to the testing backend
-check_body    "proxy: GET / -> testing backend"       "$PROXY_URL/" 'Hello, World!'
+  # Embedded static semantics remain available from the Hub catch-all.
+  check_status  "static: GET / with bearer token"          "$HUB_URL/" 200 -H "${AUTH[0]}"
+  check_headers "static: / is text/html"                   "$HUB_URL/" 200 '^content-type: text/html' -H "${AUTH[0]}"
+  check_status  "static: GET / with jwt cookie"            "$HUB_URL/" 200 -H "Cookie: jwt=$VISIT_TOKEN"
+  check_status  "static: GET /login.txt (RSC payload)"     "$HUB_URL/login.txt" 200 -H "${AUTH[0]}"
+  check_headers "static: _next assets are immutable"       "$HUB_URL/$NEXT_CHUNK" 200 '^cache-control: .*immutable'
+  check_status  "static: GET /favicon.ico"                 "$HUB_URL/favicon.ico" 200 -H "${AUTH[0]}"
+  if [ -n "$FLAG_FILE" ]; then
+    check_status "static: GET /$FLAG_FILE"                 "$HUB_URL/$FLAG_FILE" 200 -H "${AUTH[0]}"
+  else
+    skip "static: flags svg" "no flags/*.svg in web/out"
+  fi
+  check_status  "static: GET /version.txt"                 "$HUB_URL/version.txt" 200 -H "${AUTH[0]}"
+  check_body    "static: /version.txt has HEAD"            "$HUB_URL/version.txt" 'HEAD:' -H "${AUTH[0]}"
+  check_headers "static: GET /missing -> 404 page"         "$HUB_URL/no/such/page" 404 '^content-type: text/html' -H "${AUTH[0]}"
+  check_status  "static: POST / -> 405"                    "$HUB_URL/" 405 -X POST -H "${AUTH[0]}"
+  check_status  "static: GET /.gitkeep -> 404"             "$HUB_URL/.gitkeep" 404 -H "${AUTH[0]}"
+  check_status  "static: GET /.version.txt -> 404"         "$HUB_URL/.version.txt" 404 -H "${AUTH[0]}"
+  check_status  "static: range request -> 206"             "$HUB_URL/login" 206 -H 'Range: bytes=0-10' -H "${AUTH[0]}"
+
+  # Dynamic routes are public only below /api; no old bare API aliases remain.
+  check_body    "auth: GET /api/login/profile"              "$API_URL/login/profile" 'visitor-' -H "${AUTH[0]}"
+  check_body    "api: GET /api/version"                     "$API_URL/version" 'HEAD' -H "${AUTH[0]}"
+  check_status  "api: GET /api/v1/sources"                 "$API_URL/v1/sources" 200 -H "${AUTH[0]}"
+  for path in version v1/sources mcp ip-query/providers; do
+    check_status "route: bare /$path is not an API alias"   "$HUB_URL/$path" 404 -H "${AUTH[0]}"
+  done
+fi
+check_status "auth: GET / with garbage token -> redirect" "$HUB_URL/" 307 -H "Authorization: Bearer not-a-token"
 
 # ------------------------------------------------------------------ summary
 echo
 log "done: ${c_green}${N_PASS} passed${c_reset}, ${c_red}${N_FAIL} failed${c_reset}, ${c_yellow}${N_SKIP} skipped${c_reset}"
 if [ "${VERBOSE:-0}" = "1" ]; then
-  for f in "$STATIC_LOG" "$AUTH_LOG" "$PROXY_LOG"; do
-    echo "--- $f ---"; sed 's/^/  /' "$f" | tail -30
-  done
+  echo "--- $HUB_LOG ---"; sed 's/^/  /' "$HUB_LOG" | tail -30
 fi
 if [ "$N_FAIL" -gt 0 ]; then
   printf '  failed tests: %s\n' "${FAILED_TESTS[*]}"
-  echo "  static log: $STATIC_LOG"
-  echo "  auth log:   $AUTH_LOG"
-  echo "  proxy log:  $PROXY_LOG"
+  echo "  hub log: $HUB_LOG"
   exit 1
 fi

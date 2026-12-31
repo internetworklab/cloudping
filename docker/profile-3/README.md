@@ -9,29 +9,29 @@ Use profile-2 for the runnable local Web/TUI/Telegram profile with Hub-hosted MC
 ## Draft topology
 
 ```text
-DOMAIN      → Caddy → Web gateway / hub API / Hub MCP (/mcp)
+DOMAIN      → Caddy → Hub embedded Web / /api / Hub MCP (/api/mcp)
 BOT_DOMAIN  → Caddy → Telegram bot
-MCP_DOMAIN  → Caddy → hub:8082/mcp (same Hub MCP)
+MCP_DOMAIN  → Caddy → only hub:8082/api/mcp (same Hub MCP; other paths 404)
 TUI_DOMAIN  → Cloudflare Access → Caddy → TUI :8088 (authentication=cloudflare)
 hub         → required MongoDB rs0 (included in the draft Compose topology)
-hub         → optional /proxy/mrt → external MRT HTTP backend
+hub         → optional /api/proxy/mrt → external MRT HTTP backend
 
 Email Routing → workers/email → Cloudflare Access service token
               → https://TUI_DOMAIN/mail → TUI → hub
 ```
 
-There is no standalone `mcp` service or `:8090` listener. The draft routes both `https://YOUR_DOMAIN/mcp` and `https://YOUR_MCP_DOMAIN/mcp` through Caddy on public ports 80/443 to `hub:8082`; the main-domain `/mcp` route is unbuffered. The Hub-hosted endpoint uses MCP protocol version `2026-07-28` over Streamable HTTP, with tools `ping`, `traceroute`, `ip-query`, `task-get`, and `task-cancel`, and resources `cloudping://sources`, `cloudping://ipinfo-providers`, and `cloudping://tasks/{taskID}`.
+There is no standalone `mcp` service or `:8090` listener. The draft routes `https://YOUR_DOMAIN/api/mcp` and `https://YOUR_MCP_DOMAIN/api/mcp` through Caddy on public ports 80/443 to `hub:8082`; the dedicated MCP hostname rejects other paths. The Hub-hosted endpoint uses MCP protocol version `2026-07-28` over Streamable HTTP, with tools `ping`, `traceroute`, `ip-query`, `task-get`, and `task-cancel`, and resources `cloudping://sources`, `cloudping://ipinfo-providers`, and `cloudping://tasks/{taskID}`.
 
 The Compose file retains the profile-2 local-build model:
 
 - only `hub` declares the root build;
 - all Go services reuse the profile-3 local root image;
-- the local `prod-caddy` web image is only the public edge;
-- gateway uses embedded Web and has no `--default-backend`;
-- GitHub is the only third-party OAuth login URL build ARG, while `/login/as/visitor` remains the authenticated visitor fallback;
+- the public edge uses upstream `caddy:2` and forwards `/api` unchanged and unbuffered;
+- Hub serves embedded Web and SSO/visitor directly, with no gateway or static backend;
+- GitHub is the only third-party OAuth login URL build ARG, while `/api/login/as/visitor` remains the visitor fallback;
 - `NEXT_PUBLIC_ENABLE_ROUTE_QUERY=false` remains the default even in this draft.
 
-The Compose draft uses the repository's root and Web Dockerfiles directly; their shared build script applies all six login URL build ARGs. Unauthenticated requests remain disabled, while visitor JWT subjects are accepted. MCP uses Hub JWT authentication: `MCP_CLIENT_JWT_TOKEN` denotes a Hub-signed client credential, while `MCP_JWT_SECRET` remains solely the Bot `/token` signing key. The bot never receives `JWT_SECRET`, and no MCP upstream credential is used.
+The Compose draft uses the repository's root Dockerfile, which applies all six login URL build ARGs inline. Unauthenticated requests remain disabled outside the login/static whitelist, while visitor JWT subjects are accepted. MCP uses Hub JWT authentication: `MCP_CLIENT_JWT_TOKEN` denotes a Hub-signed client credential, while `MCP_JWT_SECRET` remains solely the Bot `/token` signing key. The bot never receives `JWT_SECRET`, and no MCP upstream credential is used.
 
 ## 1. External MRT integration point
 
@@ -42,7 +42,7 @@ The hub draft adds:
 --mrt-query-service-bearer-token=MRT_QUERY_SVC_JWT
 ```
 
-`MRT_QUERY_SERVICE_BACKEND_URL` is the base HTTP(S) URL of an independently operated compatible MRT service. Hub strips `/proxy/mrt` before proxying, so a request such as:
+`MRT_QUERY_SERVICE_BACKEND_URL` is the base HTTP(S) URL of an independently operated compatible MRT service. Hub strips its internal `/proxy/mrt` mount prefix before proxying, so a public request such as:
 
 ```text
 /api/proxy/mrt/providers
@@ -104,7 +104,7 @@ In addition to profile-2's required domains, GitHub OAuth credentials, Telegram 
 
 - Restore or deploy a compatible external MRT service and validate hub proxy paths and bearer authentication.
 - Define PostgreSQL and ingest ownership, upgrades, backups, data retention, and monitoring outside this profile.
-- Decide when and how Route Query can be enabled in both frontend builds.
+- Decide when and how Route Query can be enabled in the single root frontend/image build.
 - Configure and test Cloudflare Access for TUI, including origin access restrictions.
 - Deploy and test `workers/email`, Email Routing, Secrets Store bindings, service token policy, and reply delivery.
 - Design a real setup/renewal process and validate every service end to end.

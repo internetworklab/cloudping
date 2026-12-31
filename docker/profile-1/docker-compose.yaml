@@ -3,12 +3,12 @@ name: cloudping-profile-1
 x-next-build-args: &next-build-args
   NEXT_PUBLIC_DEFAULT_RESOLVER: "127.0.0.11:53"
   NEXT_PUBLIC_ENABLE_ROUTE_QUERY: "false"
-  NEXT_PUBLIC_GITHUB_LOGIN_URL: "/login/as/github/start"
+  NEXT_PUBLIC_GITHUB_LOGIN_URL: "/api/login/as/github/start"
   NEXT_PUBLIC_GOOGLE_LOGIN_URL: ""
   NEXT_PUBLIC_ENTRA_LOGIN_URL: ""
   NEXT_PUBLIC_IEDON_LOGIN_URL: ""
   NEXT_PUBLIC_KIOUBIT_LOGIN_URL: ""
-  NEXT_PUBLIC_VISITOR_LOGIN_URL: "/login/as/visitor"
+  NEXT_PUBLIC_VISITOR_LOGIN_URL: "/api/login/as/visitor"
 
 services:
   mongodb:
@@ -35,6 +35,8 @@ services:
     environment:
       JWT_SECRET: "${JWT_SECRET:-}"
       CLOUDPING_MONGODB_URI: "mongodb://mongodb:27017/cloudping?replicaSet=rs0&directConnection=true"
+      GITHUB_OAUTH_CLIENT_ID: "${GITHUB_OAUTH_CLIENT_ID:-}"
+      GITHUB_OAUTH_APP_SECRET: "${GITHUB_OAUTH_APP_SECRET:-}"
     depends_on:
       mongodb:
         condition: service_healthy
@@ -52,6 +54,13 @@ services:
       - --jwt-auth-secret-from-env=JWT_SECRET
       - --allow-anonymous=false
       - --reject-visitor=false
+      - --redirect-if-no-auth=/login
+      - --add-white-list-path=/login
+      - --add-white-list-path=/login/
+      - --add-white-list-path=/_next/
+      - --github-oauth-client-id-from-env=GITHUB_OAUTH_CLIENT_ID
+      - --github-oauth-app-secret-from-env=GITHUB_OAUTH_APP_SECRET
+      - --github-oauth-redir-url=https://${DOMAIN:-cloudping.example.com}/api/login/as/github/auth
       - --maxmind-city-mmdb=/mmdb/GeoLite2-City.mmdb
       - --maxmind-asn-mmdb=/mmdb/GeoLite2-ASN.mmdb
       - --upstream-ip2loc-api-endpoint=
@@ -109,43 +118,11 @@ services:
       - --ipinfo-lite-api-endpoint=
       - --dn42-ip2location-api-endpoint=
 
-  gateway:
-    image: cloudping-profile-1-root:local
-    pull_policy: never
-    restart: unless-stopped
-    depends_on:
-      - hub
-    environment:
-      JWT_SECRET: "${JWT_SECRET:-}"
-      GITHUB_OAUTH_CLIENT_ID: "${GITHUB_OAUTH_CLIENT_ID:-}"
-      GITHUB_OAUTH_APP_SECRET: "${GITHUB_OAUTH_APP_SECRET:-}"
-    command:
-      - /usr/local/bin/globalping
-      - web
-      - --listen-address=:8092
-      - --jwt-auth-secret-from-env=JWT_SECRET
-      - --redirect-if-no-auth=/login
-      - --reject-visitor=false
-      - --add-white-list-path=/login
-      - --add-white-list-path=/login/
-      - --add-white-list-path=/login/as/
-      - --add-white-list-path=/_next/
-      - --github-oauth-client-id-from-env=GITHUB_OAUTH_CLIENT_ID
-      - --github-oauth-app-secret-from-env=GITHUB_OAUTH_APP_SECRET
-      - --github-oauth-redir-url=https://${DOMAIN:-cloudping.example.com}/login/as/github/auth
-
   edge:
-    build:
-      context: ../../web
-      dockerfile: Dockerfile
-      target: prod-caddy
-      args: *next-build-args
-    image: cloudping-profile-1-web:local
-    pull_policy: never
+    image: caddy:2
     restart: unless-stopped
     depends_on:
       - hub
-      - gateway
     environment:
       DOMAIN: "${DOMAIN:-cloudping.example.com}"
     volumes:

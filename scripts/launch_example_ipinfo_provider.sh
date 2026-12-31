@@ -8,7 +8,7 @@ cd $script_dir/..
 HUB_SERVER_NAME=cloudping-hub.example.com
 
 go run ./cmd/globalping ipinfo register \
-  --ipregistry-api-endpoint=http://localhost:8084/proxy/ipregistry \
+  --ipregistry-api-endpoint=http://localhost:8084/api/proxy/ipregistry \
   --ipregistry-apikey-env=IPREGISTRY_API_KEY \
   --ipregistry-add-bearer-header=true \
   --ip2location-api-endpoint= \

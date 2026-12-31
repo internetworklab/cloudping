@@ -49,12 +49,9 @@ func deriveControlWebSocketURL(hubURL, override string) (string, error) {
 		}
 		return parsed.String(), nil
 	}
-	parsed, err := url.Parse(hubURL)
+	parsed, err := taskclient.ParseHubBaseURL(hubURL)
 	if err != nil {
 		return "", fmt.Errorf("derive control URL from hub URL: %w", err)
-	}
-	if parsed.Host == "" {
-		return "", fmt.Errorf("hub URL must be absolute to derive control")
 	}
 	switch parsed.Scheme {
 	case "http":
@@ -63,9 +60,6 @@ func deriveControlWebSocketURL(hubURL, override string) (string, error) {
 		parsed.Scheme = "wss"
 	default:
 		return "", fmt.Errorf("hub URL must use http or https to derive a WebSocket control URL")
-	}
-	if parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", fmt.Errorf("hub URL cannot contain query or fragment for control")
 	}
 	parsed.Path = strings.TrimSuffix(parsed.Path, "/") + "/ws"
 	return parsed.String(), nil

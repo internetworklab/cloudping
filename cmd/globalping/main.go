@@ -29,14 +29,13 @@ func embeddedBuildVersionText() []byte {
 }
 
 var CLI struct {
-	Agent  pkgcli.AgentCmd        `cmd:"agent"`
-	Hub    pkgcli.HubCmd          `cmd:"hub"`
-	IPInfo pkgcli.IPInfoCmd       `cmd:"ipinfo" name:"ipinfo" help:"Register or query software IPInfo providers"`
-	CLI    pkgcli.TaskCLICmd      `cmd:"cli" help:"Run familiar network tools backed by persistent CloudPing tasks"`
-	Bot    pkgbotcommand.BotCmd   `cmd:"bot" help:"Serve as a Telegram bot to respond user's requests"`
-	Jwt    pkgcli.JWTCommand      `cmd:"jwt" help:"Manage JWT tokens"`
-	Tui    pkgtuicommand.TUICmd   `cmd:"tui" help:"Text-based UI HTTP Handler"`
-	Web    pkgcli.WebAuthProxyCmd `cmd:"web" help:"Serve as an HTTP auth proxy that transparently pass the request to the upstream or redirect the user back to the login page"`
+	Agent  pkgcli.AgentCmd      `cmd:"agent"`
+	Hub    pkgcli.HubCmd        `cmd:"hub"`
+	IPInfo pkgcli.IPInfoCmd     `cmd:"ipinfo" name:"ipinfo" help:"Register or query software IPInfo providers"`
+	CLI    pkgcli.TaskCLICmd    `cmd:"cli" help:"Run familiar network tools backed by persistent CloudPing tasks"`
+	Bot    pkgbotcommand.BotCmd `cmd:"bot" help:"Serve as a Telegram bot to respond user's requests"`
+	Jwt    pkgcli.JWTCommand    `cmd:"jwt" help:"Manage JWT tokens"`
+	Tui    pkgtuicommand.TUICmd `cmd:"tui" help:"Text-based UI HTTP Handler"`
 }
 
 func main() {

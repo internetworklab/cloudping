@@ -12,6 +12,7 @@ import (
 	"github.com/internetworklab/cloudping/pkg/backhaul"
 	"github.com/internetworklab/cloudping/pkg/datachannel"
 	"github.com/internetworklab/cloudping/pkg/ipinfobackhaul"
+	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 )
 
 const (
@@ -38,9 +39,10 @@ type ControlServer struct {
 	JWTValidator      pkgauth.JWTValidator
 	TaskSignaling     TaskSignaling
 
-	sendersMu    sync.RWMutex
-	senders      map[string]ControlSender
-	taskSessions map[string]string
+	sendersMu           sync.RWMutex
+	senders             map[string]ControlSender
+	taskSessions        map[string]string
+	taskCandidateStarts map[string]func()
 }
 
 func (server *ControlServer) OpenConnection(key string, sender ControlSender) {
@@ -59,6 +61,7 @@ func (server *ControlServer) CloseConnection(key string) {
 	server.sendersMu.Lock()
 	delete(server.senders, key)
 	delete(server.taskSessions, key)
+	delete(server.taskCandidateStarts, key)
 	server.sendersMu.Unlock()
 	if server.Registry != nil {
 		server.Registry.CloseConnection(key)
@@ -78,7 +81,19 @@ func (server *ControlServer) Send(key string, payload *MessagePayload) error {
 	if sender == nil {
 		return fmt.Errorf("control connection is not available")
 	}
-	return sender(payload)
+	if err := sender(payload); err != nil {
+		return err
+	}
+	if payload.TaskAnswer != nil {
+		server.sendersMu.Lock()
+		start := server.taskCandidateStarts[key]
+		delete(server.taskCandidateStarts, key)
+		server.sendersMu.Unlock()
+		if start != nil {
+			start()
+		}
+	}
+	return nil
 }
 
 func (server *ControlServer) Handle(ctx context.Context, key string, raw []byte) (*MessagePayload, error) {
@@ -199,15 +214,27 @@ func (server *ControlServer) answerTaskOffer(ctx context.Context, key string, of
 	if server.TaskSignaling == nil {
 		return reject("task_rtc_unavailable")
 	}
-	if offer.Token == nil || *offer.Token == "" || server.JWTValidator == nil {
-		return reject("authentication_required")
-	}
-	claims, _, err := server.JWTValidator.ParseToken(ctx, *offer.Token)
-	if err != nil || claims.Subject == "" {
-		return reject("authentication_required")
+	subject, _ := ctx.Value(pkgutils.CtxKeySubjectId).(string)
+	if subject == "" {
+		if offer.Token == nil || *offer.Token == "" || server.JWTValidator == nil {
+			return reject("authentication_required")
+		}
+		claims, _, err := server.JWTValidator.ParseToken(ctx, *offer.Token)
+		if err != nil || claims.Subject == "" {
+			return reject("authentication_required")
+		}
+		subject = claims.Subject
+	} else if offer.Token != nil && *offer.Token != "" {
+		if server.JWTValidator == nil {
+			return reject("authentication_required")
+		}
+		claims, _, err := server.JWTValidator.ParseToken(ctx, *offer.Token)
+		if err != nil || claims.Subject != subject {
+			return reject("authentication_required")
+		}
 	}
 	server.Registry.CloseConnection(key)
-	session, answer, err := server.TaskSignaling.AnswerTaskOffer(ctx, claims.Subject, offer)
+	session, answer, err := server.TaskSignaling.AnswerTaskOffer(ctx, subject, offer)
 	if err != nil {
 		return reject("invalid_offer")
 	}
@@ -216,14 +243,19 @@ func (server *ControlServer) answerTaskOffer(ctx context.Context, key string, of
 		server.taskSessions = make(map[string]string)
 	}
 	server.taskSessions[key] = offer.SessionID
+	if server.taskCandidateStarts == nil {
+		server.taskCandidateStarts = make(map[string]func())
+	}
+	server.taskCandidateStarts[key] = func() {
+		go func() {
+			if err := datachannel.ForwardCandidates(ctx, session, func(signal datachannel.CandidateSignal) error {
+				return server.Send(key, &MessagePayload{TaskCandidate: &signal})
+			}); err != nil && ctx.Err() == nil {
+				server.TaskSignaling.CloseTaskSession(offer.SessionID)
+			}
+		}()
+	}
 	server.sendersMu.Unlock()
-	go func() {
-		if err := datachannel.ForwardCandidates(ctx, session, func(signal datachannel.CandidateSignal) error {
-			return server.Send(key, &MessagePayload{TaskCandidate: &signal})
-		}); err != nil && ctx.Err() == nil {
-			server.TaskSignaling.CloseTaskSession(offer.SessionID)
-		}
-	}()
 	return &MessagePayload{TaskAnswer: answer}, nil
 }
 

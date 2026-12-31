@@ -51,7 +51,9 @@ func (p *Problem) Error() string {
 	return fmt.Sprintf("hub returned HTTP %d: %s", p.Status, p.Detail)
 }
 
-func New(baseURL, token string, httpClient *http.Client) (*Client, error) {
+// ParseHubBaseURL accepts either a Hub root URL or its public /api base URL.
+// The returned URL always has exactly one trailing /api path segment.
+func ParseHubBaseURL(baseURL string) (*url.URL, error) {
 	parsed, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || parsed == nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return nil, fmt.Errorf("hub URL must be an absolute http(s) URL")
@@ -60,6 +62,17 @@ func New(baseURL, token string, httpClient *http.Client) (*Client, error) {
 		return nil, fmt.Errorf("hub URL cannot contain query, fragment or userinfo")
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	if !strings.HasSuffix(parsed.Path, "/api") {
+		parsed.Path += "/api"
+	}
+	return parsed, nil
+}
+
+func New(baseURL, token string, httpClient *http.Client) (*Client, error) {
+	parsed, err := ParseHubBaseURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
 	if httpClient == nil {
 		httpClient = &http.Client{}
 	}

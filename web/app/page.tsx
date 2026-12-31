@@ -1,117 +1,71 @@
 "use client";
 
-import { Box } from "@mui/material";
-import { Fragment, useCallback, useMemo, useState } from "react";
-import { PendingTask } from "@/apis/types";
-
-import { PingResultDisplay } from "@/components/pingdisplay";
-import { TracerouteResultDisplay } from "@/components/traceroutedisplay";
-import { DNSProbeDisplay } from "@/components/dnsprobedisplay";
-import { HTTPProbeDisplay } from "@/components/httpprobedisplay";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Alert, Box, Button, CircularProgress, Stack, Typography } from "@mui/material";
+import { createTask, listRecentTasks, mergeRestoredTasks } from "@/apis/task-client";
+import type { CreateTaskRequest } from "@/apis/task-request";
+import type { Task } from "@/apis/task-types";
+import type { PendingTask } from "@/apis/types";
+import { DBMRTEntriesLister, getMRTEntryServiceAPIPrefix } from "@/apis/mrtProviders";
+import { DBIPQueryLister, getIPQueryServiceAPIPrefix } from "@/apis/ip-query";
 import { HeaderBar } from "@/components/HeaderBar";
 import { TaskCreatorPanel } from "@/components/TaskCreatorPanel";
+import { TaskResultCard } from "@/components/TaskResultCard";
 import { RouteQueryResultDisplay } from "@/components/RouteQueryResultDisplay";
 import { IPQueryResultDisplay } from "@/components/IPQueryResultDisplay";
-import {
-  DBMRTEntriesLister,
-  getMRTEntryServiceAPIPrefix,
-  MockedMRTEntriesLister,
-} from "@/apis/mrtProviders";
-import { DBIPQueryLister, getIPQueryServiceAPIPrefix } from "@/apis/ip-query";
 
 export default function Home() {
-  const [onGoingTasks, setOnGoingTasks] = useState<PendingTask[]>([]);
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [utilityTasks, setUtilityTasks] = useState<PendingTask[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string>();
+  const [generation, setGeneration] = useState(0);
+  const mrtEntriesLister = useMemo(() => new DBMRTEntriesLister(getMRTEntryServiceAPIPrefix()), []);
+  const ipQueryLister = useMemo(() => new DBIPQueryLister(getIPQueryServiceAPIPrefix()), []);
 
-  const handleTaskDelete = useCallback((taskId: string) => {
-    setOnGoingTasks((prev) => prev.filter((t) => t.taskId !== taskId));
+  useEffect(() => {
+    const controller = new AbortController();
+    listRecentTasks(50, controller.signal).then((restored) => {
+      setTasks((current) => mergeRestoredTasks(restored, current));
+      setLoadError(undefined);
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : String(error));
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [generation]);
+
+  const handleCreate = useCallback(async (request: CreateTaskRequest, idempotencyKey: string) => {
+    const created = await createTask(request, idempotencyKey);
+    setTasks((current) => [created, ...current.filter((task) => task.task_id !== created.task_id)]);
   }, []);
-
-  const mrtEntriesLister = useMemo(
-    () => new DBMRTEntriesLister(getMRTEntryServiceAPIPrefix()),
-    [],
-  );
-
-  const ipQueryLister = useMemo(
-    () => new DBIPQueryLister(getIPQueryServiceAPIPrefix()),
-    [],
-  );
 
   return (
     <Box>
       <HeaderBar />
-      <Box
-        sx={{
-          position: "relative",
-          left: 0,
-          top: 0,
-          height: "100vh",
-          width: "100vw",
-          overflow: "auto",
-          ...(onGoingTasks.length === 0
-            ? {
-                display: "flex",
-                justifyContent: "center",
-                alignItems: "center",
-              }
-            : {}),
-        }}
-      >
-        <Box
-          sx={{
-            padding: 2,
-            display: "flex",
-            flexDirection: "column",
-            gap: 2,
-            position: "relative",
-            marginTop: 8,
-            minWidth: "68vw",
-          }}
-        >
-          <TaskCreatorPanel
-            onNewTaskConfirm={(task) => {
-              setOnGoingTasks((onGoingTasks) => [task, ...onGoingTasks]);
-            }}
-          />
-
-          {onGoingTasks.map((task) => (
-            <Fragment key={task.taskId}>
-              {task.type === "traceroute" ? (
-                <TracerouteResultDisplay
-                  task={task}
-                  onDeleted={() => handleTaskDelete(task.taskId)}
-                />
-              ) : task.type === "dns" ? (
-                <DNSProbeDisplay
-                  task={task}
-                  onDeleted={() => handleTaskDelete(task.taskId)}
-                />
-              ) : task.type === "http" ? (
-                <HTTPProbeDisplay
-                  task={task}
-                  onDeleted={() => handleTaskDelete(task.taskId)}
-                />
-              ) : task.type === "route" ? (
-                <RouteQueryResultDisplay
-                  task={task}
-                  onDeleted={() => handleTaskDelete(task.taskId)}
-                  mrtEntriesLister={mrtEntriesLister}
-                />
-              ) : task.type === "ip-query" ? (
-                <IPQueryResultDisplay
-                  task={task}
-                  onDeleted={() => handleTaskDelete(task.taskId)}
-                  ipQueryLister={ipQueryLister}
-                />
-              ) : (
-                <PingResultDisplay
-                  pendingTask={task}
-                  onDeleted={() => handleTaskDelete(task.taskId)}
-                />
-              )}
-            </Fragment>
-          ))}
-        </Box>
-        <Box sx={{ height: "100vh" }}></Box>
+      <Box component="main" sx={{ maxWidth: 1800, mx: "auto", px: { xs: 1, md: 3 }, pt: 12, pb: 6 }}>
+        <Stack spacing={2}>
+          <TaskCreatorPanel onCreateProbe={handleCreate}
+            onRunUtility={(task) => setUtilityTasks((current) => [task, ...current])} />
+          <Stack direction="row" alignItems="center" justifyContent="space-between">
+            <Typography variant="h6">Recent Ping & Traceroute Tasks</Typography>
+            <Button size="small" onClick={() => { setLoading(true); setGeneration((value) => value + 1); }}>Refresh</Button>
+          </Stack>
+          {loadError && <Alert severity="error" action={<Button color="inherit" onClick={() => setGeneration((value) => value + 1)}>Retry</Button>}>
+            Could not restore recent tasks: {loadError}
+          </Alert>}
+          {loading && <Box textAlign="center"><CircularProgress aria-label="Loading recent tasks" /></Box>}
+          {!loading && tasks.length === 0 && !loadError &&
+            <Typography color="text.secondary">No recent Ping or Traceroute Tasks for this account.</Typography>}
+          {tasks.map((task) => <TaskResultCard key={task.task_id} task={task}
+            onHide={() => setTasks((current) => current.filter((item) => item.task_id !== task.task_id))} />)}
+          {utilityTasks.map((task) => task.type === "route" ?
+            <RouteQueryResultDisplay key={task.taskId} task={task} mrtEntriesLister={mrtEntriesLister}
+              onDeleted={() => setUtilityTasks((current) => current.filter((item) => item.taskId !== task.taskId))} /> :
+            <IPQueryResultDisplay key={task.taskId} task={task} ipQueryLister={ipQueryLister}
+              onDeleted={() => setUtilityTasks((current) => current.filter((item) => item.taskId !== task.taskId))} />)}
+        </Stack>
       </Box>
     </Box>
   );

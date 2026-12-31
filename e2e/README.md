@@ -2,7 +2,7 @@
 
 真实 Linux NET_RAW agent＋旧 QUIC `/simpleping` 的独立部署验收（含环境、启动命令、地址类型、完整 CLI 输出和 Mongo 结果）见 `../docs/真实QUIC-Agent验收记录.md`，仅作历史协议部署证据；本文件以下主要描述可重复的现行自动化 E2E。
 
-本目录验证持久化 Task 的最小垂直切片，不启动 Web，不执行真实 ICMP/TCP 网络探测，也不依赖公网 STUN/TURN。被测服务端是 `taskapi.Hub` 的真实 HTTP 与 Pion WebRTC 路由；`globalping hub` 必须配置可用的 `CLOUDPING_MONGODB_URI` 才能启动并挂载该 handler。测试默认使用进程内 `task.MemoryStore`，无环境变量、Docker 或外部 MongoDB 即可完整运行；显式设置 `CLOUDPING_TEST_MONGODB_URI` 时，同一套用例切换为真实 `taskmongo.Store`。mock executor 和可编程 probe runner 直接调用与生产 hub 相同的 Store、backhaul 与 executor 接口，因此测试重点是事件提交、订阅协议、访问适配器和恢复语义，而不是实际网络测量。
+本目录验证持久化 Task 的最小垂直切片，不启动独立 Web 进程或浏览器，不执行真实 ICMP/TCP 网络探测，也不依赖公网 STUN/TURN。被测服务端是 `taskapi.Hub` 的真实 HTTP 与 Pion WebRTC 路由，测试公共入口统一挂载在 `/api`；`globalping hub` 必须配置可用的 `CLOUDPING_MONGODB_URI` 才能启动并挂载该 handler。测试默认使用进程内 `task.MemoryStore`，无环境变量、Docker 或外部 MongoDB 即可完整运行；显式设置 `CLOUDPING_TEST_MONGODB_URI` 时，同一套用例切换为真实 `taskmongo.Store`。mock executor 和可编程 probe runner 直接调用与生产 hub 相同的 Store、backhaul 与 executor 接口，因此测试重点是事件提交、订阅协议、访问适配器和恢复语义，而不是实际网络测量。
 
 除 Pion mock UA 外，`task_cli_test.go` 还运行真实 `globalping cli` 命令实现：默认/强制 WebRTC DataChannel 优先，NDJSON 使用同一 Task 和游标回退。CLI 作为主动 offerer，client-side ICE servers 为空；生产 hub 使用公网 UDPMux host candidate，本目录则只使用 loopback candidate。测试不会把文档地址上的 mock 结果描述为真实网络测量。
 
@@ -19,7 +19,7 @@ Pion mock UA ── QUIC/WSS Trickle ICE ──> taskapi.Hub ── task.Store
 - 默认后端是 `MemoryStore`，原 CLI E2E 不依赖 `CLOUDPING_TEST_MONGODB_URI`，也不会因未配置而跳过。
 - 真实 Mongo 测试由 `run-mongodb.sh` 临时下载固定版本的官方 `mongod`，校验 SHA-256 后仅解压可执行文件，不依赖 Docker 或 `mongosh`。
 - 临时 mongod 在独立 `mktemp` 目录中创建 dbpath 和日志，以 `127.0.0.1` 的随机空闲端口启动单节点 replica set；测试结束、失败或收到信号时都停止进程并删除临时目录。每个用例另使用独立随机数据库并在结束时删除，不接触生产数据库。
-- 早期 CLI/Task 用例以测试 subject 中间件提供稳定 owner；Hub MCP 全链路验收使用真实 JWT validator 和测试密钥签发的 token，明确覆盖无 token、错误 token、owner 隔离与公共 `/mcp` 访问链。
+- 早期 CLI/Task 用例以测试 subject 中间件提供稳定 owner；Hub MCP 全链路验收使用真实 JWT validator 和测试密钥签发的 token，明确覆盖无 token、错误 token、owner 隔离与公共 `/api/mcp` 访问链。
 
 ## 运行
 
@@ -42,7 +42,7 @@ Pion mock UA ── QUIC/WSS Trickle ICE ──> taskapi.Hub ── task.Store
 
 ### 任务型 CLI（WebRTC 优先）
 
-- `sources ls` 从 `/v1/sources` 输出稳定表格，不暴露原始 registry、endpoint 或 claims。
+- `sources ls` 从 `/api/v1/sources` 输出稳定表格，不暴露原始 registry、endpoint 或 claims。
 - Ping、Traceroute 分别强制通过 WebRTC 和 NDJSON 跑完整 HTTP＋Store 路径，检查人类可读统计和连续事件。
 - WebRTC 客户端主动 offer，ICEServers 为空，不请求 client-side ICE 配置；回环 hub/client 只使用各自 loopback candidate。QUIC 是默认信令，另有真实 TLS／WSS 订阅覆盖，WSS ALPN 为 HTTP/1.1。
 - `auto` 模式故意让 RTC QUIC dial 失败，随后从同一 Task 的最后连续 `stream_seq` 回退 NDJSON；事件不重复渲染，Store 中不新增第二个 Task。
@@ -51,10 +51,10 @@ Pion mock UA ── QUIC/WSS Trickle ICE ──> taskapi.Hub ── task.Store
 
 ### Hub MCP 2026-07-28 全链路验收
 
-- `mcp_acceptance_test.go` 的 `TestMCPFullAcceptance` 使用真实 JWT validator 和测试 token、官方 Go SDK、公共 `/mcp`、生产 `agentexec`、动态 IPInfo Service/registry/backhaul 与可编程 Probe Agent。覆盖无 token／错误 token 401、`server/discover` 与 `resultType=complete`、五个工具、Source/Task/IPInfo 资源、Ping/Traceroute 富化与持久化、owner 隔离和运行中显式取消。
-- 同一验收还经真实 `/v1`＋JWT 创建 513 个 probe 事件，验证 512＋剩余事件分页、resource 游标、事件身份和精确 watermark；Provider 的 RDNS 在 resolver 为空时也必须保留。
+- `mcp_acceptance_test.go` 的 `TestMCPFullAcceptance` 使用真实 JWT validator 和测试 token、官方 Go SDK、公共 `/api/mcp`、生产 `agentexec`、动态 IPInfo Service/registry/backhaul 与可编程 Probe Agent。覆盖无 token／错误 token 401、`server/discover` 与 `resultType=complete`、五个工具、Source/Task/IPInfo 资源、Ping/Traceroute 富化与持久化、owner 隔离和运行中显式取消。
+- 同一验收还经真实 `/api/v1`＋JWT 创建 513 个 probe 事件，验证 512＋剩余事件分页、resource 游标、事件身份和精确 watermark；Provider 的 RDNS 在 resolver 为空时也必须保留。
 - `mcp_test.go` 继续以真实 Pion backhaul 验证生产 Agent 的 MCP Ping 路径。
-- `mcp_process_acceptance_test.go` 的 `TestMCPHubProcessAcceptance` 在真实 Mongo 模式下构建并启动真实 `globalping hub` 子进程，验证公共 `/mcp` 的 discovery、Ping、Sources 和无／错 token 401；未设置 `CLOUDPING_TEST_MONGODB_URI` 时明确 skip，运行 `./e2e/run-mongodb.sh` 时实际执行，不启动独立 MCP 进程。
+- `mcp_process_acceptance_test.go` 的 `TestMCPHubProcessAcceptance` 在真实 Mongo 模式下构建并启动真实 `globalping hub` 子进程，验证公共 `/api/mcp` 的 discovery、Ping、Sources 和无／错 token 401；未设置 `CLOUDPING_TEST_MONGODB_URI` 时明确 skip，运行 `./e2e/run-mongodb.sh` 时实际执行，不启动独立 MCP 进程。
 
 ### Store 契约（内存与真实 MongoDB 共用）
 
@@ -111,7 +111,7 @@ export JWT_SECRET='replace-with-a-local-test-secret'
 ```bash
 export JWT_SECRET='replace-with-a-local-test-secret'
 export CLOUDPING_JWT_TOKEN="$(./bin/globalping jwt sign --subject=local-cli --jwt-valid-ttl=15m)"
-export CLOUDPING_HUB_URL='http://127.0.0.1:8082'
+export CLOUDPING_HUB_URL='http://127.0.0.1:8082/api'
 ./bin/globalping cli sources ls
 ./bin/globalping cli ping --source=mock-source --transport=ndjson -c 4 192.0.2.1
 ./bin/globalping cli traceroute --source=mock-source --transport=ndjson --max-hops=5 192.0.2.1
@@ -125,7 +125,6 @@ export CLOUDPING_HUB_URL='http://127.0.0.1:8082'
 ## 明确未覆盖
 
 - 真实公网 NAT、双栈 UDPMux hostPort、raw socket 权限和新版 WebRTC backhaul 部署验收；当前协议测试使用真实 Pion DataChannel＋可编程 runner。`pkg/cli` 另有动态 agent 闭环，验证无 `--source` 注册、owner 隔离、Task 持久化和退出注销。完整 controller lease/failover、desired-state 与 tombstone API 仍未实现。
-- 浏览器、公网 NAT、ICE-TCP、多 hub change-stream resume token 恢复。
-- 前端 snapshot/live 双 map；其比较函数已有 Go 单元测试，但尚未接入 Web。
+- 真实浏览器交互、公网 NAT、ICE-TCP、多 hub change-stream resume token 恢复不由本目录覆盖。Hub 嵌入静态资源和公共 `/api` 的进程级 smoke test 另见 `scripts/integration/run_web_integration_test.sh`；Web 的 Ping/Traceroute Source、主线程 RTC、Dedicated Worker WT/WS 信令、游标恢复和取消不以本目录的 mock UA 用例代替 Chrome 验收。
 - 生产级背压暂停/恢复、多订阅压力、hub 重启与 MongoDB 故障注入。
 - exactly-once：协议明确是 at-least-once delivery + 客户端按 event_id/stream_seq 幂等。

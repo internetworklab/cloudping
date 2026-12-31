@@ -4,7 +4,7 @@
 #
 # Builds the binary (unless SKIP_BUILD=1), starts MongoDB, generates throwaway
 # server TLS material, and spins up a hub + one demo agent + one software IPInfo
-# provider. Tests use the persistent /v1 API and task CLI. Agent probes travel
+# provider. Tests use the public persistent /api/v1 API and task CLI. Agent probes travel
 # through a WebRTC DataChannel negotiated over outbound QUIC control signaling.
 #
 # No .env mutation is performed: an ephemeral JWT_SECRET is generated per run,
@@ -38,7 +38,8 @@ BIN="$PROJECT_ROOT/bin/globalping"
 HUB_PUBLIC_PORT="${HUB_PUBLIC_PORT:-8084}"
 HUB_QUIC_PORT="${HUB_QUIC_PORT:-18449}"
 NODE_NAME="${NODE_NAME:-demo-agent-1}"
-HUB_API="http://127.0.0.1:${HUB_PUBLIC_PORT}"
+HUB_URL="http://127.0.0.1:${HUB_PUBLIC_PORT}"
+HUB_API="${HUB_URL}/api"
 
 WORKDIR="$(mktemp -d /tmp/cloudping-itest.XXXXXX)"
 HUB_LOG="$WORKDIR/hub.log"
@@ -69,10 +70,11 @@ cleanup() {
 trap cleanup EXIT
 
 # ---------------------------------------------------------------- preflight
-for tool in curl jq openssl docker; do
+for tool in curl jq openssl docker python3; do
   command -v "$tool" >/dev/null || { echo "missing dependency: $tool" >&2; exit 2; }
 done
 
+./buildversion.sh
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
   log "building bin/globalping ..."
   go build -o "$BIN" ./cmd/globalping
@@ -174,7 +176,7 @@ for i in $(seq 1 40); do
   [ "$i" = "40" ] && { echo "agent failed to register; logs:" >&2; tail -20 "$AGENT_LOG" >&2; exit 2; }
 done
 log "agent registered with hub"
-pass "GET /v1/sources shows $NODE_NAME with ping capability"
+pass "GET /api/v1/sources shows $NODE_NAME with ping capability"
 
 PROVIDER_READY=0
 for i in $(seq 1 40); do
@@ -212,22 +214,22 @@ run_cli() {
 log "running current API tests against $HUB_API ..."
 
 if curl -sf -H "$AUTH" "$HUB_API/version" | jq -e '.HEAD | length > 0' >/dev/null; then
-  pass "GET /version"
+  pass "GET /api/version"
 else
-  fail "GET /version"
+  fail "GET /api/version"
 fi
 
 legacy_removed=1
-for path in ping conns; do
-  status="$(curl -sS -o /dev/null -w '%{http_code}' -H "$AUTH" "$HUB_API/$path")"
+for path in ping conns v1/sources mcp; do
+  status="$(curl -sS -o /dev/null -w '%{http_code}' -H "$AUTH" "$HUB_URL/$path")"
   if [ "$status" != "404" ]; then
     legacy_removed=0
   fi
 done
 if [ "$legacy_removed" = "1" ]; then
-  pass "legacy /ping and /conns are absent"
+  pass "legacy and bare API paths are absent"
 else
-  fail "legacy /ping and /conns still have registered routes"
+  fail "legacy or bare API paths still have registered routes"
 fi
 
 if [ "$RAW_OK" = "1" ]; then
@@ -238,12 +240,11 @@ if [ "$RAW_OK" = "1" ]; then
 
   if [ "${DISABLE_V6:-0}" != "1" ]; then
     out="$WORKDIR/icmp6.txt"
-    if CLOUDPING_JWT_TOKEN="$TOKEN" "$BIN" cli --hub-url="$HUB_API" \
-        ping --source="$NODE_NAME" --transport=ndjson -c 2 -6 --interval=100ms --timeout=1500ms ::1 >"$out" 2>&1 \
-        && grep -Fq "2 packets transmitted, 2 received" "$out"; then
-      pass "icmp6-ping-::1"
+    if ! python3 -c 'import socket; s = socket.socket(socket.AF_INET6); s.bind(("::1", 0)); s.close()' >/dev/null 2>&1; then
+      skip "icmp6-ping-::1" "host has no IPv6 loopback"
     else
-      skip "icmp6-ping-::1" "no IPv6 loopback or v6 unavailable on this host"
+      run_cli "icmp6-ping-::1" "2 packets transmitted, 2 received" \
+        ping --source="$NODE_NAME" --transport=ndjson -c 2 -6 --interval=100ms --timeout=1500ms ::1
     fi
   fi
 else

@@ -9,7 +9,7 @@ export function useBasicProfile() {
   return useQuery<BasicProfile | null>({
     queryKey: ["basic-profile"],
     queryFn: async () => {
-      const res = await fetch("/login/profile");
+      const res = await fetch("/api/login/profile");
       if (res.status === 401) {
         throw new Error("Unauthenticated, retry after login");
       }

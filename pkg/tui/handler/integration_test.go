@@ -23,10 +23,10 @@ func newRealTaskAPIHandler(t *testing.T) (*CLIHandler, func()) {
 		Sources:  source.StaticProvider{{SourceID: "mock-source", NodeName: "mock-source", Capabilities: []string{"ping", "traceroute"}}},
 		Executor: &taskmock.Executor{Store: store}, HeartbeatInterval: time.Hour,
 	})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.StripPrefix("/api", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), pkgutils.CtxKeySubjectId, "integration"))
 		hub.ServeHTTP(w, r)
-	}))
+	})))
 	handler := &CLIHandler{
 		Runner:              &pkgcli.TaskBatchRunner{Root: pkgcli.TaskCLICmd{HubURL: server.URL}},
 		GlobalSharedContext: &pkgutils.GlobalSharedContext{}, TerminalWidth: 100, TerminalHeight: 100,

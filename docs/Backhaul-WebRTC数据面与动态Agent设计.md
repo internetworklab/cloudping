@@ -14,9 +14,9 @@
 
 agent／CLI 位于 NAT 后是默认场景。任何实现都不得要求 agent 暴露公共 HTTP／HTTPS 探测端点，也不得在控制面 QUIC 连接上反向启动 HTTP 服务。WebRTC 的候选收集与连通性检查由 ICE 完成；Hub 通过固定公网 UDPMux host candidate 接收检查并学习客户端 prflx 地址，客户端不需要 STUN／TURN 配置。
 
-本次不要求 hub 与 agent 向后兼容，二者必须成对升级。CLI 的 Task 事件订阅是另一条通道：默认经 JWT-over-QUIC，显式选择时经公共 WSS `/ws` 协商 SDP 与 Trickle ICE candidate，再由 `cloudping.task-events.v1` DataChannel 承载业务事件，不与 backhaul 共用 DataChannel label、消息或生命周期。Web 主动探测尚未接入这条 Task 通道。
+本次不要求 hub 与 agent 向后兼容，二者必须成对升级。CLI 的 Task 事件订阅是另一条通道：默认经 JWT-over-QUIC，显式选择时经公共 WSS `/api/ws` 协商 SDP 与 Trickle ICE candidate，再由 `cloudping.task-events.v1` DataChannel 承载业务事件，不与 backhaul 共用 DataChannel label、消息或生命周期。Web 当前使用 `/api/v1` NDJSON，不接入浏览器 Task WebRTC 通道。
 
-首版保留现有 `pinger.PingEvent` 作为探测业务 payload，但改为“一条 DataChannel message 携带一个完整 JSON value”。NDJSON 换行分帧不再是 hub-agent 数据面协议。当前 `/v1` Task 的 HTTP NDJSON 只用于客户端事件订阅；旧公网 `/ping` 已删除，hub 内部只能通过新 backhaul 获取 Agent 结果。
+首版保留现有 `pinger.PingEvent` 作为探测业务 payload，但改为“一条 DataChannel message 携带一个完整 JSON value”。NDJSON 换行分帧不再是 hub-agent 数据面协议。当前 `/api/v1` Task 的 HTTP NDJSON 只用于客户端事件订阅；旧公网 `/ping` 已删除，hub 内部只能通过新 backhaul 获取 Agent 结果。
 
 ## 2. 模块职责
 
@@ -190,7 +190,7 @@ CLI 不在缺省 source 时自动选择“唯一现有 agent”，也不在本�
 
 ### 8.2 配置与生命周期
 
-默认从 `--hub-url` 的主机名派生 QUIC `18448`，减少控制握手 RTT；可用 `--backhaul-quic-address` 覆盖。使用 `--signaling-transport=wss` 显式选择 WSS。非空 `--backhaul-url` 必须已是绝对 `ws://` 或 `wss://` URL 并原样使用；未覆盖时才从 `--hub-url` 按 `http→ws`、`https→wss` 转换并追加 `/ws`。TLS 统一使用系统 CA store，`--insecure` 仅用于本地测试。JWT 默认复用 `--token-from-env`，不打印或写入 Task。
+默认从 `--hub-url` 的主机名派生 QUIC `18448`，减少控制握手 RTT；可用 `--backhaul-quic-address` 覆盖。使用 `--signaling-transport=wss` 显式选择 WSS。非空 `--backhaul-url` 必须已是绝对 `ws://` 或 `wss://` URL 并原样使用；未覆盖时才从 `--hub-url` 按 `http→ws`、`https→wss` 转换并追加实际公共 `/api/ws`。TLS 统一使用系统 CA store，`--insecure` 仅用于本地测试。JWT 默认复用 `--token-from-env`，不打印或写入 Task。
 
 临时 agent 的生命周期覆盖 Task 创建和订阅观看。CLI 正常完成或收到信号后关闭控制连接和 PeerConnection，hub 随即注销 source。它是有意短生命的 vantage point，不承诺 CLI 退出后仍继续执行。
 
@@ -198,7 +198,7 @@ CLI 不在缺省 source 时自动选择“唯一现有 agent”，也不在本�
 
 动态注册带 `ephemeral=true`。hub 仅允许具有稳定 subject 的 JWT 创建这种注册，并保存 `(owner_subject, connection)`：
 
-- `/v1/sources` 只向同一 subject 显示该临时 source；旧 `/conns` 已删除；
+- `/api/v1/sources` 只向同一 subject 显示该临时 source；旧 `/conns` 已删除；
 - Task executor 只能把相同 owner 的 Task 调度到它；
 - 控制连接关闭即删除注册，不保留可枚举档案。
 
@@ -210,11 +210,11 @@ hub/agent 成对升级，因此不保留旧 `/simpleping`、HTTP endpoint fallba
 
 当前保留的外部行为：
 
-- CLI 的 TaskEvent 仍可从 MongoDB replay，并通过 Task NDJSON 或 Task WebRTC 订阅；浏览器主动探测仍待接入同一模型；
+- CLI 的 TaskEvent 仍可从 MongoDB replay，并通过 Task NDJSON 或 Task WebRTC 订阅；Web 的 Source、Ping/Traceroute 已接入同一 Task 模型，当前使用 NDJSON 重放与连续游标恢复；
 - 控制面注册、能力和 echo 的基本语义；
 - QUIC JWT 与 mTLS 两种认证边界。
 
-旧公网 `/ping`、公共 `/api/ping` 和 `/conns` 已删除，不再保持其请求参数、NDJSON 响应或注册表 DTO 兼容。TUI/Email 与 Bot 已迁移到 `/v1` Task 路径，Hub 内 MCP 也复用同一 Task service；仅 Web 主动探测仍待迁移，不得以恢复旧路由作为过渡。
+旧公网 `/ping`、公共 `/api/ping` 和 `/conns` 已删除，不再保持其请求参数、NDJSON 响应或注册表 DTO 兼容。TUI/Email、Bot 与 Web Ping/Traceroute 已迁移到 `/api/v1` Task 路径，Hub 内 MCP 也复用同一 Task service；不得以恢复旧路由作为 TCP/DNS/HTTP 的过渡。
 
 这次不实现 Task lease/failover、跨 hub backhaul 迁移、DataChannel exactly-once 或 ICE restart。Trickle ICE 是唯一协商方式，不保留 non-trickle 分支。request ID 只关联一次调用，不被冒充为持久化 `agent_event_id`。
 

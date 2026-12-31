@@ -70,7 +70,7 @@ func TestHTTPTaskCreateIdempotencyOwnerAndRecovery(t *testing.T) {
 		t.Fatalf("anonymous persistent create = %d", response.StatusCode)
 	}
 	first, created := doCreateHTTP(t, server, "owner", "same-key", createHTTPRequestBody())
-	if first.StatusCode != http.StatusCreated || created.TaskID == "" || created.Plan.Targets[0].Input != "example.com" || first.Header.Get("Location") == "" || first.Header.Get("ETag") == "" {
+	if first.StatusCode != http.StatusCreated || created.TaskID == "" || created.Plan.Targets[0].Input != "example.com" || first.Header.Get("Location") != "/api/v1/tasks/"+created.TaskID || first.Header.Get("ETag") == "" {
 		t.Fatalf("create response status=%d task=%+v headers=%v", first.StatusCode, created, first.Header)
 	}
 	second, duplicate := doCreateHTTP(t, server, "owner", "same-key", createHTTPRequestBody())

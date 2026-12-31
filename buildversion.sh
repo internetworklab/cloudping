@@ -10,6 +10,6 @@ cd $script_dir
 git rev-parse HEAD | xargs echo HEAD: >.version.txt
 git --no-pager tag --points-at HEAD | xargs echo tags: >>.version.txt
 git rev-parse --abbrev-ref HEAD | xargs echo branch: >> .version.txt
-date --iso-8601=seconds --utc | xargs echo buildDate: >> .version.txt
+date -u '+%Y-%m-%dT%H:%M:%SZ' | xargs echo buildDate: >> .version.txt
 
-cat .version.txt | tee cmd/globalping/.version.txt
+tee cmd/globalping/.version.txt web/.version.txt < .version.txt

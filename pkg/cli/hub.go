@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -34,12 +33,15 @@ import (
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 	"github.com/pion/webrtc/v4"
 	quicGo "github.com/quic-go/quic-go"
+	"github.com/quic-go/webtransport-go"
 )
 
 var upgrader = websocket.Upgrader{}
 
 type HubCmd struct {
 	PublicHTTPListenAddress  string `name:"public-http-listen-address" help:"The address to listen on for public operations"`
+	PublicHTTPSListenAddress string `name:"public-https-listen-address" help:"The host:port to listen on for public HTTPS; empty disables HTTPS"`
+	PublicHTTP3ListenAddress string `name:"public-http3-listen-address" help:"The host:port to listen on for public HTTP/3 over UDP; empty disables HTTP/3"`
 	WebSocketListenAddress   string `name:"mtls-websocket-listen-address" help:"The address to listen on for private operations"`
 	QUICMTLSListenAddress    string `name:"mtls-quic-listen-address" help:"The address to listen on for QUIC"`
 	QUICJWTAuthListenAddress string `name:"jwt-quic-listen-address" help:"Address to listen on for JWT-authenticated QUIC signaling" default:":18448"`
@@ -63,6 +65,35 @@ type HubCmd struct {
 	SessionTTL            time.Duration `name:"session-ttl" help:"The time-to-live for issued sessions" default:"1h"`
 	AllowAnonymous        bool          `name:"allow-anonymous" help:"Set this to true to allow anonymous visitor (i.e. those who can not present a valid token in their request)" default:"true"`
 	RejectVisitor         bool          `name:"reject-visitor" help:"Reject requests from visitors (subjects with the 'visitor:' prefix)" default:"false"`
+
+	RedirectIfNoAuth string   `name:"redirect-if-no-auth" help:"The URL to redirect Web users to when no valid authentication is found" default:"/login"`
+	WhiteListPaths   []string `name:"add-white-list-path" help:"Additional Web paths and subpaths that do not require authentication; never bypasses API authentication"`
+
+	VisitorSessionValidity      time.Duration `name:"validity-of-visitor-session" help:"Validity of visitor session" default:"168h"`
+	VisitorSessionTicketGenIntv time.Duration `name:"visitor-jwt-ticket-gen-intv" help:"Interval at which visitor login tickets are generated" default:"1s"`
+	LoginSessionValidity        time.Duration `name:"named-session-validity" help:"Validity of named SSO login sessions" default:"168h"`
+	NonceValidity               time.Duration `name:"nonce-validity" help:"Validity of temporary signed nonces" default:"5m"`
+
+	GithubOAuthClientIdFromEnv  string `name:"github-oauth-client-id-from-env" help:"Name of the environment variable that contains the Github OAuth client ID" default:"GITHUB_OAUTH_CLIENT_ID"`
+	GithubOAuthAppSecretFromEnv string `name:"github-oauth-app-secret-from-env" help:"Name of the environment variable that contains the Github OAuth app secret" default:"GITHUB_OAUTH_APP_SECRET"`
+	GithubOAuthRedirURL         string `name:"github-oauth-redir-url" help:"The GitHub OAuth redirect URL"`
+
+	GoogleOAuthClientIdFromEnv     string `name:"google-oauth-client-id-from-env" help:"Name of the environment variable that contains the Google OAuth client ID" default:"GOOGLE_OAUTH_CLIENT_ID"`
+	GoogleOAuthClientSecretFromEnv string `name:"google-oauth-client-secret-from-env" help:"Name of the environment variable that contains the Google OAuth client secret" default:"GOOGLE_OAUTH_CLIENT_SECRET"`
+	GoogleOAuthRedirURL            string `name:"google-oauth-redir-url" help:"The Google OAuth redirect URL"`
+
+	IEdonOAuthClientIdFromEnv     string `name:"iedon-oauth-client-id-from-env" help:"Name of the environment variable that contains the iEdon OAuth client ID" default:"IEDON_OAUTH_CLIENT_ID"`
+	IEdonOAuthClientSecretFromEnv string `name:"iedon-oauth-client-secret-from-env" help:"Name of the environment variable that contains the iEdon OAuth client secret" default:"IEDON_OAUTH_CLIENT_SECRET"`
+	IEdonOAuthRedirURL            string `name:"iedon-oauth-redir-url" help:"The iEdon OAuth redirect URL"`
+
+	KioubitOAuthClientIdFromEnv     string `name:"kioubit-oauth-client-id-from-env" help:"Name of the environment variable that contains the Kioubit OAuth client ID" default:"KIOUBIT_OAUTH_CLIENT_ID"`
+	KioubitOAuthClientSecretFromEnv string `name:"kioubit-oauth-client-secret-from-env" help:"Name of the environment variable that contains the Kioubit OAuth client secret" default:"KIOUBIT_OAUTH_CLIENT_SECRET"`
+	KioubitOAuthRedirURL            string `name:"kioubit-oauth-redir-url" help:"The Kioubit OAuth redirect URL"`
+
+	EntraIDTenantIdFromEnv     string `name:"entra-id-tenant-id-from-env" help:"Name of the environment variable that contains the Microsoft Entra ID tenant ID" default:"ENTRA_ID_TENANT_ID"`
+	EntraIDClientIdFromEnv     string `name:"entra-id-client-id-from-env" help:"Name of the environment variable that contains the Microsoft Entra ID client ID" default:"ENTRA_ID_CLIENT_ID"`
+	EntraIDClientSecretFromEnv string `name:"entra-id-client-secret-from-env" help:"Name of the environment variable that contains the Microsoft Entra ID client secret" default:"ENTRA_ID_CLIENT_SECRET"`
+	EntraIDRedirURL            string `name:"entra-id-redir-url" help:"The Microsoft Entra ID OAuth redirect URL"`
 
 	UpstreamIP2LocationAPIEndpoint string `name:"upstream-ip2loc-api-endpoint" help:"The upstream IP2Location API endpoint" default:"https://api.ip2location.io/v2/"`
 	UpstreamIP2LocationAPIKeyEnv   string `name:"upstream-ip2loc-apikey-env" help:"Name of the environment variable that contains the IP2Location API key" default:"IP2LOCATION_API_KEY"`
@@ -111,7 +142,6 @@ func (hubCmd *HubCmd) tryRegisterMRTProxyService(muxerPublic *http.ServeMux) err
 		)
 
 		if err != nil {
-			log.Panicf("failed to create MRT query proxy handler: %v", err)
 			return err
 		}
 
@@ -194,6 +224,10 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+	serveErrors := make(chan error, 8)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	hubSettings := webrtc.SettingEngine{}
 	if err := hubSettings.SetAnsweringDTLSRole(webrtc.DTLSRoleServer); err != nil {
@@ -213,6 +247,7 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	}
 
 	sm := pkgsafemap.NewSafeMap()
+	defer sm.Close()
 	cr := pkgnodereg.NewConnRegistry(sm)
 	ipInfoRegistry := ipinfobackhaul.NewRegistry()
 	ipInfoBackhaul := ipinfobackhaul.NewHub(ipinfobackhaul.Config{SettingEngine: hubSettings})
@@ -245,22 +280,32 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		InsecureSkipVerify: false,
 		NextProtos:         []string{"h3"},
 	}
-	if hubCmd.ServerCert != "" && hubCmd.ServerCertKey != "" {
-		cert, err := tls.LoadX509KeyPair(hubCmd.ServerCert, hubCmd.ServerCertKey)
+	if (hubCmd.ServerCert == "") != (hubCmd.ServerCertKey == "") {
+		return fmt.Errorf("TLS requires both --server-cert and --server-cert-key")
+	}
+	if hubCmd.ServerCert != "" {
+		reloader, err := newCertificateReloader(hubCmd.ServerCert, hubCmd.ServerCertKey)
 		if err != nil {
-			log.Fatalf("Failed to load server certificate: %v", err)
+			return fmt.Errorf("load server certificate: %w", err)
 		}
-		if privateServerSideTLSCfg.Certificates == nil {
-			privateServerSideTLSCfg.Certificates = make([]tls.Certificate, 0)
-		}
-		privateServerSideTLSCfg.Certificates = append(privateServerSideTLSCfg.Certificates, cert)
-		log.Printf("Loaded server certificate: %s and key: %s", hubCmd.ServerCert, hubCmd.ServerCertKey)
+		privateServerSideTLSCfg.GetCertificate = reloader.getCertificate
+		reloaderDone := make(chan struct{})
+		go func() {
+			defer close(reloaderDone)
+			reloader.run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-reloaderDone
+		}()
+		log.Printf("Loaded server certificate with hot reload: %s and key: %s", hubCmd.ServerCert, hubCmd.ServerCertKey)
 	}
 	if listenAddress := hubCmd.QUICMTLSListenAddress; listenAddress != "" {
 		quicListener, err := quicGo.ListenAddr(listenAddress, privateServerSideTLSCfg, nil)
 		if err != nil {
-			log.Fatalf("Failed to listen on UDP address %s: %v", listenAddress, err)
+			return fmt.Errorf("listen on mTLS QUIC address %s: %w", listenAddress, err)
 		}
+		defer quicListener.Close()
 		quicHandler := pkghandler.QUICHandler{Control: controlMTLS, Timeout: wsTimeout, Listener: quicListener}
 		go quicHandler.Serve()
 		log.Printf("Listening and serving on %s for mtls-authenticated QUIC operations", listenAddress)
@@ -376,12 +421,8 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		return fmt.Errorf("create Hub MCP service: %w", err)
 	}
 	muxerPublic.Handle("/mcp", mcpHandler)
-	log.Printf("Registered Hub MCP service at /mcp using protocol %s", mcpserver.ProtocolVersion)
+	log.Printf("Registered Hub MCP service at /api/mcp using protocol %s", mcpserver.ProtocolVersion)
 	log.Printf("Registered persistent Task, NDJSON and WebRTC APIs using database %s with %s executor", hubCmd.MongoDBDatabase, executorName)
-
-	ctx := context.Background()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	ipQueryDirectoryHandler := &pkgproxy.IPQueryDirectoryHandler{
 		IPInfoProvidersRegistry: ipInfoRegistry,
@@ -404,8 +445,7 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	if hubCmd.SubjectBlacklistTxtPath != "" {
 		txtblProvider, err := pkgauth.NewTextBasedBlackListProvider(hubCmd.SubjectBlacklistTxtPath)
 		if err != nil {
-			log.Panicf("failed to load blacklist file: %v", err)
-			return err
+			return fmt.Errorf("load blacklist file: %w", err)
 		}
 		blProvider = txtblProvider
 	} else {
@@ -418,56 +458,52 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	}
 	publicWS := pkghandler.NewWebsocketHandler(&upgrader, controlJWT, wsTimeout)
 	muxerPublic.Handle(hubCmd.WebSocketPath, pkghandler.WithJWTAuth(publicWS, jwtValidator, nil))
+	publicWTServer := &webtransport.Server{}
+	publicWT := &pkghandler.WebTransportHandler{Server: publicWTServer, Control: controlJWT, Timeout: wsTimeout}
+	// WebTransport does not automatically carry browser cookies. Authenticate a
+	// valid cookie when present; otherwise establish the session and require the
+	// short-lived ticket inside task_offer before any Task is answered.
+	muxerPublic.Handle("/wt", pkghandler.WithJWTAuth(publicWT, jwtValidator, publicWT))
 
-	// the middlewares would be triggered in the reverse order of how they were chained,
-	publicHandler = pkghandler.WithLog(publicHandler)
-	var authRejectHandler http.Handler = nil
-	if hubCmd.AllowAnonymous {
-		authRejectHandler = publicHandler
+	publicHandler, err = hubCmd.newHubPublicHandler(ctx, sharedCtx, publicHandler, jwtValidator, keyProvider)
+	if err != nil {
+		return fmt.Errorf("assemble Hub public Web and API handler: %w", err)
 	}
-	publicHandler = pkghandler.WithJWTAuth(publicHandler, jwtValidator, authRejectHandler)
-	publicHandler = pkghandler.WithSlidingWindowRatelimit(publicHandler, hubCmd.PublicSlidingWindowRateLimitWindowLength, hubCmd.PublicSlidingWindowRateLimitNumRequests, pkgutils.GetRemoteAddr)
 
 	if listenAddress := hubCmd.WebSocketListenAddress; listenAddress != "" {
 		privateListener, err := tls.Listen("tcp", listenAddress, privateServerSideTLSCfg)
 		if err != nil {
-			log.Fatalf("Failed to listen on address %s: %v", listenAddress, err)
+			return fmt.Errorf("listen on private mTLS WebSocket address %s: %w", listenAddress, err)
 		}
 
+		privateServer := &http.Server{Handler: muxerPrivate}
+		defer privateServer.Close()
 		go func() {
 			log.Printf("Listening and serving on %s for private operations from mtls-authenticated websocket", listenAddress)
-			privateServer := http.Server{
-				Handler: muxerPrivate,
-			}
-			err = privateServer.Serve(privateListener)
-			if err != nil {
-				if err != http.ErrServerClosed {
-					log.Fatalf("Failed to serve: %v", err)
-				}
+			if err := privateServer.Serve(privateListener); err != nil && err != http.ErrServerClosed {
+				serveErrors <- fmt.Errorf("serve private mTLS WebSocket: %w", err)
 			}
 		}()
-
 	}
 
-	if listenAddress := hubCmd.PublicHTTPListenAddress; listenAddress != "" {
-		publicListener, err := net.Listen("tcp", listenAddress)
+	var publicTLS *tls.Config
+	if hubCmd.PublicHTTPSListenAddress != "" || hubCmd.PublicHTTP3ListenAddress != "" {
+		publicTLS, err = publicTLSConfig(privateServerSideTLSCfg)
 		if err != nil {
-			log.Fatalf("Failed to listen on address %s: %v", listenAddress, err)
+			return err
 		}
-		go func() {
-			log.Printf("Listening and serving on %s for public operations", listenAddress)
-			publicServer := http.Server{
-				Handler: publicHandler,
-			}
-			err = publicServer.Serve(publicListener)
-			if err != nil {
-				if err != http.ErrServerClosed {
-					log.Fatalf("Failed to serve: %v", err)
-				}
-			}
-		}()
-
 	}
+	publicServers, err := startPublicServers(hubCmd.PublicHTTPListenAddress, hubCmd.PublicHTTPSListenAddress, hubCmd.PublicHTTP3ListenAddress, publicHandler, publicTLS, serveErrors, publicWTServer)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelClose()
+		if err := publicServers.Close(closeCtx); err != nil {
+			log.Printf("Public server shutdown failed: %v", err)
+		}
+	}()
 
 	if listenAddress := hubCmd.QUICJWTAuthListenAddress; listenAddress != "" {
 		tlsConfig := privateServerSideTLSCfg.Clone()
@@ -475,17 +511,20 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 
 		quicListener, err := quicGo.ListenAddr(listenAddress, tlsConfig, nil)
 		if err != nil {
-			log.Fatalf("Failed to listen on UDP address %s: %v", listenAddress, err)
+			return fmt.Errorf("listen on JWT QUIC address %s: %w", listenAddress, err)
 		}
+		defer quicListener.Close()
 
 		quicHandler := pkghandler.QUICHandler{Control: controlJWT, Timeout: wsTimeout, Listener: quicListener}
 		go quicHandler.Serve()
 		log.Printf("Listening and serving on UDP address %s for JWT-authenticated handlers", quicListener.Addr())
 	}
 
-	sig := <-sigs
-	log.Printf("Received %s, shutting down ...", sig.String())
-	sm.Close()
-
-	return nil
+	select {
+	case sig := <-sigs:
+		log.Printf("Received %s, shutting down ...", sig.String())
+		return nil
+	case err := <-serveErrors:
+		return err
+	}
 }

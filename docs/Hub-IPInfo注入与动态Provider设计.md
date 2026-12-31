@@ -219,7 +219,7 @@ score = SHA-256(provider_name + "\x00" + canonical_ip + "\x00" + instance_identi
 - 它是确定性散列分流，不承诺每个小区间严格 50／50；
 - 选中后失败 **不换下一实例、不重试**，否则会把一次独立查询放大成多次上游调用。
 
-`GetRegisteredAdapterNames` 返回排序后的逻辑组名，供 `/ip-query/providers` 和手动调试使用。
+`GetRegisteredAdapterNames` 返回排序后的逻辑组名，供 `/api/ip-query/providers` 和手动调试使用。
 
 ## 8. Hub enrichment
 
@@ -276,7 +276,7 @@ Hub 配置：
 ```shell
 globalping ipinfo register \
   --hub-url=https://ping2.sh \
-  --server-address=wss://ping2.sh/ws \
+  --server-address=wss://ping2.sh/api/ws \
   --provider-name=auto \
   --node-name=ipinfo-vie1-a \
   --maxmind-city-mmdb=/mmdb/GeoLite2-City.mmdb \
@@ -294,9 +294,9 @@ globalping ipinfo query \
   1.1.1.1 8.8.8.8
 ```
 
-命令经现有认证习惯调用 Hub `/ip-query/query`，输出每个 `(provider, ip)` 的结构化结果或错误。它用于调试注册、分流和上游数据，不绕过 Hub，也不创建临时 Agent。
+命令经现有认证习惯调用 Hub `/api/ip-query/query`，输出每个 `(provider, ip)` 的结构化结果或错误。它用于调试注册、分流和上游数据，不绕过 Hub，也不创建临时 Agent。
 
-Hub 的 `/ip-query/` 改用动态 Provider registry；`/proxy/maxmind`、`/proxy/ip2location`、`/proxy/ipregistry/` 等显式上游代理仍是独立功能，不与生产 enrichment 混为一谈。
+Hub 的公共 `/api/ip-query/` 改用动态 Provider registry；`/api/proxy/maxmind`、`/api/proxy/ip2location`、`/api/proxy/ipregistry/` 等显式上游代理仍是独立功能，不与生产 enrichment 混为一谈。
 
 ## 10. 删除与迁移范围
 

@@ -120,7 +120,7 @@ openssl x509 -checkend 0 -noout -in certs/peer.pem >/dev/null || {
 }
 chmod 600 certs/peer.pem certs/peer-key.pem
 
-# Build once into the profile-local root tag. agent and gateway reuse this image;
+# Build once into the profile-local root tag. agent and ipinfo reuse this image;
 # agent never receives JWT_SECRET or the hub private key.
 docker compose build hub
 

@@ -278,7 +278,7 @@ func createMCPAcceptanceLongTask(t *testing.T, ctx context.Context, endpoint, to
 	if err != nil {
 		t.Fatal(err)
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/v1/tasks", strings.NewReader(string(body)))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/api/v1/tasks", strings.NewReader(string(body)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,15 +479,15 @@ func TestMCPFullAcceptance(t *testing.T) {
 	validator := pkgauth.NewStaticKeyJWTValidator(secretProvider, pkgauth.NewNullBlackListProvider(), false)
 	issuer := pkgauth.NewStaticKeyJWTIssuer(secretProvider, "mcp-full-acceptance")
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", pkghandler.WithJWTAuth(mcpHandler, validator, nil))
-	mux.Handle("/v1/", pkghandler.WithJWTAuth(environment.hub, validator, nil))
+	mux.Handle("/api/mcp", pkghandler.WithJWTAuth(mcpHandler, validator, nil))
+	mux.Handle("/api/v1/", pkghandler.WithJWTAuth(http.StripPrefix("/api", environment.hub), validator, nil))
 	server := httptest.NewServer(mux)
 	defer server.Close()
 	ownerToken := issueMCPAcceptanceToken(t, issuer, "owner")
-	assertMCPAcceptanceUnauthorized(t, ctx, server.URL+"/mcp", "")
+	assertMCPAcceptanceUnauthorized(t, ctx, server.URL+"/api/mcp", "")
 	wrongIssuer := pkgauth.NewStaticKeyJWTIssuer(pkgauth.NewStaticSecretProvider([]byte("mcp-full-acceptance-wrong-test-key")), "mcp-full-acceptance")
-	assertMCPAcceptanceUnauthorized(t, ctx, server.URL+"/mcp", issueMCPAcceptanceToken(t, wrongIssuer, "owner"))
-	session, _, err := connectMCPAcceptance(ctx, server.URL+"/mcp", ownerToken)
+	assertMCPAcceptanceUnauthorized(t, ctx, server.URL+"/api/mcp", issueMCPAcceptanceToken(t, wrongIssuer, "owner"))
+	session, _, err := connectMCPAcceptance(ctx, server.URL+"/api/mcp", ownerToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -615,7 +615,7 @@ func TestMCPFullAcceptance(t *testing.T) {
 	}
 
 	otherToken := issueMCPAcceptanceToken(t, issuer, "other")
-	other, _, err := connectMCPAcceptance(ctx, server.URL+"/mcp", otherToken)
+	other, _, err := connectMCPAcceptance(ctx, server.URL+"/api/mcp", otherToken)
 	if err != nil {
 		t.Fatal(err)
 	}

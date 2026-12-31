@@ -7,14 +7,15 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/internetworklab/cloudping/pkg/taskclient"
 )
 
 type IPInfoQueryCmd struct {
-	HubURL       string        `name:"hub-url" env:"CLOUDPING_HUB_URL" help:"Hub HTTP(S) root URL"`
+	HubURL       string        `name:"hub-url" env:"CLOUDPING_HUB_URL" help:"Hub HTTP(S) root URL or public /api base URL"`
 	TokenFromEnv string        `name:"token-from-env" help:"Environment variable containing the Hub JWT" default:"JWT_TOKEN"`
 	Provider     string        `name:"provider" help:"Logical IPInfo provider group" default:"auto"`
 	Timeout      time.Duration `name:"timeout" default:"5s" help:"Whole manual query timeout"`
@@ -54,12 +55,9 @@ func (cmd *IPInfoQueryCmd) RunWithClient(ctx context.Context, client *http.Clien
 	if provider == "" {
 		provider = autoProviderName
 	}
-	endpoint, err := url.Parse(cmd.resolvedHubURL())
-	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Host == "" {
-		return fmt.Errorf("hub URL must be an absolute http(s) URL")
-	}
-	if endpoint.RawQuery != "" || endpoint.Fragment != "" || endpoint.User != nil {
-		return fmt.Errorf("hub URL cannot contain query, fragment or userinfo")
+	endpoint, err := taskclient.ParseHubBaseURL(cmd.resolvedHubURL())
+	if err != nil {
+		return err
 	}
 	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/ip-query/query"
 	query := endpoint.Query()

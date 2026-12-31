@@ -1,7 +1,6 @@
 // Package web embeds the statically exported frontend assets (web/out,
-// produced by `npm run build`) into the Go binary, so that the `web`
-// sub-command can serve the web UI without an external static file
-// server such as nginx or caddy.
+// produced by `npm run build`) into the Hub binary, which serves the Web UI
+// and the dynamic `/api` routes from the same public listeners.
 package web
 
 import (

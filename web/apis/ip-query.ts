@@ -1,5 +1,6 @@
 import { BasicIPInfo } from "./types";
-import { LineTokenizer, JSONLineDecoder, getApiEndpoint } from "./globalping";
+import { LineTokenizer, JSONLineDecoder } from "./ndjson";
+import { getApiEndpoint } from "./api-base";
 import { useState, useEffect, useRef } from "react";
 
 // ---------------------------------------------------------------------------
@@ -7,10 +8,7 @@ import { useState, useEffect, useRef } from "react";
 // ---------------------------------------------------------------------------
 
 export function getIPQueryServiceAPIPrefix(): string {
-  return (
-    process.env["NEXT_PUBLIC_IP_QUERY_API_PREFIX"] ||
-    getApiEndpoint() + "/ip-query"
-  );
+  return getApiEndpoint() + "/ip-query";
 }
 
 // ---------------------------------------------------------------------------

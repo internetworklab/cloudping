@@ -118,7 +118,7 @@ func TestSignalingTransportDefaultsToQUICAndAllowsWSS(t *testing.T) {
 
 func TestInsecureAllowsSelfSignedHubAndParsesFlag(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/sources" {
+		if r.URL.Path != "/api/v1/sources" {
 			http.NotFound(w, r)
 			return
 		}

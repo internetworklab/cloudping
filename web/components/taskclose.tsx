@@ -21,7 +21,7 @@ export function TaskCloseIconButton(props: {
   const [showDialog, setShowDialog] = useState<boolean>(false);
   return (
     <Fragment>
-      <Tooltip title="Close Task">
+      <Tooltip title="Hide this query from the page">
         <IconButton
           onClick={() => {
             setShowDialog(true);
@@ -31,15 +31,15 @@ export function TaskCloseIconButton(props: {
         </IconButton>
       </Tooltip>
       <Dialog open={showDialog} onClose={() => setShowDialog(false)}>
-        <DialogTitle>Close Task</DialogTitle>
+        <DialogTitle>Hide Query</DialogTitle>
         <DialogContent>
           <Typography>
-            Are you sure you want to close task #{taskId}?
+            Hide query #{taskId} from this page? This does not delete remote data.
           </Typography>
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setShowDialog(false)}>Cancel</Button>
-          <Button onClick={onConfirmedClosed}>Close</Button>
+          <Button onClick={onConfirmedClosed}>Hide</Button>
         </DialogActions>
       </Dialog>
     </Fragment>

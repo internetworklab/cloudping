@@ -7,7 +7,7 @@ This profile starts exactly four containers on one Docker host:
 - one `globalping agent`, registered to the hub with **JWT-over-QUIC** and responsible only for raw probes;
 - one scalable `globalping ipinfo register` provider, using local MaxMind MMDB lookups and performing enrichment through the hub.
 
-There is no Web, Caddy, TUI, Telegram bot, mTLS agent registration, or external IPInfo API. The Hub itself provides the MCP 2026-07-28 endpoint at loopback `/mcp`; no separate MCP command, process, or container exists. The root CloudPing image is built locally by Compose in the `hub` service and reused by `agent` and `ipinfo`.
+There is no public Caddy Web edge, TUI, Telegram bot, mTLS agent registration, or external IPInfo API. The Hub serves its embedded Web and API on loopback, including the MCP 2026-07-28 endpoint at `/api/mcp`; no separate Web or MCP command, process, or container exists. The root CloudPing image is built locally by Compose in the `hub` service and reused by `agent` and `ipinfo`.
 
 ## Prerequisites
 
@@ -79,7 +79,7 @@ set -a
 . ./.env
 set +a
 
-HUB_API="http://127.0.0.1:${HUB_HTTP_PORT:-8082}"
+HUB_API="http://127.0.0.1:${HUB_HTTP_PORT:-8082}/api"
 
 curl -fsS \
   -H "Authorization: Bearer ${API_JWT_TOKEN}" \
@@ -94,16 +94,16 @@ Wait until `.items` contains the configured `NODE_NAME` with `ping` capability. 
 
 ```bash
 docker compose exec -T ipinfo /usr/local/bin/globalping ipinfo query \
-  --hub-url=http://hub:8082 --provider=auto 1.1.1.1 | jq .
+  --hub-url=http://hub:8082/api --provider=auto 1.1.1.1 | jq .
 
 docker compose exec -T \
   -e CLOUDPING_JWT_TOKEN="${API_JWT_TOKEN}" \
-  agent /usr/local/bin/globalping cli --hub-url=http://hub:8082 \
+  agent /usr/local/bin/globalping cli --hub-url=http://hub:8082/api \
   ping --source="${NODE_NAME}" --transport=ndjson -c 3 \
   --interval=100ms --timeout=1500ms 127.0.0.1
 ```
 
-The CLI reads the current `/v1` NDJSON event stream and renders a human-readable summary. The removed legacy `/ping` and `/conns` endpoints are intentionally absent.
+The CLI reads the current `/api/v1` NDJSON event stream and renders a human-readable summary. The removed legacy `/ping` and `/conns` endpoints are intentionally absent.
 
 Verify both local MMDB databases through the authenticated hub proxy:
 

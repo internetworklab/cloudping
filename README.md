@@ -8,15 +8,15 @@ CloudPing is a web-based ping and traceroute tool that provides an easy-to-use i
 
 ## Features
 
-- Current `/v1` Task and Hub MCP support: Ping and Traceroute with ICMP or UDP
-- Agent-local probe implementations also include TCP Ping, DNS (UDP, TCP, RFC7858 DoT, RFC8484 DoH), and HTTP/1.1, HTTP/2, and HTTP/3; these are not yet exposed through the current `/v1` Task API or MCP
+- Current `/api/v1` Task and Hub MCP support: Ping and Traceroute with ICMP or UDP
+- Agent-local probe implementations also include TCP Ping, DNS (UDP, TCP, RFC7858 DoT, RFC8484 DoH), and HTTP/1.1, HTTP/2, and HTTP/3; these are not yet exposed through the current `/api/v1` Task API or MCP
 - DN42 Dual Stack support, Internet support
 - Displaying IP information of many aspects, like ASN, Org name, City, Country, and probably Lat Lon
 - QUIC for hub-agent communication support and NAT-traversal
 - JWT authentication with multi-provider SSO login (GitHub, Google, Microsoft Entra ID, iEdon/Kioubit OIDC, and guest/visitor)
-- Telegram Bot (`/ping` and `/traceroute` use the `/v1` Task API)
+- Telegram Bot (`/ping` and `/traceroute` use the `/api/v1` Task API)
 - Email Interface (Interact via Email)
-- Hub-hosted MCP (`/mcp` or `/api/mcp`; stateless Streamable HTTP + JWT)
+- Hub-hosted MCP (`/api/mcp`; stateless Streamable HTTP + JWT)
 - Multiple GeoIP/IPInfo provider support: IPInfo.io, IP2Location.io, IPRegistry.co, and MaxMind MMDB
 - BGP Route Lookup via MRT data
 - Prometheus Metrics
@@ -26,10 +26,10 @@ CloudPing is a web-based ping and traceroute tool that provides an easy-to-use i
 CloudPing separates access adapters, the hub, remote agents, and independent data services:
 
 ```text
-Browser → Caddy → Web auth gateway → embedded Next.js static assets
-                  └→ /api/* → hub (/v1 Task APIs and /mcp, unbuffered streams)
+Browser → Caddy ─→ /api/* (unchanged, unbuffered) → hub API + SSO/visitor
+                 └→ everything else ───────────────→ hub embedded Next.js static assets
 
-MCP client → Caddy ───────────→ hub /mcp (also available as /api/mcp)
+MCP client → Caddy ───────────→ hub /api/mcp (the only route on a dedicated MCP hostname)
 
 Telegram → bot ────────────────┐
 HTTP CLI client → TUI /cli ────┼→ hub → QUIC (default) or explicit WSS → agents
@@ -37,15 +37,16 @@ Email Routing → Email Worker ──┤
                      ↓         │
                   TUI /mail ───┘
 
-hub → optional /proxy/mrt → independent MRT HTTP service → PostgreSQL + ingest
+hub → optional /api/proxy/mrt → independent MRT HTTP service → PostgreSQL + ingest
 hub → dynamic IPInfo providers → configured upstreams or local MaxMind City/ASN MMDB
 ```
 
 - The **hub** maintains the agent registry, authenticates API requests, and routes measurements. QUIC is the default signaling transport for agents, providers, and the task CLI; deployers can explicitly select WSS. Agent registration supports JWT-over-QUIC, mTLS-over-QUIC, and WebSocket control paths. Agents emit only raw probe observations; the hub performs best-effort rDNS/IPInfo enrichment with a configurable per-event budget (default `1s`).
 - **IPInfo providers** are independent software components registered with `globalping ipinfo register`. They use the same WSS/QUIC control entries and a dedicated `cloudping.ipinfo.v1` WebRTC DataChannel. Multiple instances can share one logical provider name; the hub distributes queries across connected instances using stable rendezvous hashing. See `docs/Hub-IPInfo注入与动态Provider设计.md`.
-- The **Web gateway** is distinct from the hub: it handles GitHub/other configured SSO and visitor sessions, while the hub independently validates the resulting JWT. The current `/v1` Task API retains HTTP NDJSON streaming; the legacy browser probe adapter is pending migration and is temporarily incompatible with the current hub.
-- **TUI and Bot** use the shared `/v1` Task API. TUI provides `/cli` and `/mail`. CloudPing does not run an SMTP/IMAP server; the optional email chain is Cloudflare Email Routing → `workers/email` → TUI `/mail` → hub. The removed public `/ping` and `/conns` endpoints are not available.
-- **MCP** is hosted by the hub public listener at `/mcp`, inside the existing JWT/owner/rate-limit chain. The existing `/api` reverse proxy exposes the same handler as `/api/mcp`; there is no standalone MCP command/process, dedicated listener, or MCP upstream token.
+- The **hub is the only Web/API process**. It serves the embedded Next.js static export, handles GitHub/other configured SSO and visitor sessions, validates JWTs, and exposes every dynamic public route below `/api`. `/login` is the static login page; login actions and profile/logout use `/api/login/*`. There is no `globalping web` command, gateway container, or separate Web image.
+- The **Web UI** supports Source selection and Ping/Traceroute Tasks, with WebRTC DataChannel event recovery and explicit remote cancellation. The main thread owns RTC/DataChannel state; a Dedicated Worker obtains a short-lived `/api/login/wt-ticket`, tries `/api/wt` first, and falls back to `/api/ws` signaling. Events commit and ACK in cursor order; browsers do not fall back to NDJSON or polling. TCP Ping, DNS, and HTTP creation entries remain hidden, while IP and MRT queries are independent. The Task API retains HTTP NDJSON streaming for CLI and other non-browser clients.
+- **TUI and Bot** use the shared `/api/v1` Task API. TUI provides `/cli` and `/mail`. CloudPing does not run an SMTP/IMAP server; the optional email chain is Cloudflare Email Routing → `workers/email` → TUI `/mail` → hub. The removed public `/ping` and `/conns` endpoints are not available.
+- **MCP** is hosted by the hub public listener at `/api/mcp`, inside the existing JWT/owner/rate-limit chain. There is no standalone MCP command/process, dedicated listener, or MCP upstream token. A dedicated MCP edge hostname exposes only `/api/mcp` and returns 404 for other paths.
 - **MRT Route Query** is not an agent-side probe. It requires a separately operated MRT service, PostgreSQL, and ingestion; the hub only provides an optional authenticated proxy. Its Web entry remains hidden by default until that service is restored.
 
 ## Try
@@ -89,7 +90,7 @@ docker build \
 
 `BuildTags` / `BUILD_TAGS` accepts space-separated tags; the CLI displays only the first valid `vX.Y.Z` semver tag, or `Welcome to CloudPing!` when none exists.
 
-The same `bin/globalping` binary runs the hub, agent, Web gateway, and access adapters. To embed a usable Web frontend in `globalping web`, build the Next.js static export before compiling Go:
+The same `bin/globalping` binary runs the hub, agent, and access adapters; the hub serves the Web UI. To embed a usable Web frontend in `globalping hub`, build the Next.js static export before compiling Go:
 
 ```shell
 ./buildversion.sh
@@ -104,7 +105,7 @@ Compiling with only `web/out/.gitkeep` is possible, but does not produce a usabl
 
 ## Debugging: one hub, one agent, one IPInfo provider, and curl
 
-This walkthrough uses **JWT-over-QUIC**: the agent verifies the hub's server TLS certificate and presents a JWT registration token. It does not use mutual TLS. The hub rejects unauthenticated requests but accepts valid visitor JWTs when they are issued by a Web gateway.
+This walkthrough uses **JWT-over-QUIC**: the agent verifies the hub's server TLS certificate and presents a JWT registration token. It does not use mutual TLS. The hub rejects unauthenticated requests but accepts valid visitor JWTs issued by its own `/api/login/as/visitor` handler.
 
 The agent needs raw-socket privileges for ICMP/TCP probing. On platforms that return `EPERM`, run the agent with an appropriate, deliberately scoped privilege; do not expose its plaintext debug HTTP listener.
 
@@ -209,25 +210,25 @@ export DEBUG_DIR="$PWD/.debug"
 export API_JWT="$(cat "$DEBUG_DIR/api.jwt")"
 
 curl -fsS -H "Authorization: Bearer $API_JWT" \
-  http://127.0.0.1:8084/version
+  http://127.0.0.1:8084/api/version
 curl -fsS -H "Authorization: Bearer $API_JWT" \
-  http://127.0.0.1:8084/v1/sources | jq .
+  http://127.0.0.1:8084/api/v1/sources | jq .
 
 # Wait until demo-agent-1 appears in .items with ping capability.
 JWT_TOKEN="$API_JWT" ./bin/globalping ipinfo query \
-  --hub-url=http://127.0.0.1:8084 --provider=auto 1.1.1.1 | jq .
+  --hub-url=http://127.0.0.1:8084/api --provider=auto 1.1.1.1 | jq .
 
 CLOUDPING_JWT_TOKEN="$API_JWT" ./bin/globalping cli \
-  --hub-url=http://127.0.0.1:8084 \
+  --hub-url=http://127.0.0.1:8084/api \
   ping --source=demo-agent-1 --transport=ndjson -c 3 \
   --interval=100ms --timeout=1500ms 127.0.0.1
 
 # Exercise both local MMDB databases through the hub proxy.
 curl -fsS -H "Authorization: Bearer $API_JWT" \
-  'http://127.0.0.1:8084/proxy/maxmind?ip=1.1.1.1' | jq .
+  'http://127.0.0.1:8084/api/proxy/maxmind?ip=1.1.1.1' | jq .
 ```
 
-The agent does not expose a public or loopback probe HTTP endpoint. It registers over outbound QUIC, exchanges SDP on that control connection, and exchanges probe messages with the hub over a WebRTC DataChannel. The independent provider registers through the same control entry using `cloudping.ipinfo.v1`; the hub enriches returned probe events before streaming or persisting them. The CLI command above therefore exercises the complete hub ↔ agent backhaul rather than an agent-local debug server. To select WSS explicitly, use `--control-transport=wss --server-address=ws://127.0.0.1:8084/ws` on the agent/provider, or `--signaling-transport=wss` on the CLI.
+The agent does not expose a public or loopback probe HTTP endpoint. It registers over outbound QUIC, exchanges SDP on that control connection, and exchanges probe messages with the hub over a WebRTC DataChannel. The independent provider registers through the same control entry using `cloudping.ipinfo.v1`; the hub enriches returned probe events before streaming or persisting them. The CLI command above therefore exercises the complete hub ↔ agent backhaul rather than an agent-local debug server. To select WSS explicitly, use `--control-transport=wss --server-address=ws://127.0.0.1:8084/api/ws` on the agent/provider, or `--signaling-transport=wss` on the CLI.
 
 The existing [`scripts/integration/run_integration_demo.sh`](scripts/integration/run_integration_demo.sh) provides a broader automated hub/agent/IPInfo-provider integration test. It has separate `jq`/`python3` prerequisites and expects both MMDB files at the repository root rather than under `.debug/mmdb/`.
 
@@ -269,19 +270,19 @@ The script starts an isolated temporary MongoDB replica set, builds and starts a
 
 ## API Design
 
-The legacy Hub `/ping` and `/conns` endpoints have been removed. Current clients use authenticated `/v1` Source and persistent Task APIs:
+The legacy Hub `/ping` and `/conns` endpoints have been removed. Current clients use authenticated public `/api/v1` Source and persistent Task APIs:
 
 | Endpoint | Purpose |
 | -------- | ------- |
-| `GET /v1/sources` | List visible measurement sources |
-| `POST /v1/tasks` | Create a Task with a structured spec and `Idempotency-Key` |
-| `GET /v1/tasks/{taskID}` | Read an owned Task |
-| `POST /v1/tasks/{taskID}/cancel` | Explicitly cancel a Task |
-| `GET /v1/tasks/{taskID}/events` | Read committed historical events |
-| `GET /v1/tasks/{taskID}/events/stream` | Current NDJSON replay/follow stream |
-| `GET /v1/tasks/{taskID}/keyframe` | Read a snapshot at an event watermark |
+| `GET /api/v1/sources` | List visible measurement sources |
+| `POST /api/v1/tasks` | Create a Task with a structured spec and `Idempotency-Key` |
+| `GET /api/v1/tasks/{taskID}` | Read an owned Task |
+| `POST /api/v1/tasks/{taskID}/cancel` | Explicitly cancel a Task |
+| `GET /api/v1/tasks/{taskID}/events` | Read committed historical events |
+| `GET /api/v1/tasks/{taskID}/events/stream` | Current NDJSON replay/follow stream |
+| `GET /api/v1/tasks/{taskID}/keyframe` | Read a snapshot at an event watermark |
 
-Task WebRTC subscriptions use Trickle ICE signaling over QUIC by default, with explicit WSS selection available. Agent probe traffic always uses the `cloudping.backhaul.v1` WebRTC DataChannel, not an HTTP endpoint; see `docs/Backhaul-WebRTC数据面与动态Agent设计.md`.
+Task WebRTC subscriptions use Trickle ICE. CLI signaling uses QUIC by default with explicit WSS selection; browser signaling uses WebTransport first and WebSocket fallback inside a Dedicated Worker, while business events stay on `cloudping.task-events.v1`. Agent probe traffic always uses the `cloudping.backhaul.v1` WebRTC DataChannel, not an HTTP endpoint; see `docs/Backhaul-WebRTC数据面与动态Agent设计.md`.
 
 For CLI Ping, Traceroute, and MTR, `-c 0` consistently means continuous execution until Ctrl-C; negative CLI counts are rejected. Ping retains its continuous default, while Traceroute and its `mtr` alias default to one round.
 
@@ -326,10 +327,10 @@ Send email to [cli at ping2.sh](mailto:cli@ping2.sh) to interact with it. To dis
 
 ## Connect to the MCP server
 
-Use either the Hub endpoint through its alternate public hostname or the existing Web `/api` proxy:
+Use the Hub endpoint through the main Web hostname or its alternate MCP public hostname:
 
 ```text
-https://YOUR_MCP_DOMAIN/mcp
+https://YOUR_MCP_DOMAIN/api/mcp
 https://YOUR_DOMAIN/api/mcp
 ```
 
@@ -343,7 +344,7 @@ Example MCP server config on Warp.dev terminal's MCP server setting page:
     "headers": {
       "Authorization": "Bearer the_token_here"
     },
-    "url": "https://YOUR_MCP_DOMAIN/mcp"
+    "url": "https://YOUR_MCP_DOMAIN/api/mcp"
   }
 }
 ```
@@ -360,6 +361,18 @@ Stateless Streamable HTTP does not reliably propagate client disconnects or `not
 
 ### Web (frontend)
 
+All dynamic public routes are below `/api`: `/api/v1`, `/api/mcp`, `/api/ws`, `/api/wt`, `/api/login/*`, `/api/ip-query/*`, `/api/proxy/*`, `/api/version`, `/api/count`, and `/api/profile`. The static login page is `/login`. CLI, TUI, Bot, and IPInfo clients accept a Hub base URL at either the origin root or `/api`, but deployment examples use `/api` to make the actual public route explicit.
+
+The Hub public listeners are configured independently:
+
+| Flag | Transport | Behavior |
+| --- | --- | --- |
+| `--public-http-listen-address=host:port` | Plain HTTP over TCP | Existing public listener; empty disables it |
+| `--public-https-listen-address=host:port` | HTTPS over TCP | Empty disables it |
+| `--public-http3-listen-address=host:port` | HTTP/3 over QUIC/UDP | Empty disables it |
+
+HTTPS/TCP and HTTP/3/UDP may use the same numeric port because they use different transports. Both TLS listeners share `--server-cert` and `--server-cert-key`; the Hub does not provide ACME certificate issuance. Ordinary H3 and `/api/wt` share the public H3 socket. Public HTTPS/H3 and control QUIC/WSS use validated atomic certificate snapshots with dynamic `GetCertificate`; PEM changes are polled by mtime/size every 30 seconds by default, invalid replacements retain the last valid certificate, and existing connections remain open. These public H3 sockets are separate from the Agent/Provider control QUIC listener and WebRTC UDP mux. Caddy/nginx must forward `/api` unchanged and disable buffering for NDJSON streams; when an edge cannot pass WebTransport, the browser uses WebSocket signaling without changing the RTC data plane.
+
 The Web UI is built with Next.js and supports the following build-time environment variables:
 
 | Variable                         | Description                                                  | Default (Example)                                                         |
@@ -371,26 +384,27 @@ The Web UI is built with Next.js and supports the following build-time environme
 | `NEXT_PUBLIC_SITE_NAME`          | WebUI title for self-hosted deployments                      | `CloudPing`                                                               |
 | `NEXT_PUBLIC_DEFAULT_RESOLVER`   | Resolver to specify in every probe request send to backend   | `127.0.0.11:53`                                                           |
 | `NEXT_PUBLIC_ENABLE_ROUTE_QUERY` | Show the Route Query task entry only when set to `true`      | `false`                                                                   |
-| `NEXT_PUBLIC_<NAME>_LOGIN_URL`   | URL of <NAME> oauth login page                               | `/login/as/<name>/start`                                                  |
+| `NEXT_PUBLIC_WEBTRANSPORT_CERTIFICATE_HASHES` | Optional JSON certificate hashes for short-lived local test certificates only | Empty: use the browser/system trust store                               |
+| `NEXT_PUBLIC_<NAME>_LOGIN_URL`   | URL of <NAME> OAuth login action                             | `/api/login/as/<name>/start`                                              |
 
 These variables are evaluated at build time and embedded into the frontend bundle. Each nonempty `NEXT_PUBLIC_<NAME>_LOGIN_URL` enables the corresponding login button; an explicitly empty value hides it. Available variables include `NEXT_PUBLIC_GITHUB_LOGIN_URL`, `NEXT_PUBLIC_GOOGLE_LOGIN_URL`, `NEXT_PUBLIC_ENTRA_LOGIN_URL`, `NEXT_PUBLIC_IEDON_LOGIN_URL`, `NEXT_PUBLIC_KIOUBIT_LOGIN_URL`, and `NEXT_PUBLIC_VISITOR_LOGIN_URL`.
 
-Profiles 1 and 2 enable GitHub as the only public third-party OAuth provider and set `NEXT_PUBLIC_VISITOR_LOGIN_URL=/login/as/visitor` to retain the visitor fallback. This does not allow unauthenticated requests: hub, gateway, and MCP still require a valid session/token. The root and Web Dockerfiles expose these values as build ARGs; when an ARG is not supplied, the existing `.env.prod` value is preserved.
+Profiles 1 and 2 enable GitHub as the only public third-party OAuth provider and set `NEXT_PUBLIC_VISITOR_LOGIN_URL=/api/login/as/visitor` to retain the visitor fallback. This does not allow unauthenticated requests: Hub Web/API and MCP still require a valid session/token outside the explicit login/static whitelist. The root Dockerfile exposes these values as build ARGs; when an ARG is not supplied, the existing `.env.prod` value is preserved.
 
 ### Docker Compose deployment profiles
 
-The old monolithic deployment example has been replaced by four independent profiles. Every profile builds its CloudPing and Web application images from the local source tree with `docker compose up --build`; none pulls a prebuilt CloudPing image from GHCR. Base images and package dependencies may still need network access during the first build.
+The old monolithic deployment example has been replaced by four independent profiles. Every profile builds one CloudPing application image containing the Hub, embedded Web, and other command roles from the local source tree with `docker compose up --build`; none pulls a prebuilt CloudPing image from GHCR. The Caddy edge uses the upstream `caddy:2` image. Base images and package dependencies may still need network access during the first build.
 
 | Profile                          | Components                                                                   | Required user inputs                                                    | Status                |
 | -------------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------- | --------------------- |
 | [`profile-0`](docker/profile-0/) | 1 hub + 1 agent + 1 scalable IPInfo provider; curl client; MaxMind MMDB     | MMDB files from MaxMind                                                 | Available             |
-| [`profile-1`](docker/profile-1/) | profile-0 + embedded-Web auth gateway + Caddy HTTPS                          | Public Web domain and GitHub OAuth App credentials                      | Available             |
+| [`profile-1`](docker/profile-1/) | profile-0 + Hub-hosted embedded Web/SSO + Caddy HTTPS                       | Public Web domain and GitHub OAuth App credentials                      | Available             |
 | [`profile-2`](docker/profile-2/) | profile-1 + 1 TUI + Hub-hosted MCP + 1 Telegram bot                          | Web, bot, and MCP domains; GitHub OAuth credentials; Telegram bot token | Available             |
 | [`profile-3`](docker/profile-3/) | profile-2 + Route Query + Cloudflare Email Routing/Worker integration points | External MRT and Cloudflare resources are not supplied                  | **Unavailable draft** |
 
-Profiles 1 and 2 use GitHub as the only public third-party OAuth provider and retain `/login/as/visitor` as an authenticated visitor fallback. Unauthenticated requests remain disabled. Profile-2 does **not** require Cloudflare Email Routing, a Worker, or any other email-gateway configuration; its loopback TUI `/cli` and `/mail` endpoints remain available for local command-line/HTTP debugging.
+Profiles 1 and 2 use GitHub as the only public third-party OAuth provider and retain `/api/login/as/visitor` as a visitor-login fallback. Unauthenticated requests remain disabled outside the login/static whitelist. Profile-2 does **not** require Cloudflare Email Routing, a Worker, or any other email-gateway configuration; its loopback TUI `/cli` and `/mail` endpoints remain available for local command-line/HTTP debugging.
 
-In profile-2, `MCP_DOMAIN` is an alternate reverse-proxy hostname for the Hub, not a separate MCP service. The main domain also exposes `/api/mcp` and `/mcp`. The Bot token-signing secret remains separate from the Hub signing secret.
+In profile-2, `MCP_DOMAIN` is an alternate reverse-proxy hostname for the Hub, not a separate MCP service. Both the main and MCP hostnames use `/api/mcp`; the dedicated MCP hostname exposes no other route. The Bot token-signing secret remains separate from the Hub signing secret.
 
 All profiles use JWT-over-QUIC rather than mTLS for their local agent and IPInfo provider. Follow the selected profile's README to prepare MMDB files, generate throwaway TLS material and 30-day tokens, build local images, and run smoke tests. Scale enrichment independently with `docker compose up --scale ipinfo=3` after the initial build; provider instance names are generated automatically and the hub balances queries across connected instances. These are single-host starting points, not production security baselines: review target ranges, authorization, rate limits, secret rotation, and public ingress before exposing them. Production agents should run at the networks and locations they are meant to measure.
 

@@ -28,6 +28,19 @@ func TestHubDefaultsToProductionAgentExecutor(t *testing.T) {
 	if root.Hub.QUICJWTAuthListenAddress != ":18448" {
 		t.Fatalf("default JWT QUIC listener = %q", root.Hub.QUICJWTAuthListenAddress)
 	}
+	if root.Hub.PublicHTTPSListenAddress != "" || root.Hub.PublicHTTP3ListenAddress != "" {
+		t.Fatalf("TLS public listeners must default to disabled: HTTPS=%q H3=%q", root.Hub.PublicHTTPSListenAddress, root.Hub.PublicHTTP3ListenAddress)
+	}
+	if root.Hub.RedirectIfNoAuth != "/login" || root.Hub.VisitorSessionTicketGenIntv.String() != "1s" {
+		t.Fatalf("migrated Web defaults: redirect=%q visitor interval=%s", root.Hub.RedirectIfNoAuth, root.Hub.VisitorSessionTicketGenIntv)
+	}
+	root.Hub = HubCmd{}
+	if _, err := parser.Parse([]string{"hub", "--public-http-listen-address=127.0.0.1:8080", "--public-https-listen-address=127.0.0.1:8443", "--public-http3-listen-address=127.0.0.1:8443"}); err != nil {
+		t.Fatal(err)
+	}
+	if root.Hub.PublicHTTPListenAddress != "127.0.0.1:8080" || root.Hub.PublicHTTPSListenAddress != "127.0.0.1:8443" || root.Hub.PublicHTTP3ListenAddress != "127.0.0.1:8443" {
+		t.Fatalf("public listener flags were not parsed: %+v", root.Hub)
+	}
 }
 
 func TestHubRequiresMongoDBBeforeStartingListeners(t *testing.T) {

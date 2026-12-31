@@ -127,21 +127,22 @@ func newTestEnvironmentWithOptions(t *testing.T, environmentOptions testEnvironm
 	}
 	hub := taskapi.New(store, hubConfig)
 	var webSocketHandler http.Handler
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/ws" {
-			if r.Header.Get("Authorization") != "Bearer test-token" {
-				http.Error(w, "missing control token", http.StatusUnauthorized)
-				return
-			}
-			webSocketHandler.ServeHTTP(w, r)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/ws", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			http.Error(w, "missing control token", http.StatusUnauthorized)
 			return
 		}
+		webSocketHandler.ServeHTTP(w, r)
+	})
+	mux.Handle("/api/", http.StripPrefix("/api", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Test-Subject") == "owner" || r.Header.Get("Authorization") == "Bearer test-token" {
 			r = r.WithContext(context.WithValue(r.Context(), pkgutils.CtxKeySubjectId, "owner"))
 		}
 		hub.ServeHTTP(w, r)
-	}))
-	environment := &testEnvironment{store: store, backend: backend, hub: hub, server: server, webSocketURL: "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"}
+	})))
+	server := httptest.NewServer(mux)
+	environment := &testEnvironment{store: store, backend: backend, hub: hub, server: server, webSocketURL: "ws" + strings.TrimPrefix(server.URL, "http") + "/api/ws"}
 	certServer := httptest.NewTLSServer(http.NotFoundHandler())
 	certificate := certServer.TLS.Certificates[0]
 	certServer.Close()
@@ -188,7 +189,7 @@ func TestEnvironmentDefaultsToSelfContainedStore(t *testing.T) {
 func createTask(t *testing.T, environment *testEnvironment) task.Task {
 	t.Helper()
 	body := `{"kind":"ping","spec":{"sources":[{"node_name":"mock-source"}],"targets":[{"kind":"host","input":"192.0.2.1"}],"count":4},"client":{"name":"e2e-mock-executor"}}`
-	request, _ := http.NewRequest(http.MethodPost, environment.server.URL+"/v1/tasks", strings.NewReader(body))
+	request, _ := http.NewRequest(http.MethodPost, environment.server.URL+"/api/v1/tasks", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Idempotency-Key", "e2e-create")
 	request.Header.Set("X-Test-Subject", "owner")
@@ -492,7 +493,7 @@ func TestWebRTCTaskExecutionSurvivesDisconnectAndReconnectReplays(t *testing.T) 
 	assertNDJSONReplay(t, environment, created.TaskID)
 	assertHistoricalKeyframe(t, environment, created.TaskID)
 
-	request, _ := http.NewRequest(http.MethodDelete, environment.server.URL+"/v1/rtc-sessions/"+reconnected.SubscriptionID, nil)
+	request, _ := http.NewRequest(http.MethodDelete, environment.server.URL+"/api/v1/rtc-sessions/"+reconnected.SubscriptionID, nil)
 	request.Header.Set("X-Test-Subject", "owner")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
@@ -560,7 +561,7 @@ func TestMalformedOfferDoesNotMutateTask(t *testing.T) {
 
 func assertNDJSONReplay(t *testing.T, environment *testEnvironment, taskID string) {
 	t.Helper()
-	request, _ := http.NewRequest(http.MethodGet, environment.server.URL+"/v1/tasks/"+taskID+"/events/stream?after_stream_seq=1&follow=false", nil)
+	request, _ := http.NewRequest(http.MethodGet, environment.server.URL+"/api/v1/tasks/"+taskID+"/events/stream?after_stream_seq=1&follow=false", nil)
 	request.Header.Set("X-Test-Subject", "owner")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
@@ -591,7 +592,7 @@ func assertNDJSONReplay(t *testing.T, environment *testEnvironment, taskID strin
 
 func assertHistoricalKeyframe(t *testing.T, environment *testEnvironment, taskID string) {
 	t.Helper()
-	request, _ := http.NewRequest(http.MethodGet, environment.server.URL+"/v1/tasks/"+taskID+"/keyframe?as_of_stream_seq=3", nil)
+	request, _ := http.NewRequest(http.MethodGet, environment.server.URL+"/api/v1/tasks/"+taskID+"/keyframe?as_of_stream_seq=3", nil)
 	request.Header.Set("X-Test-Subject", "owner")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {

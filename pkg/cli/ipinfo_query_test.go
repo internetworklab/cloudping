@@ -15,7 +15,7 @@ import (
 func TestIPInfoQueryUsesHubAuthenticationAndMultipleIPs(t *testing.T) {
 	t.Setenv("CLOUDPING_TEST_IPINFO_TOKEN", "query-token")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/ip-query/query" {
+		if r.URL.Path != "/api/ip-query/query" {
 			t.Errorf("query path = %q", r.URL.Path)
 		}
 		if r.Header.Get("Authorization") != "Bearer query-token" {
@@ -31,14 +31,16 @@ func TestIPInfoQueryUsesHubAuthenticationAndMultipleIPs(t *testing.T) {
 		_, _ = w.Write([]byte("{\"from\":\"auto\",\"ip\":\"192.0.2.1\",\"result\":{\"ISP\":\"one\"}}\n{\"from\":\"auto\",\"ip\":\"2001:db8::1\",\"result\":{\"ISP\":\"two\"}}\n"))
 	}))
 	defer server.Close()
-	cmd := &IPInfoQueryCmd{HubURL: server.URL, TokenFromEnv: "CLOUDPING_TEST_IPINFO_TOKEN", Timeout: time.Second, IPs: []string{"192.0.2.1", "2001:db8::1"}}
-	var output bytes.Buffer
-	if err := cmd.RunWithClient(context.Background(), server.Client(), &output); err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
-	if len(lines) != 2 || !strings.Contains(lines[0], `"ISP":"one"`) || !strings.Contains(lines[1], `"ISP":"two"`) {
-		t.Fatalf("query output = %q", output.String())
+	for _, hubURL := range []string{server.URL, server.URL + "/api/"} {
+		cmd := &IPInfoQueryCmd{HubURL: hubURL, TokenFromEnv: "CLOUDPING_TEST_IPINFO_TOKEN", Timeout: time.Second, IPs: []string{"192.0.2.1", "2001:db8::1"}}
+		var output bytes.Buffer
+		if err := cmd.RunWithClient(context.Background(), server.Client(), &output); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+		if len(lines) != 2 || !strings.Contains(lines[0], `"ISP":"one"`) || !strings.Contains(lines[1], `"ISP":"two"`) {
+			t.Fatalf("query output for %q = %q", hubURL, output.String())
+		}
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"sync"
 	"time"
@@ -61,28 +62,37 @@ func (handler *QUICHandler) Handle(connection *quicGo.Conn, remoteKey string) {
 }
 
 func (handler *QUICHandler) serveStream(connection *quicGo.Conn, remoteKey string, stream *quicGo.Stream) error {
+	return serveControlJSONStream(connection.Context(), handler.Control, remoteKey, stream, handler.Timeout)
+}
+
+type controlJSONStream interface {
+	io.ReadWriteCloser
+	SetReadDeadline(time.Time) error
+}
+
+func serveControlJSONStream(ctx context.Context, control *pkgnodereg.ControlServer, remoteKey string, stream controlJSONStream, timeout time.Duration) error {
 	decoder := json.NewDecoder(stream)
 	encoder := json.NewEncoder(stream)
 	var writeMu sync.Mutex
-	handler.Control.OpenConnection(remoteKey, func(payload *pkgnodereg.MessagePayload) error {
+	control.OpenConnection(remoteKey, func(payload *pkgnodereg.MessagePayload) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		return encoder.Encode(payload)
 	})
 	for {
-		if handler.Timeout > 0 {
-			_ = stream.SetReadDeadline(time.Now().Add(handler.Timeout))
+		if timeout > 0 {
+			_ = stream.SetReadDeadline(time.Now().Add(timeout))
 		}
 		var raw json.RawMessage
 		if err := decoder.Decode(&raw); err != nil {
 			return fmt.Errorf("read agent control message: %w", err)
 		}
-		response, err := handler.Control.Handle(connection.Context(), remoteKey, raw)
+		response, err := control.Handle(ctx, remoteKey, raw)
 		if err != nil {
 			return err
 		}
 		if response != nil {
-			if err := handler.Control.Send(remoteKey, response); err != nil {
+			if err := control.Send(remoteKey, response); err != nil {
 				return fmt.Errorf("write agent control response: %w", err)
 			}
 		}

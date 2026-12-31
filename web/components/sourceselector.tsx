@@ -58,8 +58,9 @@ export function SourcesSelector(props: {
   const [options, setOptions] = useState<SourceOption[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isOpen, setIsOpen] = useState<boolean>(false);
-  const valSet = new Set(props.value);
-  const optionsSelected = options.filter((opt) => valSet.has(opt.key));
+  const [loadError, setLoadError] = useState<string>();
+  const optionsSelected = props.value.map((key) =>
+    options.find((option) => option.key === key) ?? { key, label: key });
 
   return (
     <Autocomplete
@@ -72,8 +73,12 @@ export function SourcesSelector(props: {
       onOpen={() => {
         setIsOpen(true);
         setIsLoading(true);
+        setLoadError(undefined);
         getOptions()
           .then((options) => setOptions(options))
+          .catch((error: unknown) => {
+            setLoadError(error instanceof Error ? error.message : String(error));
+          })
           .finally(() => setIsLoading(false));
       }}
       onChange={(_, value) => onChange(value.map((v) => v.key))}
@@ -123,6 +128,8 @@ export function SourcesSelector(props: {
           {...params}
           variant="standard"
           label="Sources"
+          error={!!loadError}
+          helperText={loadError}
           placeholder={
             optionsSelected.length > 0
               ? ""

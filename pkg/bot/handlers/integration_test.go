@@ -24,10 +24,10 @@ func TestCommandHandlerWithRealTaskAPIAndNDJSON(t *testing.T) {
 		Executor: &taskmock.Executor{Store: store}, HeartbeatInterval: time.Hour,
 	})
 	defer hub.Close()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.StripPrefix("/api", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), pkgutils.CtxKeySubjectId, "telegram-integration"))
 		hub.ServeHTTP(w, r)
-	}))
+	})))
 	defer server.Close()
 	handler := &CommandHandler{Runner: &pkgcli.TaskBatchRunner{Root: pkgcli.TaskCLICmd{HubURL: server.URL}}}
 	for _, test := range []struct {

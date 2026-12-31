@@ -30,7 +30,7 @@ type TaskAPIClient interface {
 
 type TaskCLICmd struct {
 	Debug               bool                          `name:"debug" help:"Enable diagnostic logging"`
-	HubURL              string                        `name:"hub-url" env:"CLOUDPING_HUB_URL" default:"http://127.0.0.1:8082" help:"Hub root URL; use the public /api prefix when behind a reverse proxy"`
+	HubURL              string                        `name:"hub-url" env:"CLOUDPING_HUB_URL" default:"http://127.0.0.1:8082" help:"Hub root URL or public /api base URL"`
 	TokenFromEnv        string                        `name:"token-from-env" default:"CLOUDPING_JWT_TOKEN" help:"Environment variable containing the hub Bearer token"`
 	SignalingTransport  taskclient.SignalingTransport `name:"signaling-transport" env:"CLOUDPING_SIGNALING_TRANSPORT" enum:"quic,wss" default:"quic" help:"Task and dynamic-agent signaling transport"`
 	BackhaulURL         string                        `name:"backhaul-url" env:"CLOUDPING_BACKHAUL_URL" help:"Explicit WebSocket control URL used with --signaling-transport=wss; derived from --hub-url when empty"`

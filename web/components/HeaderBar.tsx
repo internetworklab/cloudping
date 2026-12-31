@@ -1,12 +1,9 @@
 "use client";
 
-import { Box, Tooltip, IconButton, Link, Paper } from "@mui/material";
+import { Box, Tooltip, Link, Paper } from "@mui/material";
 import GitHubIcon from "@mui/icons-material/GitHub";
-import MoreHorizIcon from "@mui/icons-material/MoreHoriz";
-import TelegramIcon from "@mui/icons-material/Telegram";
 import { ModeSelector } from "@/components/ModeSelector";
-import { About } from "./about";
-import { Fragment, useState } from "react";
+import { Fragment } from "react";
 import { GiveUsAStar } from "./GiveUsAStar";
 import { AvatarIconMenu } from "./AvatarIconMenu";
 
@@ -14,8 +11,6 @@ export function HeaderBar() {
   const repoAddr = process.env["NEXT_PUBLIC_GITHUB_REPO"];
   const repoOwner = process.env["NEXT_PUBLIC_REPO_OWNER"];
   const repoName = process.env["NEXT_PUBLIC_REPO_NAME"];
-
-  const [showAboutDialog, setShowAboutDialog] = useState<boolean>(false);
 
   return (
     <Fragment>
@@ -56,11 +51,6 @@ export function HeaderBar() {
             <GiveUsAStar repoOwner={repoOwner} repoName={repoName} />
           )}
 
-          <Tooltip title="More">
-            <IconButton size="small" onClick={() => setShowAboutDialog(true)}>
-              <MoreHorizIcon fontSize="small" />
-            </IconButton>
-          </Tooltip>
         </Box>
         <Box
           sx={{
@@ -74,7 +64,6 @@ export function HeaderBar() {
           <AvatarIconMenu />
         </Box>
       </Paper>
-      <About open={showAboutDialog} onClose={() => setShowAboutDialog(false)} />
     </Fragment>
   );
 }

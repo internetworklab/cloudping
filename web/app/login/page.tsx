@@ -95,24 +95,30 @@ interface LoginOption {
   loginURL: string;
 }
 
+// Existing public environment entries now act only as provider feature flags.
+// Every authentication action stays on the same Hub under /api/login.
+function hubLoginURL(configured: string | undefined, path: string): string {
+  return configured ? `/api/login/${path}` : "";
+}
+
 const loginOptions: LoginOption[] = [
   {
     name: "github",
     icon: () => <GitHubIcon />,
     displayName: "Github",
-    loginURL: process.env["NEXT_PUBLIC_GITHUB_LOGIN_URL"] ?? "",
+    loginURL: hubLoginURL(process.env["NEXT_PUBLIC_GITHUB_LOGIN_URL"], "as/github/start"),
   },
   {
     name: "google",
     icon: () => <GoogleIcon />,
     displayName: "Google",
-    loginURL: process.env["NEXT_PUBLIC_GOOGLE_LOGIN_URL"] ?? "",
+    loginURL: hubLoginURL(process.env["NEXT_PUBLIC_GOOGLE_LOGIN_URL"], "as/google/start"),
   },
   {
     name: "entra",
     icon: () => <MicrosoftIcon />,
     displayName: "Entra ID",
-    loginURL: process.env["NEXT_PUBLIC_ENTRA_LOGIN_URL"] ?? "",
+    loginURL: hubLoginURL(process.env["NEXT_PUBLIC_ENTRA_LOGIN_URL"], "as/entra/start"),
   },
   {
     name: "iedon",
@@ -125,27 +131,27 @@ const loginOptions: LoginOption[] = [
       />
     ),
     displayName: "iEdon",
-    loginURL: process.env["NEXT_PUBLIC_IEDON_LOGIN_URL"] ?? "",
+    loginURL: hubLoginURL(process.env["NEXT_PUBLIC_IEDON_LOGIN_URL"], "as/iedon/start"),
   },
   {
     name: "kioubit",
     icon: () => <KioubitLoginIcon />,
     displayName: "Kioubit",
-    loginURL: process.env["NEXT_PUBLIC_KIOUBIT_LOGIN_URL"] ?? "",
+    loginURL: hubLoginURL(process.env["NEXT_PUBLIC_KIOUBIT_LOGIN_URL"], "as/kioubit/start"),
   },
   {
     name: "visitor",
     icon: () => <PersonOutlineIcon />,
     displayName: "",
     label: "Sign in as Visitor",
-    loginURL: process.env["NEXT_PUBLIC_VISITOR_LOGIN_URL"] ?? "",
+    loginURL: hubLoginURL(process.env["NEXT_PUBLIC_VISITOR_LOGIN_URL"], "as/visitor"),
   },
 ];
 
 export default function LoginPage() {
   const handleLogin = (loginURL: string) => {
     if (loginURL) {
-      location.href = loginURL;
+      window.location.assign(loginURL);
     } else {
       alert("no supported");
     }

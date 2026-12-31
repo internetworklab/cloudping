@@ -134,7 +134,7 @@ func waitForMCPProcessReady(ctx context.Context, process *mcpProcess, endpoint, 
 		Timeout:   time.Second,
 	}
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/version", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/api/version", nil)
 		if err != nil {
 			return err
 		}
@@ -273,7 +273,7 @@ func TestMCPHubProcessAcceptance(t *testing.T) {
 	if err := waitForMCPProcessReady(ctx, process, baseURL, token); err != nil {
 		t.Fatalf("wait for globalping hub readiness: %v", err)
 	}
-	endpoint := baseURL + "/mcp"
+	endpoint := baseURL + "/api/mcp"
 	assertMCPProcessUnauthorized(t, endpoint, "")
 	assertMCPProcessUnauthorized(t, endpoint, wrongToken)
 

@@ -19,7 +19,7 @@ import (
 
 func newTaskCLIClient(t *testing.T, environment *testEnvironment, httpClient *http.Client) *taskclient.Client {
 	t.Helper()
-	client, err := taskclient.New(environment.server.URL, "test-token", httpClient)
+	client, err := taskclient.New(environment.server.URL+"/api", "test-token", httpClient)
 	if err != nil {
 		t.Fatal(err)
 	}

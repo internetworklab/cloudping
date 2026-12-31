@@ -1,19 +1,13 @@
 {$DOMAIN} {
-	handle /api/* {
-		uri strip_prefix /api
-		reverse_proxy hub:8082 {
-			flush_interval -1
-		}
-	}
-
-	handle /mcp {
+	@api path /api /api/*
+	handle @api {
 		reverse_proxy hub:8082 {
 			flush_interval -1
 		}
 	}
 
 	handle {
-		reverse_proxy gateway:8092
+		reverse_proxy hub:8082
 	}
 }
 
@@ -22,8 +16,15 @@
 }
 
 {$MCP_DOMAIN} {
-	reverse_proxy hub:8082 {
-		flush_interval -1
+	@mcp path /api/mcp
+	handle @mcp {
+		reverse_proxy hub:8082 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		respond "Not Found" 404
 	}
 }
 

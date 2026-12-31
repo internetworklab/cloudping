@@ -41,16 +41,22 @@ func TestWebSocketSignalingUsesHTTP1OverTLS(t *testing.T) {
 }
 
 func TestWebSocketSignalingURLDerivation(t *testing.T) {
+	for _, hubURL := range []string{"https://hub.example", "https://hub.example/", "https://hub.example/api", "https://hub.example/api/"} {
+		client, err := New(hubURL, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		endpoint, err := client.webSocketSignalingURL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if endpoint != "wss://hub.example/api/ws" {
+			t.Fatalf("derived WSS endpoint for %q = %q", hubURL, endpoint)
+		}
+	}
 	client, err := New("https://hub.example/api", "", nil)
 	if err != nil {
 		t.Fatal(err)
-	}
-	endpoint, err := client.webSocketSignalingURL()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if endpoint != "wss://hub.example/api/ws" {
-		t.Fatalf("derived WSS endpoint = %q", endpoint)
 	}
 	client.WebSocketSignalingURL = "https://hub.example/not-websocket"
 	if _, err := client.webSocketSignalingURL(); err == nil {

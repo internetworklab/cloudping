@@ -10,6 +10,6 @@ go run ./cmd/globalping tui \
   --authentication="none" \
   --ping-resolver="127.0.0.53:53" \
   --upstream-jwt-sec-env="UPSTREAM_JWT_TOKEN" \
-  --upstream-api-prefix="http://localhost:8084" \
+  --upstream-api-prefix="http://localhost:8084/api" \
   --cloudflare-team-name="ideaignites" \
   --cloudflare-aud-env="CF_TUI_SVC_AUD"

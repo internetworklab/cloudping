@@ -43,6 +43,10 @@ services:
       - --jwt-auth-secret-from-env=JWT_SECRET
       - --allow-anonymous=false
       - --reject-visitor=false
+      - --redirect-if-no-auth=/login
+      - --add-white-list-path=/login
+      - --add-white-list-path=/login/
+      - --add-white-list-path=/_next/
       - --maxmind-city-mmdb=/mmdb/GeoLite2-City.mmdb
       - --maxmind-asn-mmdb=/mmdb/GeoLite2-ASN.mmdb
       - --upstream-ip2loc-api-endpoint=
