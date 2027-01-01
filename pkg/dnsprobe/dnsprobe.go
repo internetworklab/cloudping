@@ -65,6 +65,7 @@ type QueryResult struct {
 	Server           string        `json:"server"`
 	Target           string        `json:"target,omitempty"`
 	QueryType        DNSQueryType  `json:"query_type,omitempty"`
+	Rcode            string        `json:"rcode"`
 	Answers          []interface{} `json:"answers,omitempty"`
 	AnswerStrings    []string      `json:"answer_strings,omitempty"`
 	Error            error         `json:"error,omitempty"`
@@ -77,7 +78,7 @@ type QueryResult struct {
 	TransportUsed    Transport     `json:"transport_used"`
 }
 
-// make it suitable for transmitting over the wire
+// PreStringify makes a result suitable for transmitting over the wire.
 func (qr *QueryResult) PreStringify() (*QueryResult, error) {
 	clone := new(QueryResult)
 	*clone = *qr
@@ -85,9 +86,8 @@ func (qr *QueryResult) PreStringify() (*QueryResult, error) {
 		clone.ErrString = clone.Error.Error()
 		clone.Error = nil
 	}
-
-	if clone.Answers != nil && qr.TransportUsed != TransportHTTP2 && qr.TransportUsed != TransportHTTP3 {
-		answerStrings := make([]string, 0)
+	if clone.Answers != nil {
+		answerStrings := make([]string, 0, len(clone.Answers))
 		for _, ans := range clone.Answers {
 			ansStr, err := wrappedAnsToString(ans, clone.QueryType)
 			if err != nil {
@@ -98,15 +98,15 @@ func (qr *QueryResult) PreStringify() (*QueryResult, error) {
 		clone.AnswerStrings = answerStrings
 		clone.Answers = nil
 	}
+	if clone.AnswerStrings == nil {
+		clone.AnswerStrings = make([]string, 0)
+	}
 	return clone, nil
 }
 
 func analyzeError(err error, queryResult *QueryResult) bool {
 	queryResult.Error = err
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
-		queryResult.IOTimeout = true
-		return true
-	} else if errors.Is(err, context.Canceled) {
 		queryResult.IOTimeout = true
 		return true
 	} else if _, ok := err.(*net.DNSError); ok {
@@ -127,7 +127,7 @@ func stripTLSURLPrefix(s string) string {
 func appendDNSPort(s string, transport Transport) string {
 	port := "53"
 	if transport == TransportTLS {
-		// As per RFC7853, https://datatracker.ietf.org/doc/html/rfc7858#section-3.1
+		// As per RFC7858, section 3.1.
 		port = "853"
 	}
 	_, _, err := net.SplitHostPort(s)
@@ -142,294 +142,262 @@ const maxTimeoutMs = 10 * 1000
 const defaultDNSProbeTimeoutMs = 3000
 
 func getDoHRequest(ctx context.Context, urlStr string, m *dns.Msg, serverName string) (*http.Request, error) {
-
 	mime := "application/dns-message"
-
 	if err := m.Pack(); err != nil {
 		return nil, err
 	}
-
 	req, err := http.NewRequestWithContext(ctx, "POST", urlStr, m)
 	if err != nil {
 		return nil, err
 	}
-
 	if serverName != "" {
-		// Note, such serverName is actually the Host (or :authority) header field
+		// The same option controls both the HTTP authority and TLS verification.
 		req.Host = serverName
 	}
-
 	req.Header.Set("Accept", mime)
 	req.Header.Set("Content-Type", mime)
 	return req, nil
 }
 
-// returns: answers, error
-func LookupDNS(ctx context.Context, parameter LookupParameter, certPool *x509.CertPool) (*QueryResult, error) {
+func newDNSQuery(target string, queryType DNSQueryType) (*dns.Msg, error) {
+	queryName := target
+	var dnsType uint16
+	switch queryType {
+	case DNSQueryTypeA:
+		dnsType = dns.TypeA
+	case DNSQueryTypeAAAA:
+		dnsType = dns.TypeAAAA
+	case DNSQueryTypeCNAME:
+		dnsType = dns.TypeCNAME
+	case DNSQueryTypeMX:
+		dnsType = dns.TypeMX
+	case DNSQueryTypeNS:
+		dnsType = dns.TypeNS
+	case DNSQueryTypePTR:
+		dnsType = dns.TypePTR
+		if dnsutil.IsReverse(queryName) == 0 {
+			ipaddr, err := netip.ParseAddr(queryName)
+			if err != nil {
+				return nil, fmt.Errorf("invalid ip: %w", err)
+			}
+			queryName = dnsutil.ReverseAddr(ipaddr)
+		}
+	case DNSQueryTypeTXT:
+		dnsType = dns.TypeTXT
+	default:
+		return nil, fmt.Errorf("invalid query type: %s", queryType)
+	}
+	m := dns.NewMsg(queryName, dnsType)
+	if m == nil {
+		return nil, fmt.Errorf("invalid query type: %s", queryType)
+	}
+	m.ID = dns.ID()
+	m.RecursionDesired = true
+	return m, nil
+}
 
-	var transport Transport = defaultDNSProbeTransport
+func validateDNSResponse(query, response *dns.Msg) error {
+	if response == nil {
+		return fmt.Errorf("empty DNS response")
+	}
+	if !response.Response {
+		return fmt.Errorf("DNS response bit is not set")
+	}
+	if response.ID != query.ID {
+		return fmt.Errorf("DNS response ID mismatch: got %d, want %d", response.ID, query.ID)
+	}
+	return nil
+}
+
+func (queryResult *QueryResult) setResponse(response *dns.Msg) error {
+	queryResult.Rcode = dnsutil.RcodeToString(uint16(response.Rcode))
+	queryResult.NoSuchHost = response.Rcode == dns.RcodeNameError
+	queryResult.Answers = make([]interface{}, 0, len(response.Answer))
+	queryResult.AnswerStrings = make([]string, 0, len(response.Answer))
+	for _, rr := range response.Answer {
+		if rr == nil || rr.Data() == nil {
+			return fmt.Errorf("DNS answer has no RDATA")
+		}
+		data := rr.Data()
+		queryResult.Answers = append(queryResult.Answers, data)
+		queryResult.AnswerStrings = append(queryResult.AnswerStrings, data.String())
+	}
+	return nil
+}
+
+func exchangeDNS(ctx context.Context, query *dns.Msg, transport Transport, addrPort string, timeout time.Duration, tlsConfig *tls.Config) (*dns.Msg, error) {
+	originalAddrPort := addrPort
+	addrPort = appendDNSPort(stripTLSURLPrefix(addrPort), transport)
+	addrportObj, err := netip.ParseAddrPort(addrPort)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse addrport %s as netip.AddrPort: %v", originalAddrPort, err)
+	}
+	dialer := &net.Dialer{Timeout: timeout}
+	dnsTransport := &dns.Transport{
+		Dialer:       dialer,
+		ReadTimeout:  timeout,
+		WriteTimeout: timeout,
+	}
+	network := string(transport)
+	switch transport {
+	case TransportUDP, TransportTCP:
+	case TransportTLS:
+		network = "tcp"
+	default:
+		return nil, fmt.Errorf("transport is not specified or invalid transport: %s", transport)
+	}
+	var conn net.Conn
+	if transport == TransportTLS {
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsConfig}
+		conn, err = tlsDialer.DialContext(ctx, network, addrportObj.String())
+	} else {
+		conn, err = dialer.DialContext(ctx, network, addrportObj.String())
+	}
+	if err != nil {
+		return nil, err
+	}
+	stopCancellation := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer conn.Close()
+	defer stopCancellation()
+	client := &dns.Client{Transport: dnsTransport}
+	response, _, err := client.ExchangeWithConn(ctx, query, conn)
+	if err != nil && ctx.Err() != nil {
+		return response, ctx.Err()
+	}
+	return response, err
+}
+
+func exchangeDoH(ctx context.Context, query *dns.Msg, transport Transport, urlStr, serverName string, tlsConfig *tls.Config) (*dns.Msg, error) {
+	req, err := getDoHRequest(ctx, urlStr, query, serverName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create DoH request: %w", err)
+	}
+	var resp *http.Response
+	switch transport {
+	case TransportHTTP2:
+		dohTLSConfig := tlsConfig.Clone()
+		dohTLSConfig.NextProtos = []string{"h2"}
+		protocols := &http.Protocols{}
+		protocols.SetHTTP1(false)
+		protocols.SetHTTP2(true)
+		protocols.SetUnencryptedHTTP2(false)
+		tr := &http.Transport{
+			TLSClientConfig:   dohTLSConfig,
+			ForceAttemptHTTP2: true,
+			Protocols:         protocols,
+		}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Transport: tr}
+		resp, err = client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("failed to send DoH request via http client: %w", err)
+		}
+	case TransportHTTP3:
+		tr := &quicHTTP3.Transport{TLSClientConfig: tlsConfig}
+		defer tr.Close()
+		resp, err = tr.RoundTrip(req)
+		if err != nil {
+			return nil, fmt.Errorf("failed to send DoH request via quic client: %w", err)
+		}
+	default:
+		return nil, fmt.Errorf("transport is not specified or invalid transport: %s", transport)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("DoH request failed with status code: %s", resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(dns.MaxMsgSize)+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read DoH response: %w", err)
+	}
+	if len(body) > dns.MaxMsgSize {
+		return nil, fmt.Errorf("DoH response exceeds maximum DNS message size of %d bytes", dns.MaxMsgSize)
+	}
+	response := &dns.Msg{Data: body}
+	if err := response.Unpack(); err != nil {
+		return nil, fmt.Errorf("failed to unpack DoH response: %w", err)
+	}
+	if err := validateDNSResponse(query, response); err != nil {
+		return nil, fmt.Errorf("invalid DoH response: %w", err)
+	}
+	return response, nil
+}
+
+// LookupDNS executes one DNS wire query and normalizes every transport response.
+func LookupDNS(ctx context.Context, parameter LookupParameter, certPool *x509.CertPool) (*QueryResult, error) {
+	transport := defaultDNSProbeTransport
 	if parameter.Transport != nil {
 		transport = *parameter.Transport
 	}
-
-	target := parameter.Target
-
-	var timeoutMs int64 = defaultDNSProbeTimeoutMs
+	timeoutMs := int64(defaultDNSProbeTimeoutMs)
 	if parameter.TimeoutMs != nil {
 		timeoutMs = *parameter.TimeoutMs
 	}
-
 	if timeoutMs < minTimeoutMs {
-		return nil, fmt.Errorf("timeout is too short: at least %dms is required, got %dms", minTimeoutMs, parameter.TimeoutMs)
+		return nil, fmt.Errorf("timeout is too short: at least %dms is required, got %dms", minTimeoutMs, timeoutMs)
 	}
 	if timeoutMs > maxTimeoutMs {
-		return nil, fmt.Errorf("timeout is too long: at most %dms is allowed, got %dms", maxTimeoutMs, parameter.TimeoutMs)
+		return nil, fmt.Errorf("timeout is too long: at most %dms is allowed, got %dms", maxTimeoutMs, timeoutMs)
 	}
 	timeout := time.Duration(timeoutMs) * time.Millisecond
-
-	queryType := parameter.QueryType
-	queryResult := new(QueryResult)
-	queryResult.Target = target
-	queryResult.QueryType = queryType
-	queryResult.Answers = make([]interface{}, 0)
-	queryResult.Server = parameter.AddrPort
-	queryResult.TimeoutSpecified = timeout
-	queryResult.TransportUsed = transport
-	queryResult.CorrelationID = parameter.CorrelationID
-
-	tlsConfig := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ServerName: parameter.DoTServerName,
+	queryResult := &QueryResult{
+		CorrelationID:    parameter.CorrelationID,
+		Server:           parameter.AddrPort,
+		Target:           parameter.Target,
+		QueryType:        parameter.QueryType,
+		Answers:          make([]interface{}, 0),
+		AnswerStrings:    make([]string, 0),
+		TimeoutSpecified: timeout,
+		TransportUsed:    transport,
+		StartedAt:        time.Now(),
 	}
-	if certPool != nil {
-		tlsConfig.RootCAs = certPool
-	}
-
-	queryResult.StartedAt = time.Now()
 	defer func() {
 		queryResult.Elapsed = time.Since(queryResult.StartedAt)
 	}()
-
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	queryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-
-	if transport == TransportHTTP2 || transport == TransportHTTP3 {
-		var m *dns.Msg = nil
-		switch queryType {
-		case DNSQueryTypeA:
-			m = dns.NewMsg(target, dns.TypeA)
-		case DNSQueryTypeAAAA:
-			m = dns.NewMsg(target, dns.TypeAAAA)
-		case DNSQueryTypeCNAME:
-			m = dns.NewMsg(target, dns.TypeCNAME)
-		case DNSQueryTypeMX:
-			m = dns.NewMsg(target, dns.TypeMX)
-		case DNSQueryTypeNS:
-			m = dns.NewMsg(target, dns.TypeNS)
-		case DNSQueryTypePTR:
-			queryingTarget := target
-			if dnsutil.IsReverse(queryingTarget) > 0 {
-				m = dns.NewMsg(queryingTarget, dns.TypePTR)
-			} else {
-				ipaddr, err := netip.ParseAddr(queryingTarget)
-				if err != nil {
-					return nil, fmt.Errorf("invalid ip: %w", err)
-				}
-				queryingTarget = dnsutil.ReverseAddr(ipaddr)
-				m = dns.NewMsg(queryingTarget, dns.TypePTR)
-			}
-		case DNSQueryTypeTXT:
-			m = dns.NewMsg(target, dns.TypeTXT)
-		default:
-			return nil, fmt.Errorf("invalid query type: %s", queryType)
-		}
-
-		m.ID = dns.ID()
-		m.RecursionDesired = true
-
-		req, err := getDoHRequest(ctx, parameter.AddrPort, m, parameter.DoTServerName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create DoH request: %w", err)
-		}
-
-		ansM := new(dns.Msg)
-		if transport == TransportHTTP2 {
-			cli := http.DefaultClient
-			resp, err := cli.Do(req)
-			if err != nil {
-				return nil, fmt.Errorf("failed to send DoH request via http client: %w", err)
-			}
-			if resp.StatusCode >= 400 {
-				return nil, fmt.Errorf("DoH request failed with status code: %s", resp.Status)
-			}
-			defer resp.Body.Close()
-			ansM.Data, err = io.ReadAll(resp.Body)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read DoH response: %w", err)
-			}
-		} else {
-			tr := &quicHTTP3.Transport{
-				TLSClientConfig: tlsConfig,
-			}
-			var err error
-			resp, err := tr.RoundTrip(req)
-			if err != nil {
-				return nil, fmt.Errorf("failed to send DoH request via quic client: %w", err)
-			}
-			if resp.StatusCode >= 400 {
-				return nil, fmt.Errorf("DoH3 request failed with status code: %s", resp.Status)
-			}
-			defer resp.Body.Close()
-			ansM.Data, err = io.ReadAll(resp.Body)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read DoH response: %w", err)
-			}
-		}
-
-		if err := ansM.Unpack(); err != nil {
-			return nil, fmt.Errorf("failed to unpack DoH response: %w", err)
-		}
-
-		for _, rr := range ansM.Answer {
-			rrData := rr.Data()
-			ansDataStr := rrData.String()
-			queryResult.Answers = append(queryResult.Answers, rrData)
-			queryResult.AnswerStrings = append(queryResult.AnswerStrings, ansDataStr)
-		}
-
-		return queryResult, nil
-	} else {
-		addrPort := parameter.AddrPort
-		addrPort = stripTLSURLPrefix(addrPort)
-		addrPort = appendDNSPort(addrPort, transport)
-		addrportObj, err := netip.ParseAddrPort(addrPort)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse addrport %s as netip.AddrPort: %v", parameter.AddrPort, err)
-		}
-		resolver := net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-				if transport == TransportUDP {
-					udpaddr := net.UDPAddrFromAddrPort(addrportObj)
-					if udpaddr == nil {
-						return nil, fmt.Errorf("failed to get udpaddr from %s", addrportObj.String())
-					}
-					return net.DialUDP("udp", nil, udpaddr)
-				} else if transport == TransportTCP {
-					tcpaddr := net.TCPAddrFromAddrPort(addrportObj)
-					if tcpaddr == nil {
-						return nil, fmt.Errorf("failed to get tcpaddr from %s", addrportObj.String())
-					}
-					return net.DialTCP("tcp", nil, tcpaddr)
-				} else if transport == TransportTLS {
-					tcpaddr := net.TCPAddrFromAddrPort(addrportObj)
-					dialer := &tls.Dialer{
-						Config: tlsConfig,
-					}
-					return dialer.DialContext(ctx, "tcp", tcpaddr.String())
-				} else {
-					return nil, fmt.Errorf("transport is not specified or invalid transport: %s", transport)
-				}
-			},
-		}
-
-		switch queryType {
-		case DNSQueryTypeA, DNSQueryTypeAAAA:
-			ipPref := "ip"
-			if queryType == DNSQueryTypeA {
-				ipPref = "ip4"
-			} else if queryType == DNSQueryTypeAAAA {
-				ipPref = "ip6"
-			}
-			answers, err := resolver.LookupIP(ctx, ipPref, target)
-			if err != nil && !analyzeError(err, queryResult) {
-				return nil, fmt.Errorf("failed to lookup ip (type %s) for %s: %v", queryType, target, err)
-			}
-
-			for _, ans := range answers {
-				queryResult.Answers = append(queryResult.Answers, ans)
-			}
-			return queryResult, nil
-		case DNSQueryTypeCNAME:
-			answer, err := resolver.LookupCNAME(ctx, target)
-			if err != nil && !analyzeError(err, queryResult) {
-				return nil, fmt.Errorf("failed to lookup ip (type %s) for %s: %v", queryType, target, err)
-			}
-
-			if answer != "" {
-				queryResult.Answers = append(queryResult.Answers, answer)
-			}
-			return queryResult, nil
-		case DNSQueryTypeMX:
-			answers, err := resolver.LookupMX(ctx, target)
-			if err != nil && !analyzeError(err, queryResult) {
-				return nil, fmt.Errorf("failed to lookup mx for %s: %v", target, err)
-			}
-			for _, ans := range answers {
-				if ans == nil {
-					continue
-				}
-				queryResult.Answers = append(queryResult.Answers, ans)
-			}
-			return queryResult, nil
-		case DNSQueryTypeNS:
-			answers, err := resolver.LookupNS(ctx, target)
-			if err != nil && !analyzeError(err, queryResult) {
-				return nil, fmt.Errorf("failed to lookup ns for %s: %v", target, err)
-			}
-			for _, ans := range answers {
-				if ans == nil {
-					continue
-				}
-				queryResult.Answers = append(queryResult.Answers, ans)
-			}
-			return queryResult, nil
-		case DNSQueryTypePTR:
-			queryingTarget := target
-			// test if the querying name has .in-addr.arpa. suffix or .ip6.arpa. suffix
-			if dnsutil.IsReverse(queryingTarget) > 0 {
-				targetObj := dnsutil.AddrReverse(queryingTarget)
-				if !targetObj.IsValid() {
-					return nil, fmt.Errorf("invalid address: %s", queryingTarget)
-				}
-				queryingTarget = targetObj.String()
-			}
-			answer, err := resolver.LookupAddr(ctx, queryingTarget)
-			if err != nil && !analyzeError(err, queryResult) {
-				return nil, fmt.Errorf("failed to lookup ptr for %s: %v", target, err)
-			}
-			for _, ans := range answer {
-				if ans == "" {
-					continue
-				}
-				queryResult.Answers = append(queryResult.Answers, ans)
-			}
-			return queryResult, nil
-		case DNSQueryTypeTXT:
-			answer, err := resolver.LookupTXT(ctx, target)
-			if err != nil && !analyzeError(err, queryResult) {
-				return nil, fmt.Errorf("failed to lookup txt for %s: %v", target, err)
-			}
-			for _, ans := range answer {
-				queryResult.Answers = append(queryResult.Answers, ans)
-			}
-			return queryResult, nil
-		default:
-			return nil, fmt.Errorf("invalid query type: %s", queryType)
-		}
+	query, err := newDNSQuery(parameter.Target, parameter.QueryType)
+	if err != nil {
+		return nil, err
 	}
-
+	tlsConfig := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: parameter.DoTServerName,
+		RootCAs:    certPool,
+	}
+	var response *dns.Msg
+	if transport == TransportHTTP2 || transport == TransportHTTP3 {
+		response, err = exchangeDoH(queryCtx, query, transport, parameter.AddrPort, parameter.DoTServerName, tlsConfig)
+	} else {
+		response, err = exchangeDNS(queryCtx, query, transport, parameter.AddrPort, timeout, tlsConfig)
+	}
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, context.Canceled
+		}
+		if analyzeError(err, queryResult) {
+			return queryResult, nil
+		}
+		return nil, fmt.Errorf("DNS query using %s failed: %w", transport, err)
+	}
+	if err := validateDNSResponse(query, response); err != nil {
+		return nil, fmt.Errorf("invalid DNS response: %w", err)
+	}
+	if err := queryResult.setResponse(response); err != nil {
+		return nil, err
+	}
+	return queryResult, nil
 }
 
 func wrappedAnsToString(ans interface{}, qtype DNSQueryType) (string, error) {
+	if data, ok := ans.(dns.RDATA); ok {
+		return data.String(), nil
+	}
 	switch qtype {
-	case DNSQueryTypeA:
-		ip, ok := ans.(net.IP)
-		if !ok {
-			return "", fmt.Errorf("answer is not a net.IP: %v", ans)
-		}
-		return ip.String(), nil
-	case DNSQueryTypeAAAA:
+	case DNSQueryTypeA, DNSQueryTypeAAAA:
 		ip, ok := ans.(net.IP)
 		if !ok {
 			return "", fmt.Errorf("answer is not a net.IP: %v", ans)
@@ -453,12 +421,12 @@ func wrappedAnsToString(ans interface{}, qtype DNSQueryType) (string, error) {
 			return "", fmt.Errorf("answer is not a *net.NS: %v", ans)
 		}
 		return ns.Host, nil
-	case DNSQueryTypePTR:
-		ptr, ok := ans.(string)
+	case DNSQueryTypePTR, DNSQueryTypeTXT:
+		text, ok := ans.(string)
 		if !ok {
 			return "", fmt.Errorf("answer is not a string: %v", ans)
 		}
-		return ptr, nil
+		return text, nil
 	default:
 		return "", fmt.Errorf("unknown query type: %s", qtype)
 	}

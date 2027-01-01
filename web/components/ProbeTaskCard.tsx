@@ -23,6 +23,7 @@ import {
   useTheme,
 } from "@mui/material";
 import ContentCopyRounded from "@mui/icons-material/ContentCopyRounded";
+import DnsRounded from "@mui/icons-material/DnsRounded";
 import ExpandLessRounded from "@mui/icons-material/ExpandLessRounded";
 import ExpandMoreRounded from "@mui/icons-material/ExpandMoreRounded";
 import InfoOutlined from "@mui/icons-material/InfoOutlined";
@@ -32,14 +33,16 @@ import RouteRounded from "@mui/icons-material/RouteRounded";
 import StopRounded from "@mui/icons-material/StopRounded";
 import VisibilityOffOutlined from "@mui/icons-material/VisibilityOffOutlined";
 import { cancelTask } from "@/apis/task-client";
-import { aggregatePingEvents, aggregateTracerouteEvents } from "@/apis/task-results";
+import { aggregateDNSEvents, aggregatePingEvents, aggregateTracerouteEvents } from "@/apis/task-results";
 import { isTerminalTaskStatus, stateChangeFromEvent, type Task, type TaskError, type TaskStatus } from "@/apis/task-types";
 import { useTaskEvents } from "@/apis/useTaskEvents";
 import { CellDetail } from "@/components/CellDetail";
+import { DNSView } from "@/components/DNSView";
 import { PingMatrix } from "@/components/PingMatrix";
 import { StatusPill } from "@/components/StatusPill";
 import { TracerouteView } from "@/components/TracerouteView";
 import { countLabel, formatDateTime, formatDuration, formatRelativeTime } from "@/lib/format";
+import { buildDNSModel, dnsToText, dnsTransportLabel } from "@/lib/dns";
 import { buildPingMatrix, matrixToText, type MatrixOrientation } from "@/lib/ping";
 import { buildTraceroute, tracerouteToText } from "@/lib/traceroute";
 
@@ -57,19 +60,52 @@ export function TaskIcon({ kind }: { kind: string }) {
         color: "var(--cp-text-2)",
       }}
     >
-      {kind === "traceroute" ? <RouteRounded sx={{ fontSize: 18 }} /> : <NetworkPingRounded sx={{ fontSize: 18 }} />}
+      {kind === "dns" ? (
+        <DnsRounded sx={{ fontSize: 18 }} />
+      ) : kind === "traceroute" ? (
+        <RouteRounded sx={{ fontSize: 18 }} />
+      ) : (
+        <NetworkPingRounded sx={{ fontSize: 18 }} />
+      )}
     </Box>
   );
 }
 
+/** The transport a Task actually runs, never a silent ICMP default for DNS. */
+function protocolLabel(task: Task): string {
+  if (task.kind === "dns") {
+    const transport = task.spec.dns?.transport ?? task.plan.targets[0]?.dns?.transport ?? "udp";
+    return dnsTransportLabel(transport);
+  }
+  return (task.plan.effective.l4_packet_type || "icmp").toUpperCase();
+}
+
+function resolverList(task: Task): string {
+  const planned = task.spec.dns?.resolvers?.map((resolver) => resolver.address) ?? [];
+  if (planned.length > 0) return planned.join(", ");
+  const fromPlan = task.plan.targets.map((target) => target.dns?.resolver).filter((resolver): resolver is string => Boolean(resolver));
+  return Array.from(new Set(fromPlan)).join(", ");
+}
+
 function targetList(task: Task): string {
-  return task.plan.targets.map((target) => target.input).join(", ");
+  if (task.kind !== "dns") return task.plan.targets.map((target) => target.input).join(", ");
+  // The Hub expands every name against every resolver: group by name and list its resolvers.
+  const groups = new Map<string, string[]>();
+  for (const target of task.plan.targets) {
+    const resolvers = groups.get(target.input) ?? [];
+    const resolver = target.dns?.resolver;
+    if (resolver && !resolvers.includes(resolver)) resolvers.push(resolver);
+    groups.set(target.input, resolvers);
+  }
+  return Array.from(groups.entries())
+    .map(([query, resolvers]) => (resolvers.length > 0 ? `${query} @ ${resolvers.join(", ")}` : query))
+    .join(" · ");
 }
 
 // Collapsed: one row of metadata. No event stream is opened until expanded.
 function CollapsedTask(props: { task: Task; onToggle: () => void }) {
   const { task, onToggle } = props;
-  const protocol = (task.plan.effective.l4_packet_type || "icmp").toUpperCase();
+  const protocol = protocolLabel(task);
   return (
     <Card component="article" sx={{ "&:hover": { borderColor: "var(--cp-border-strong)" } }}>
       <ButtonBase
@@ -90,7 +126,7 @@ function CollapsedTask(props: { task: Task; onToggle: () => void }) {
         <Box sx={{ minWidth: 0, flex: 1 }}>
           <Stack direction="row" spacing={1} alignItems="center">
             <Typography sx={{ fontWeight: 600, textTransform: "capitalize" }}>{task.kind}</Typography>
-            {protocol !== "ICMP" && (
+            {(task.kind === "dns" || protocol !== "ICMP") && (
               <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
                 {protocol}
               </Typography>
@@ -155,10 +191,11 @@ function ExpandedTask(props: {
   const reconnecting = !terminal && connection === "reconnecting";
   const effective = task.plan.effective;
   const traceroute = task.kind === "traceroute";
+  const dns = task.kind === "dns";
 
   const pingResults = useMemo(
-    () => (traceroute ? undefined : aggregatePingEvents(task, events)),
-    [traceroute, task, events],
+    () => (traceroute || dns ? undefined : aggregatePingEvents(task, events)),
+    [traceroute, dns, task, events],
   );
   const matrix = useMemo(
     () => (pingResults ? buildPingMatrix(task, pingResults, orientation) : undefined),
@@ -171,6 +208,14 @@ function ExpandedTask(props: {
   const traceModel = useMemo(
     () => (traceResults ? buildTraceroute(task, traceResults) : undefined),
     [traceResults, task],
+  );
+  const dnsResults = useMemo(
+    () => (dns ? aggregateDNSEvents(task, events) : undefined),
+    [dns, task, events],
+  );
+  const dnsModel = useMemo(
+    () => (dnsResults ? buildDNSModel(task, dnsResults) : undefined),
+    [dnsResults, task],
   );
 
   const handleCancel = async () => {
@@ -187,7 +232,7 @@ function ExpandedTask(props: {
 
   const copyText = async () => {
     setMenuAnchor(null);
-    const text = matrix ? matrixToText(matrix) : traceModel ? tracerouteToText(traceModel) : "";
+    const text = matrix ? matrixToText(matrix) : traceModel ? tracerouteToText(traceModel) : dnsModel ? dnsToText(dnsModel) : "";
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
@@ -206,15 +251,21 @@ function ExpandedTask(props: {
     ["Probes", effective.count === -1 ? "continuous" : String(effective.count)],
     ["Interval", formatDuration(effective.interval_ms)],
     ["Timeout", formatDuration(effective.pkt_timeout_ms)],
-    ["Protocol", (effective.l4_packet_type || "icmp").toUpperCase()],
+    ["Protocol", protocolLabel(task)],
   ];
   if (traceroute) {
     detailRows.push(["First TTL", String(effective.first_ttl ?? 1)], ["Max hops", String(effective.max_hops ?? 30)]);
   }
+  if (dns) {
+    detailRows.push(
+      ["Query type", (task.spec.dns?.query_type ?? task.plan.targets[0]?.dns?.query_type ?? "a").toUpperCase()],
+      ["Resolvers", resolverList(task)],
+    );
+  }
   if (streamError) detailRows.push(["Stream", streamError]);
 
   const probes = effective.count === -1 ? "continuous" : `${effective.count} probes each`;
-  const summary = `from ${countLabel(task.plan.sources.length, "location")} · ${probes} · ${formatDuration(effective.interval_ms)} apart · ${(effective.l4_packet_type || "icmp").toUpperCase()}`;
+  const summary = `from ${countLabel(task.plan.sources.length, "location")} · ${probes} · ${formatDuration(effective.interval_ms)} apart · ${protocolLabel(task)}`;
 
   return (
     <Card component="article" aria-label={`${task.kind} task`}>
@@ -296,6 +347,8 @@ function ExpandedTask(props: {
           />
         ) : traceResults ? (
           <TracerouteView task={task} results={traceResults} />
+        ) : dnsModel ? (
+          <DNSView model={dnsModel} finished={terminal} />
         ) : null}
       </Box>
 

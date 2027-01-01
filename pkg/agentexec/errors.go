@@ -26,6 +26,9 @@ func (e *Executor) appendCellError(ctx context.Context, created task.Task, cell 
 	if err != nil {
 		return err
 	}
+	if created.Kind == task.KindDNS {
+		return e.appendDNSResult(ctx, created, cell, sample, dnsPayload(target, e.now()), task.Outcome{Status: "error"}, probeErr)
+	}
 	payload := task.ProbePayload{ProtocolSeq: 1, RTTNS: []int64{}, Replies: []task.ProbeReply{}}
 	if created.Kind == task.KindTraceroute {
 		payload.Hop = created.Plan.Effective.FirstTTL

@@ -177,7 +177,7 @@ func TestMCPDiscoverAndTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantTools := []string{"ip-query", "ping", "task-cancel", "task-get", "traceroute"}
+	wantTools := []string{"dns", "ip-query", "ping", "task-cancel", "task-get", "traceroute"}
 	gotTools := make([]string, 0, len(toolList.Tools))
 	for _, tool := range toolList.Tools {
 		gotTools = append(gotTools, tool.Name)

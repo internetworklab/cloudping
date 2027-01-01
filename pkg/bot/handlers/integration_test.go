@@ -20,7 +20,7 @@ import (
 func TestCommandHandlerWithRealTaskAPIAndNDJSON(t *testing.T) {
 	store := task.NewMemoryStore()
 	hub := taskapi.New(store, taskapi.Config{
-		Sources:  source.StaticProvider{{SourceID: "mock-source", NodeName: "mock-source", Capabilities: []string{"ping", "traceroute"}}},
+		Sources:  source.StaticProvider{{SourceID: "mock-source", NodeName: "mock-source", Capabilities: []string{"ping", "traceroute", "dns"}}},
 		Executor: &taskmock.Executor{Store: store}, HeartbeatInterval: time.Hour,
 	})
 	defer hub.Close()
@@ -38,6 +38,7 @@ func TestCommandHandlerWithRealTaskAPIAndNDJSON(t *testing.T) {
 	}{
 		{name: "Ping", command: pkgcli.BatchCommandPing, text: "/ping --source=mock-source --transport=ndjson --count=0 --interval=1ms --timeout=10ms 192.0.2.1", want: "1 packets transmitted, 1 received, 0.0% packet loss"},
 		{name: "Traceroute", command: pkgcli.BatchCommandTraceroute, text: "/traceroute --source=mock-source --transport=ndjson --count=1 --max-hops=3 --interval=1ms --timeout=10ms 192.0.2.1", want: "hop-2.mock.invalid"},
+		{name: "DNS", command: pkgcli.BatchCommandDNS, text: "/dns --source=mock-source --transport=ndjson --count=1 --interval=1ms --timeout=10ms --query-type=txt --resolver=1.1.1.1 example.com", want: "answer=mock TXT answer"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			frame := handler.execute(context.Background(), &models.Message{Text: test.text}, test.command)

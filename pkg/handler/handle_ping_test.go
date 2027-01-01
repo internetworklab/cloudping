@@ -43,7 +43,7 @@ func TestPingHandlerDomainRespondRangeLeavesOtherProtocolsUnchanged(t *testing.T
 
 func TestPingHandlerProbeRejectsTCPDomainBeforeProbe(t *testing.T) {
 	tcp := pinger.L4ProtoTCP
-	handler := &PingHandler{DomainRespondRange: []regexp.Regexp{*regexp.MustCompile(`^allowed\.example$`)}}
+	handler := &PingHandler{DomainRespondRange: []regexp.Regexp{*regexp.MustCompile(`^allowed\.example$`)}, CounterStore: dnsTestCounterStore}
 	events := handler.Probe(context.Background(), &pinger.SimplePingRequest{
 		L4PacketType: &tcp, Targets: []string{"denied.example:443"},
 	})

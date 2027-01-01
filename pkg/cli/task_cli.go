@@ -47,6 +47,7 @@ type TaskCLICmd struct {
 	Sources SourcesCmd   `cmd:"sources" help:"List measurement sources"`
 	Ping    TaskPingCmd  `cmd:"ping" help:"Ping a host through CloudPing"`
 	Trace   TaskTraceCmd `cmd:"" name:"traceroute" aliases:"trace,mtr" help:"Trace the route to a host through CloudPing"`
+	DNS     TaskDNSCmd   `cmd:"dns" help:"Resolve names through CloudPing"`
 }
 
 func (c *TaskCLICmd) resolvedHubURL() string {

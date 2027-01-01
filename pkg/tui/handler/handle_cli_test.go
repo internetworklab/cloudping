@@ -17,15 +17,17 @@ import (
 )
 
 type fakeTaskClient struct {
+	kind      task.Kind
 	spec      task.Spec
 	subscribe func(context.Context, taskclient.Transport, func(task.StreamMessage) error, taskclient.SubscribeProgress) (taskclient.SubscribeReport, error)
 }
 
 func (c *fakeTaskClient) Sources(context.Context) ([]source.Info, error) {
-	return []source.Info{{NodeName: "S1", Capabilities: []string{"ping", "tcp"}}}, nil
+	return []source.Info{{NodeName: "S1", Capabilities: []string{"ping", "tcp", "dns"}}}, nil
 }
 
 func (c *fakeTaskClient) CreateTask(_ context.Context, kind task.Kind, spec task.Spec) (task.Task, error) {
+	c.kind = kind
 	c.spec = spec
 	return task.NewTask("http-task", task.Owner{OwnerID: "subject:test", Subject: "test"}, kind, spec, nil, time.Now())
 }
@@ -123,6 +125,46 @@ func TestCLIHandlerTCPPingUsesSharedBoundedRunner(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Body.String(), "TCP PING [2001:db8::1]:443 from S1") {
 		t.Fatalf("HTTP TCP frame = %q", recorder.Body.String())
+	}
+}
+
+func TestBatchCommandDNSAndHTTPBoundary(t *testing.T) {
+	command, args, err := batchCommand([]string{"dns", "--resolver=1.1.1.1", "example.com"})
+	if err != nil || command != pkgcli.BatchCommandDNS || len(args) != 2 {
+		t.Fatalf("DNS batch command = %q, args = %v, error = %v", command, args, err)
+	}
+	handler, client := newTestCLIHandler()
+	request := httptest.NewRequest(http.MethodPost, "/cli", strings.NewReader("http example.com"))
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadRequest || client.kind != "" || !strings.Contains(recorder.Body.String(), "unsupported command") || !strings.Contains(recorder.Body.String(), "dns") {
+		t.Fatalf("HTTP command response = %d %q, created kind = %q", recorder.Code, recorder.Body.String(), client.kind)
+	}
+}
+
+func TestCLIHandlerDNSUsesSharedBoundedRunner(t *testing.T) {
+	handler, client := newTestCLIHandler()
+	request := httptest.NewRequest(http.MethodPost, "/cli", strings.NewReader("dns --count=0 --query-type=txt --source=S1 --resolver=1.1.1.1 example.com"))
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if client.kind != task.KindDNS || client.spec.Count != 1 || len(client.spec.Targets) != 1 || client.spec.Targets[0].Input != "example.com" {
+		t.Fatalf("DNS kind/spec = %q %+v", client.kind, client.spec)
+	}
+	if client.spec.DNS == nil || client.spec.DNS.QueryType != task.DNSQueryTypeTXT || client.spec.DNS.Transport != task.DNSTransportUDP || len(client.spec.DNS.Resolvers) != 1 || client.spec.DNS.Resolvers[0].Address != "1.1.1.1" {
+		t.Fatalf("DNS parameters = %+v", client.spec.DNS)
+	}
+}
+
+func TestCLIHandlerDNSRejectsMultipleQueryNames(t *testing.T) {
+	handler, client := newTestCLIHandler()
+	request := httptest.NewRequest(http.MethodPost, "/cli", strings.NewReader("dns --resolver=1.1.1.1 one.example two.example"))
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusBadRequest || client.kind != "" || !strings.Contains(recorder.Body.String(), "exactly one query name") {
+		t.Fatalf("DNS error response = %d %q, created kind = %q", recorder.Code, recorder.Body.String(), client.kind)
 	}
 }
 

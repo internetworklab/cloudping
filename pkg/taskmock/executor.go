@@ -52,7 +52,7 @@ func wait(ctx context.Context, duration time.Duration) error {
 	}
 }
 
-func (e *Executor) append(ctx context.Context, created task.Task, cell task.Cell, sample int64, observation int64, final bool, eventType string, outcome task.Outcome, payload Payload, probeErr *task.Error) error {
+func (e *Executor) append(ctx context.Context, created task.Task, cell task.Cell, sample int64, observation int64, final bool, eventType string, outcome task.Outcome, payload any, probeErr *task.Error) error {
 	source := created.Plan.Sources[0]
 	target := created.Plan.Targets[0]
 	for _, candidate := range created.Plan.Sources {
@@ -76,7 +76,7 @@ func (e *Executor) append(ctx context.Context, created task.Task, cell task.Cell
 		Category: task.CategoryProbe, Type: eventType, OccurredAt: &now, ReceivedAt: now, AgentEventID: &agentEventID,
 		Source: &source, Target: &target, Cell: &task.CellPosition{CellKey: cell.CellKey, SampleSeq: sample},
 		Operation: &task.Operation{OperationID: task.OperationID(created.TaskID, cell.CellKey, sample), ObservationSeq: observation, Final: final},
-		Outcome:   &outcome, MatrixEligible: created.Kind == task.KindPing, Payload: encoded, Error: probeErr, Warnings: []task.Error{},
+		Outcome:   &outcome, MatrixEligible: created.Kind == task.KindPing || created.Kind == task.KindDNS, Payload: encoded, Error: probeErr, Warnings: []task.Error{},
 	})
 	return err
 }
@@ -197,6 +197,55 @@ func (e *Executor) executeTraceroute(ctx context.Context, created task.Task, cel
 	return nil
 }
 
+func mockDNSAnswers(queryType string) []string {
+	switch queryType {
+	case task.DNSQueryTypeA:
+		return []string{"192.0.2.1"}
+	case task.DNSQueryTypeAAAA:
+		return []string{"2001:db8::1"}
+	case task.DNSQueryTypeMX:
+		return []string{"mail.mock.invalid (pref=10)"}
+	case task.DNSQueryTypeNS:
+		return []string{"ns.mock.invalid"}
+	case task.DNSQueryTypeTXT:
+		return []string{"mock TXT answer"}
+	default:
+		return []string{"target.mock.invalid"}
+	}
+}
+
+func (e *Executor) executeDNS(ctx context.Context, created task.Task, cell task.Cell) error {
+	target := targetForCell(created, cell)
+	if target.DNS == nil {
+		return fmt.Errorf("mock DNS target %s has no DNS metadata", target.TargetID)
+	}
+	for round := 0; round < created.Plan.Effective.Count; round++ {
+		if round > 0 {
+			if err := wait(ctx, time.Duration(created.Plan.Effective.IntervalMS)*time.Millisecond); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		sample, err := e.Store.AllocateSampleSeq(ctx, created.TaskID, cell.CellKey)
+		if err != nil {
+			return err
+		}
+		elapsed := time.Millisecond
+		rttMS := float64(1)
+		payload := task.DNSResultPayload{
+			Resolver: target.DNS.Resolver, Query: target.Input, QueryType: target.DNS.QueryType,
+			Transport: target.DNS.Transport, ServerName: target.DNS.ServerName, Rcode: "NOERROR",
+			Answers: mockDNSAnswers(target.DNS.QueryType), ElapsedNS: elapsed.Nanoseconds(), StartedAt: e.now(),
+		}
+		if err := e.append(ctx, created, cell, sample, 0, true, "probe.dns.result.v1", task.Outcome{Status: "ok", RTTMS: &rttMS}, payload, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (e *Executor) Execute(ctx context.Context, created task.Task) error {
 	if e == nil || e.Store == nil {
 		return fmt.Errorf("mock executor store is required")
@@ -211,6 +260,8 @@ func (e *Executor) Execute(ctx context.Context, created task.Task) error {
 			err = e.executePing(ctx, created, cell)
 		case task.KindTraceroute:
 			err = e.executeTraceroute(ctx, created, cell)
+		case task.KindDNS:
+			err = e.executeDNS(ctx, created, cell)
 		default:
 			err = fmt.Errorf("mock executor does not support task kind %q", created.Kind)
 		}

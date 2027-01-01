@@ -57,7 +57,7 @@ type TracerouteArgs struct {
 }
 
 type TaskArgs struct {
-	TaskID         string `json:"task_id" jsonschema:"The durable Task identifier returned by ping or traceroute."`
+	TaskID         string `json:"task_id" jsonschema:"The durable Task identifier returned by ping, traceroute, or dns."`
 	AfterStreamSeq int64  `json:"after_stream_seq,omitempty" jsonschema:"Exclusive committed event cursor for pagination. Defaults to 0."`
 	Limit          int    `json:"limit,omitempty" jsonschema:"Maximum events in this page, from 1 to 512. Defaults to 512."`
 }
@@ -344,9 +344,22 @@ func (s *server) selectSources(ctx context.Context, requested []string, protocol
 	if err != nil {
 		return nil, err
 	}
+	requiredCapabilities := []string{"ping"}
+	if protocol == string(task.KindDNS) {
+		requiredCapabilities = []string{string(task.KindDNS)}
+	} else if protocol != "icmp" {
+		requiredCapabilities = append(requiredCapabilities, protocol)
+	}
 	available := make(map[string]struct{}, len(page.Items))
 	for _, info := range page.Items {
-		if !slices.Contains(info.Capabilities, "ping") || (protocol != "icmp" && !slices.Contains(info.Capabilities, protocol)) {
+		capable := true
+		for _, capability := range requiredCapabilities {
+			if !slices.Contains(info.Capabilities, capability) {
+				capable = false
+				break
+			}
+		}
+		if !capable {
 			continue
 		}
 		available[info.NodeName] = struct{}{}

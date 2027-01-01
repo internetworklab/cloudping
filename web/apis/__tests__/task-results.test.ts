@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { aggregatePingEvents, aggregateTracerouteEvents } from "../task-results";
-import type { ProbeReply, TaskError } from "../task-types";
-import { probeEvent, taskFixture, tcpReply, tcpTaskFixture } from "./fixtures";
+import { aggregateDNSEvents, aggregatePingEvents, aggregateTracerouteEvents } from "../task-results";
+import type { ProbeReply, TaskError, TaskEvent } from "../task-types";
+import { dnsEvent, dnsTaskFixture, probeEvent, taskFixture, tcpReply, tcpTaskFixture } from "./fixtures";
 
 const firstPeer: ProbeReply = {
   peer: "192.0.2.1", rdns: "first.example", last_hop: true, received_ttl: 52, size: 64,
@@ -138,5 +138,90 @@ describe("TCP Ping aggregation", () => {
     expect(result.cells[0].samples[0].outcomes[0]).toMatchObject({ status: "error", error: { code: "agent_unavailable" } });
     expect(result.cells[0].receivedSamples).toBe(0);
     expect(result.cells[0].minRTT).toBeUndefined();
+  });
+});
+
+describe("DNS aggregation", () => {
+  const task = dnsTaskFixture();
+  const timeoutError: TaskError = {
+    code: "dns_reply_timeout", message: "the DNS resolver did not respond before the query deadline",
+    source: "agent", attribution: "unknown", confidence: "unattributed", stage: "receive",
+    scope: "observation", terminal: true, retry_hint: "unknown",
+  };
+
+  it("keeps every planned cell and orders rounds by sample sequence", () => {
+    const result = aggregateDNSEvents(task, [
+      dnsEvent({ task, seq: 1, sample: 2, payload: { rcode: "NOERROR", answers: ["1.2.3.4"], elapsed_ns: 20_000_000 } }),
+      dnsEvent({ task, seq: 2, sample: 1, payload: { rcode: "NOERROR", answers: ["1.2.3.4", "5.6.7.8"], elapsed_ns: 10_000_000 } }),
+      dnsEvent({ task, seq: 3, sourceIndex: 1, targetIndex: 1, sample: 1, status: "nxdomain", payload: { rcode: "NXDOMAIN", elapsed_ns: 5_000_000 } }),
+    ]);
+    expect(result.issues).toEqual([]);
+    expect(result.cells).toHaveLength(4);
+    const first = result.cells[0];
+    expect(first.samples.map((sample) => sample.sampleSeq)).toEqual([1, 2]);
+    expect(first.samples[0].results[0]).toMatchObject({
+      query: "example.com", resolver: "1.1.1.1:53", queryType: "a", transport: "udp",
+      rcode: "NOERROR", answers: ["1.2.3.4", "5.6.7.8"], elapsedMS: 10, status: "ok", final: true,
+    });
+    expect(first.dns).toEqual({ resolver: "1.1.1.1:53", query_type: "a", transport: "udp" });
+    expect(first.repliedSamples).toBe(2);
+    expect(first.minElapsedMS).toBe(10);
+    expect(first.maxElapsedMS).toBe(20);
+    const other = result.cells.find((cell) => cell.cellKey === "source-b/T000002");
+    expect(other?.samples[0].results[0]).toMatchObject({ status: "nxdomain", rcode: "NXDOMAIN" });
+    // NXDOMAIN is a measurement result, not a platform failure.
+    expect(other?.samples[0].results[0].error).toBeUndefined();
+    expect(other?.repliedSamples).toBe(1);
+  });
+
+  it("keeps structured errors and truncated answers without failing the cell", () => {
+    const result = aggregateDNSEvents(task, [
+      dnsEvent({ task, seq: 1, sample: 1, status: "timeout", error: timeoutError, payload: { elapsed_ns: 3_000_000_000 } }),
+      dnsEvent({ task, seq: 2, sample: 2, payload: { rcode: "NOERROR", answers: ["1.2.3.4"], answers_truncated: true, elapsed_ns: 12_000_000 } }),
+    ]);
+    const first = result.cells[0];
+    expect(first.samples[0].results[0]).toMatchObject({ status: "timeout", error: { code: "dns_reply_timeout" } });
+    expect(first.samples[1].results[0].answersTruncated).toBe(true);
+    // A timeout is not a reply, so the latency statistics only cover answered rounds.
+    expect(first.repliedSamples).toBe(1);
+    expect(first.minElapsedMS).toBe(12);
+    expect(first.maxElapsedMS).toBe(12);
+  });
+
+  it("keeps a cell-level error as a result without answers", () => {
+    const result = aggregateDNSEvents(task, [
+      dnsEvent({
+        task, seq: 1, sample: 1, status: "error",
+        error: {
+          ...timeoutError, code: "agent_unavailable", scope: "cell",
+          message: "the source agent is unavailable or lacks the required DNS capability",
+        },
+      }),
+    ]);
+    expect(result.cells[0].samples[0].results[0]).toMatchObject({ status: "error", answers: [], error: { code: "agent_unavailable" } });
+    expect(result.cells[0].repliedSamples).toBe(0);
+    expect(result.cells[0].minElapsedMS).toBeUndefined();
+  });
+
+  it("reports malformed and foreign events as issues instead of dropping the cell", () => {
+    const result = aggregateDNSEvents(task, [
+      dnsEvent({ task, seq: 1, sample: 1, payload: { answers: "1.2.3.4" } as never }),
+      dnsEvent({ task, seq: 2, sample: 2, type: "probe.icmp.result.v1" }),
+      dnsEvent({ task, seq: 3, sample: 3, payload: { rcode: "NOERROR", answers: ["1.2.3.4"], elapsed_ns: 1_000_000 } }),
+    ]);
+    expect(result.issues).toHaveLength(2);
+    expect(result.issues[0]).toContain("answers must be an array of strings");
+    expect(result.issues[1]).toContain("unsupported DNS probe event type");
+    expect(result.cells[0].samples.map((sample) => sample.sampleSeq)).toEqual([3]);
+  });
+
+  it("never accepts a Ping payload for a DNS result", () => {
+    const pingShaped: TaskEvent = {
+      ...dnsEvent({ task, seq: 1, sample: 1 }),
+      payload: { protocol_seq: 1, rtt_ns: [1_000_000], replies: [] },
+    };
+    const result = aggregateDNSEvents(task, [pingShaped]);
+    expect(result.issues[0]).toContain("resolver, query, query_type and transport are required");
+    expect(result.cells[0].samples).toEqual([]);
   });
 });

@@ -20,7 +20,7 @@ func newRealTaskAPIHandler(t *testing.T) (*CLIHandler, func()) {
 	t.Helper()
 	store := task.NewMemoryStore()
 	hub := taskapi.New(store, taskapi.Config{
-		Sources:  source.StaticProvider{{SourceID: "mock-source", NodeName: "mock-source", Capabilities: []string{"ping", "traceroute"}}},
+		Sources:  source.StaticProvider{{SourceID: "mock-source", NodeName: "mock-source", Capabilities: []string{"ping", "traceroute", "dns"}}},
 		Executor: &taskmock.Executor{Store: store}, HeartbeatInterval: time.Hour,
 	})
 	server := httptest.NewServer(http.StripPrefix("/api", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +42,7 @@ func TestCLIHandlerWithRealTaskAPIAndNDJSON(t *testing.T) {
 	}{
 		{name: "Ping", command: "ping --source=mock-source --transport=ndjson --count=2 --interval=1ms --timeout=10ms 192.0.2.1", contains: []string{"64 bytes from 192.0.2.1", "2 packets transmitted, 2 received, 0.0% packet loss"}},
 		{name: "Traceroute", command: "traceroute --source=mock-source --transport=ndjson --count=1 --max-hops=3 --interval=1ms --timeout=10ms 192.0.2.1", contains: []string{"traceroute to 192.0.2.1 from mock-source", "hop-2.mock.invalid", "Stats (Rx/Tx/Loss)"}},
+		{name: "DNS", command: "dns --source=mock-source --transport=ndjson --count=1 --interval=1ms --timeout=10ms --resolver=1.1.1.1 example.com", contains: []string{"query=example.com type=a resolver=1.1.1.1:53 transport=udp", "answer=192.0.2.1"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			handler, cleanup := newRealTaskAPIHandler(t)
@@ -62,6 +63,23 @@ func TestCLIHandlerWithRealTaskAPIAndNDJSON(t *testing.T) {
 				t.Fatalf("non-plain output leaked:\n%s", body)
 			}
 		})
+	}
+}
+
+func TestMailHandlerDNSWithRealTaskAPIAndNDJSON(t *testing.T) {
+	handler, cleanup := newRealTaskAPIHandler(t)
+	defer cleanup()
+	mime := "From: sender@example.com\r\nTo: cli@example.com\r\nSubject: DNS\r\nContent-Type: text/plain; charset=utf-8\r\n\r\ndns --source=mock-source --transport=ndjson --count=1 --interval=1ms --timeout=10ms --query-type=txt --resolver=1.1.1.1 example.com\r\n"
+	request := httptest.NewRequest(http.MethodPost, "/mail", strings.NewReader(mime))
+	recorder := httptest.NewRecorder()
+	emailHandler := &WithEmailHandler{Next: handler}
+	emailHandler.ServeHTTP(recorder, request)
+	body := recorder.Body.String()
+	if recorder.Code != http.StatusOK || recorder.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
+		t.Fatalf("DNS mail response = %d %q %s", recorder.Code, recorder.Header().Get("Content-Type"), body)
+	}
+	if !strings.Contains(body, "type=txt") || !strings.Contains(body, "answer=mock TXT answer") || strings.Contains(body, "\x1b") {
+		t.Fatalf("DNS mail body = %q", body)
 	}
 }
 

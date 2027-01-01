@@ -41,7 +41,8 @@ export async function listRecentTasks(limit = 50, signal?: AbortSignal): Promise
     `${TASK_API_ROOT}/tasks?limit=${limit}`,
     { signal },
   );
-  return page.items.filter((task) => task.kind === "ping" || task.kind === "traceroute");
+  // DNS Tasks are restored with everything else; HTTP has no Web surface yet.
+  return page.items.filter((task) => task.kind === "ping" || task.kind === "traceroute" || task.kind === "dns");
 }
 
 export function mergeRestoredTasks(restored: Task[], current: Task[]): Task[] {

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cancelTask, createTask, listRecentTasks, listSources, mergeRestoredTasks } from "../task-client";
 import { createTaskRequest, initialProbeTaskDraft } from "../task-request";
-import { taskFixture } from "./fixtures";
+import { dnsTaskFixture, taskFixture } from "./fixtures";
 
 const request = createTaskRequest({ ...initialProbeTaskDraft, sources: ["source-a"], targetsInput: "one.example" });
 
@@ -19,13 +19,34 @@ describe("Task HTTP client", () => {
     }));
   });
 
-  it("uses Source DTOs and restores only supported recent Tasks", async () => {
-    const unsupported = { ...taskFixture(), task_id: "dns-task", kind: "dns" };
+  it("uses Source DTOs, restores DNS Tasks and still hides HTTP", async () => {
+    const dns = { ...taskFixture(), task_id: "dns-task", kind: "dns" };
+    const http = { ...taskFixture(), task_id: "http-task", kind: "http" };
     vi.stubGlobal("fetch", vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({ items: [{ source_id: "source-a", node_name: "source-a", capabilities: ["ping"] }] })))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [taskFixture(), unsupported] }))));
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: [taskFixture(), dns, http] }))));
     expect(await listSources()).toHaveLength(1);
-    expect((await listRecentTasks()).map((task) => task.task_id)).toEqual(["task-1"]);
+    expect((await listRecentTasks()).map((task) => task.task_id)).toEqual(["task-1", "dns-task"]);
+  });
+
+  it("posts a DNS Task with spec.dns and no L4 fields", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(dnsTaskFixture()), { status: 201 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const dnsRequest = createTaskRequest({
+      ...initialProbeTaskDraft,
+      kind: "dns",
+      sources: ["source-a"],
+      targetsInput: "example.com",
+      dnsResolvers: "1.1.1.1",
+    });
+    await createTask(dnsRequest, "submission-2");
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.kind).toBe("dns");
+    expect(body.spec.targets).toEqual([{ kind: "dns", input: "example.com" }]);
+    expect(body.spec.dns).toEqual({ resolvers: [{ address: "1.1.1.1" }], query_type: "a", transport: "udp" });
+    expect(body.spec).not.toHaveProperty("l4_packet_type");
+    expect(body.spec).not.toHaveProperty("prefer_v4");
+    expect(body.spec).not.toHaveProperty("first_ttl");
   });
 
   it("requests real remote cancellation rather than local deletion", async () => {

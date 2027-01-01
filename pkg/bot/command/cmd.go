@@ -94,6 +94,7 @@ func (cmd *BotCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	b.RegisterHandlerRegexp(bot.HandlerTypeMessageText, regexp.MustCompile(`^/start`), pkgbothandlers.HandleStart)
 	b.RegisterHandlerRegexp(bot.HandlerTypeMessageText, regexp.MustCompile(`^/ping`), commandHandler.HandlePing)
 	b.RegisterHandlerRegexp(bot.HandlerTypeMessageText, regexp.MustCompile(`^/(trace|traceroute)`), commandHandler.HandleTraceroute)
+	b.RegisterHandlerRegexp(bot.HandlerTypeMessageText, regexp.MustCompile(`^/dns`), commandHandler.HandleDNS)
 	b.RegisterHandlerRegexp(bot.HandlerTypeMessageText, regexp.MustCompile(`^/uptime`), uptimeHandler.HandleUptime)
 	b.RegisterHandlerRegexp(bot.HandlerTypeMessageText, regexp.MustCompile(`^/token`), tokenHandler.HandleToken)
 	b.RegisterHandlerRegexp(bot.HandlerTypeMessageText, regexp.MustCompile(`^/version`), versionHandler.HandleVersion)
@@ -106,6 +107,7 @@ func (cmd *BotCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		{Command: "/ping", Description: "Usage: /ping " + commandHandler.GetPingUsage()},
 		{Command: "/trace", Description: "Usage: /trace " + commandHandler.GetTracerouteUsage()},
 		{Command: "/traceroute", Description: "Usage: /traceroute " + commandHandler.GetTracerouteUsage()},
+		{Command: "/dns", Description: "Usage: /dns " + commandHandler.GetDNSUsage()},
 		{Command: "/version", Description: "Show build version information"},
 		{Command: "/list", Description: "List available sources"},
 		{Command: "/uptime", Description: "Show bot uptime"},

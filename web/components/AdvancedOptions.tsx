@@ -52,7 +52,7 @@ export function OptionsTrigger(props: { summary: string; open: boolean; onToggle
   );
 }
 
-function Field(props: { label: string; children: React.ReactNode }) {
+export function Field(props: { label: string; children: React.ReactNode }) {
   return (
     <Box>
       <Typography
@@ -66,7 +66,7 @@ function Field(props: { label: string; children: React.ReactNode }) {
   );
 }
 
-function NumberField(props: {
+export function NumberField(props: {
   value: string;
   onChange: (value: string) => void;
   min: number;

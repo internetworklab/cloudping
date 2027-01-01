@@ -3,6 +3,7 @@ package taskmock
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -47,5 +48,68 @@ func TestExecutorEmitsUnifiedTCPEvents(t *testing.T) {
 	}
 	if page.Items[4].Outcome.Status != "timeout" || page.Items[4].Error.Code != "reply_timeout" {
 		t.Fatalf("mock TCP timeout = %+v", page.Items[4])
+	}
+}
+
+func TestExecutorEmitsDNSResultsForExpandedCells(t *testing.T) {
+	store := task.NewMemoryStore()
+	created, err := task.NewTask("mock-dns", task.Owner{OwnerID: "subject:test", Subject: "test"}, task.KindDNS, task.Spec{
+		Sources: []task.SourceSpec{{NodeName: "agent-a"}},
+		Targets: []task.TargetSpec{{Kind: "dns", Input: "example.com"}},
+		Count:   2, IntervalMS: 1, PacketTimeoutMS: 100,
+		DNS: &task.DNSSpec{Resolvers: []task.DNSResolverSpec{{Address: "192.0.2.1"}, {Address: "192.0.2.2"}}, QueryType: task.DNSQueryTypeTXT},
+	}, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateTask(context.Background(), created, "mock-dns-key", "hash"); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&Executor{Store: store}).Execute(context.Background(), created); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.ReadEvents(context.Background(), task.EventQuery{TaskID: created.TaskID, Category: task.CategoryProbe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 4 {
+		t.Fatalf("DNS probe events = %d, want 4", len(page.Items))
+	}
+	seen := make(map[string]bool)
+	for _, event := range page.Items {
+		if event.Type != "probe.dns.result.v1" || !event.MatrixEligible || event.Operation == nil || !event.Operation.Final {
+			t.Fatalf("mock DNS event = %+v", event)
+		}
+		var payload task.DNSResultPayload
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Rcode != "NOERROR" || payload.QueryType != task.DNSQueryTypeTXT || len(payload.Answers) != 1 || payload.ElapsedNS != int64(time.Millisecond) {
+			t.Fatalf("mock DNS payload = %+v", payload)
+		}
+		seen[event.Operation.OperationID] = true
+	}
+	if len(seen) != 4 {
+		t.Fatalf("unique DNS operations = %d, want 4", len(seen))
+	}
+}
+
+func TestExecutorDNSPropagatesCancellation(t *testing.T) {
+	store := task.NewMemoryStore()
+	created, err := task.NewTask("cancelled-dns", task.Owner{OwnerID: "subject:test", Subject: "test"}, task.KindDNS, task.Spec{
+		Sources: []task.SourceSpec{{NodeName: "agent-a"}}, Targets: []task.TargetSpec{{Kind: "dns", Input: "example.com"}},
+		DNS: &task.DNSSpec{Resolvers: []task.DNSResolverSpec{{Address: "192.0.2.1"}}},
+	}, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateTask(context.Background(), created, "cancelled-dns-key", "hash"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = (&Executor{Store: store}).Execute(ctx, created)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("DNS cancellation error = %v", err)
 	}
 }

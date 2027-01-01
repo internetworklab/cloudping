@@ -1,5 +1,28 @@
-export type ProbeTaskKind = "ping" | "traceroute";
+export type ProbeTaskKind = "ping" | "traceroute" | "dns";
 export type ProbeTransport = "icmp" | "udp" | "tcp";
+
+export type DNSQueryType = "a" | "aaaa" | "cname" | "mx" | "ns" | "ptr" | "txt";
+export type DNSTransport = "udp" | "tcp" | "tls" | "http/2" | "http/3";
+
+/** The Hub expands every query against every resolver into its own planned target. */
+export interface DNSResolverSpec {
+  address: string;
+  server_name?: string;
+}
+
+export interface DNSSpec {
+  resolvers: DNSResolverSpec[];
+  query_type?: DNSQueryType;
+  transport?: DNSTransport;
+}
+
+/** The planned, already expanded DNS identity of one target. */
+export interface DNSTarget {
+  resolver: string;
+  query_type: string;
+  transport: string;
+  server_name?: string;
+}
 
 export type TaskStatus =
   | "pending"
@@ -25,11 +48,12 @@ export interface SourceInfo {
 }
 
 export interface SourceSpec { node_name: string }
-export interface TargetSpec { kind: "host"; input: string }
+export interface TargetSpec { kind: "host" | "dns"; input: string }
 
 export interface TaskSpec {
   sources: SourceSpec[];
   targets: TargetSpec[];
+  dns?: DNSSpec;
   l4_packet_type?: ProbeTransport;
   count?: number;
   interval_ms?: number;
@@ -51,6 +75,7 @@ export interface TaskTarget {
   kind: string;
   input: string;
   canonical_target_key: string;
+  dns?: DNSTarget;
 }
 
 export interface TaskCell {
@@ -149,6 +174,22 @@ export interface ProbePayload {
   rtt_ns: number[];
   replies: ProbeReply[];
 }
+
+/** probe.dns.result.v1: one final result per query operation. */
+export interface DNSResultPayload {
+  resolver: string;
+  query: string;
+  query_type: string;
+  transport: string;
+  server_name?: string;
+  rcode?: string;
+  answers: string[];
+  answers_truncated?: boolean;
+  elapsed_ns: number;
+  started_at: string;
+}
+
+export const DNS_RESULT_EVENT_TYPE = "probe.dns.result.v1";
 
 export interface TaskEvent {
   schema_version: "1.0";

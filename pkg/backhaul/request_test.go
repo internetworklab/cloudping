@@ -1,8 +1,11 @@
 package backhaul
 
 import (
+	"encoding/json"
+	"reflect"
 	"testing"
 
+	"github.com/internetworklab/cloudping/pkg/dnsprobe"
 	"github.com/internetworklab/cloudping/pkg/pinger"
 )
 
@@ -42,5 +45,43 @@ func TestProbeRequestRejectsWrongSourceAndInvalidTTL(t *testing.T) {
 	valid.TTL = "not-a-ttl"
 	if _, err := valid.SimplePingRequest(); err == nil {
 		t.Fatal("invalid TTL accepted")
+	}
+}
+
+func TestProbeRequestDNSRoundTripPreservesLookupParameters(t *testing.T) {
+	timeout := int64(2750)
+	transport := dnsprobe.TransportTLS
+	l7 := pinger.L7ProtoDNS
+	original := pinger.SimplePingRequest{
+		From:         []string{"agent-a"},
+		L7PacketType: &l7,
+		DNSTargets: []dnsprobe.LookupParameter{{
+			CorrelationID: "source-0/target-1/resolver-2",
+			AddrPort:      "tls://127.0.0.1:8853",
+			Target:        "example.test",
+			TimeoutMs:     &timeout,
+			Transport:     &transport,
+			QueryType:     dnsprobe.DNSQueryTypeTXT,
+			DoTServerName: "resolver.test",
+		}},
+	}
+
+	encoded, err := json.Marshal(NewProbeRequest(original))
+	if err != nil {
+		t.Fatalf("marshal DNS probe request: %v", err)
+	}
+	var wire ProbeRequest
+	if err := json.Unmarshal(encoded, &wire); err != nil {
+		t.Fatalf("unmarshal DNS probe request: %v", err)
+	}
+	decoded, err := wire.SimplePingRequest()
+	if err != nil {
+		t.Fatalf("decode DNS probe request: %v", err)
+	}
+	if decoded.L7PacketType == nil || *decoded.L7PacketType != pinger.L7ProtoDNS {
+		t.Fatalf("L7 packet type was not preserved: %+v", decoded.L7PacketType)
+	}
+	if !reflect.DeepEqual(decoded.DNSTargets, original.DNSTargets) {
+		t.Fatalf("DNS lookup parameters changed during wire round trip:\n got: %+v\nwant: %+v", decoded.DNSTargets, original.DNSTargets)
 	}
 }

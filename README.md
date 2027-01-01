@@ -8,13 +8,13 @@ CloudPing is a web-based ping and traceroute tool that provides an easy-to-use i
 
 ## Features
 
-- Current `/api/v1` Task and Hub MCP support: Ping with ICMP, UDP, or TCP SYN, and Traceroute with ICMP or UDP
-- Agent-local probe implementations also include DNS (UDP, TCP, RFC7858 DoT, RFC8484 DoH) and HTTP/1.1, HTTP/2, and HTTP/3; these are not yet exposed through the current `/api/v1` Task API or MCP
+- Current `/api/v1` Task and Hub MCP support: Ping with ICMP, UDP, or TCP SYN, Traceroute with ICMP or UDP, and DNS over UDP, TCP, RFC7858 DoT, or RFC8484 DoH (HTTP/2 and HTTP/3)
+- Agent-local HTTP/1.1, HTTP/2, and HTTP/3 probe implementations are not yet exposed through the current `/api/v1` Task API or MCP
 - DN42 Dual Stack support, Internet support
 - Displaying IP information of many aspects, like ASN, Org name, City, Country, and probably Lat Lon
 - QUIC for hub-agent communication support and NAT-traversal
 - JWT authentication with multi-provider SSO login (GitHub, Google, Microsoft Entra ID, iEdon/Kioubit OIDC, and guest/visitor)
-- Telegram Bot (`/ping` and `/traceroute` use the `/api/v1` Task API)
+- Telegram Bot (`/ping`, `/traceroute`, and `/dns` use the `/api/v1` Task API)
 - Email Interface (Interact via Email)
 - Hub-hosted MCP (`/api/mcp`; stateless Streamable HTTP + JWT)
 - Multiple GeoIP/IPInfo provider support: IPInfo.io, IP2Location.io, IPRegistry.co, and MaxMind MMDB
@@ -29,11 +29,11 @@ Ping includes ICMP, UDP, and TCP SYN probing. TCP targets carry an explicit port
 
 | Client | Ping | Traceroute | DNS | HTTP | IPInfo Query | MRT Route Query |
 | --- | --- | --- | --- | --- | --- | --- |
-| Web | Y | Y | N | N | Y[1] | Y[2] |
-| CLI | Y | Y | N | N | Y[1] | N |
-| Bot | Y[3] | Y[3] | N | N | N | N |
-| TUI | Y[3] | Y[3] | N | N | N | N |
-| MCP | Y[5] | Y[5] | N | N | Y[4] | N |
+| Web | Y | Y | Y | N | Y[1] | Y[2] |
+| CLI | Y | Y | Y | N | Y[1] | N |
+| Bot | Y[3] | Y[3] | Y[3] | N | N | N |
+| TUI | Y[3] | Y[3] | Y[3] | N | N | N |
+| MCP | Y[5] | Y[5] | Y[5] | N | Y[4] | N |
 
 Some features remain unsupported because the project is in a transitional window of a broad, architecture-wide refactor, and migration is not yet complete.
 
@@ -41,9 +41,9 @@ Partial-support notes:
 
 - [1] Web and CLI accept multiple IPs per query, but only one logical provider group per request; users cannot fan out one query to every provider at once.
 - [2] Web exposes MRT only when `NEXT_PUBLIC_ENABLE_ROUTE_QUERY=true` is set at build time; the entry is hidden by default and requires a separately operated MRT service, PostgreSQL, and ingestion.
-- [3] Bot and TUI accept one target per measurement and use bounded, non-streaming execution: at most five Ping rounds, two Traceroute rounds, four sources, and 45 seconds, returning only the final text frame.
+- [3] Bot and TUI accept one target per measurement and use bounded, non-streaming execution: at most five Ping/DNS rounds, two Traceroute rounds, four sources, four DNS resolvers, and 45 seconds, returning only the final text frame.
 - [4] MCP accepts only one IP address per IPInfo query, although it can query selected or all providers.
-- [5] MCP measurements are bounded to at most four sources and four targets, five Ping rounds, two Traceroute rounds, and 45 seconds.
+- [5] MCP measurements are bounded to at most four sources and four targets, five Ping/DNS rounds, two Traceroute rounds, four DNS resolvers, and 45 seconds.
 
 ## Architecture
 
@@ -68,7 +68,7 @@ hub → dynamic IPInfo providers → configured upstreams or local MaxMind City/
 - The **hub** maintains the agent registry, authenticates API requests, and routes measurements. QUIC is the default signaling transport for agents, providers, and the task CLI; deployers can explicitly select WSS. Agent registration supports JWT-over-QUIC, mTLS-over-QUIC, and WebSocket control paths. Agents emit only raw probe observations; the hub performs best-effort rDNS/IPInfo enrichment with a configurable per-event budget (default `1s`).
 - **IPInfo providers** are independent software components registered with `globalping ipinfo register`. They use the same WSS/QUIC control entries and a dedicated `cloudping.ipinfo.v1` WebRTC DataChannel. Multiple instances can share one logical provider name; the hub distributes queries across connected instances using stable rendezvous hashing. See `docs/Hub-IPInfo注入与动态Provider设计.md`.
 - The **hub is the only Web/API process**. It serves the embedded Next.js static export, handles GitHub/other configured SSO and visitor sessions, validates JWTs, and exposes every dynamic public route below `/api`. `/login` is the static login page; login actions and profile/logout use `/api/login/*`. There is no `globalping web` command, gateway container, or separate Web image.
-- The **Web UI** supports Source selection and Ping/Traceroute Tasks, including ICMP, UDP, and TCP SYN Ping, with WebRTC DataChannel event recovery and explicit remote cancellation. The main thread owns RTC/DataChannel state; a Dedicated Worker obtains a short-lived `/api/login/wt-ticket`, tries `/api/wt` first, and falls back to `/api/ws` signaling. Events commit and ACK in cursor order; browsers do not fall back to NDJSON or polling. DNS and HTTP creation entries remain hidden, while IP and MRT queries are independent. The Task API retains HTTP NDJSON streaming for CLI and other non-browser clients.
+- The **Web UI** supports Source selection and Ping/Traceroute/DNS Tasks, including ICMP, UDP, and TCP SYN Ping plus UDP/TCP/DoT/DoH DNS, with WebRTC DataChannel event recovery and explicit remote cancellation. The main thread owns RTC/DataChannel state; a Dedicated Worker obtains a short-lived `/api/login/wt-ticket`, tries `/api/wt` first, and falls back to `/api/ws` signaling. Events commit and ACK in cursor order; browsers do not fall back to NDJSON or polling. HTTP creation remains hidden, while IP and MRT queries are independent. The Task API retains HTTP NDJSON streaming for CLI and other non-browser clients.
 - **TUI and Bot** use the shared `/api/v1` Task API. TUI provides `/cli` and `/mail`. CloudPing does not run an SMTP/IMAP server; the optional email chain is Cloudflare Email Routing → `workers/email` → TUI `/mail` → hub. The removed public `/ping` and `/conns` endpoints are not available.
 - **MCP** is hosted by the hub public listener at `/api/mcp`, inside the existing JWT/owner/rate-limit chain. There is no standalone MCP command/process, dedicated listener, or MCP upstream token. A dedicated MCP edge hostname exposes only `/api/mcp` and returns 404 for other paths.
 - **MRT Route Query** is not an agent-side probe. It requires a separately operated MRT service, PostgreSQL, and ingestion; the hub only provides an optional authenticated proxy. Its Web entry remains hidden by default until that service is restored.

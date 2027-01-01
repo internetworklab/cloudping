@@ -17,6 +17,7 @@ type BatchCommand string
 const (
 	BatchCommandPing       BatchCommand = "ping"
 	BatchCommandTraceroute BatchCommand = "traceroute"
+	BatchCommandDNS        BatchCommand = "dns"
 	BatchCommandSources    BatchCommand = "sources"
 )
 
@@ -26,6 +27,7 @@ type BatchLimits struct {
 	DefaultCount     int
 	MaxPingCount     int
 	MaxTraceCount    int
+	MaxDNSCount      int
 	MaxInterval      time.Duration
 	MaxPacketTimeout time.Duration
 	MaxHops          int
@@ -40,6 +42,7 @@ func DefaultBatchLimits() BatchLimits {
 		DefaultCount:     1,
 		MaxPingCount:     5,
 		MaxTraceCount:    2,
+		MaxDNSCount:      5,
 		MaxInterval:      time.Second,
 		MaxPacketTimeout: time.Second,
 		MaxHops:          30,
@@ -59,6 +62,9 @@ func (limits BatchLimits) withDefaults() BatchLimits {
 	}
 	if limits.MaxTraceCount <= 0 {
 		limits.MaxTraceCount = defaults.MaxTraceCount
+	}
+	if limits.MaxDNSCount <= 0 {
+		limits.MaxDNSCount = defaults.MaxDNSCount
 	}
 	if limits.MaxInterval <= 0 {
 		limits.MaxInterval = defaults.MaxInterval
@@ -204,6 +210,23 @@ func (r *TaskBatchRunner) Run(ctx context.Context, command BatchCommand, args []
 		if cmd.MaxHops > limits.MaxHops {
 			cmd.MaxHops = limits.MaxHops
 		}
+		execute = func(ctx context.Context, client TaskAPIClient) error {
+			return cmd.RunWithClient(ctx, client, out)
+		}
+	case BatchCommandDNS:
+		cmd := &TaskDNSCmd{}
+		help, err := parseBatchArgs(cmd, "dns", args, out)
+		if err != nil || help {
+			return err
+		}
+		if len(cmd.Targets) != 1 {
+			return &BatchUsageError{Err: fmt.Errorf("dns batch command accepts exactly one query name")}
+		}
+		clampBatchCount(&cmd.Count, limits.MaxDNSCount, limits.DefaultCount)
+		probe := cmd.probeFlags()
+		clampBatchProbe(&probe, limits)
+		cmd.applyProbeFlags(probe)
+		cmd.clampResolvers(maxBatchDNSResolvers)
 		execute = func(ctx context.Context, client TaskAPIClient) error {
 			return cmd.RunWithClient(ctx, client, out)
 		}

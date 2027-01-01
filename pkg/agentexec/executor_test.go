@@ -85,7 +85,7 @@ func newMockAgentWithKey(t *testing.T, registry *nodereg.ConnRegistry, key, name
 	}
 	if err := registry.SetAttributes(key, &nodereg.AttributesAnnouncementPayload{Attributes: nodereg.ConnectionAttributes{
 		nodereg.AttributeKeyNodeName: name, nodereg.AttributeKeyPingCapability: "true",
-		nodereg.AttributeKeySupportTCP:       "true",
+		nodereg.AttributeKeyDNSProbeCapability: "true", nodereg.AttributeKeySupportTCP: "true",
 		nodereg.AttributeKeyBackhaulProtocol: backhaul.ProtocolVersion, nodereg.AttributeKeyLivenessCheck: "true",
 	}}); err != nil {
 		t.Fatal(err)

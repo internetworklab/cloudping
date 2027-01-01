@@ -135,6 +135,9 @@ func responseError(created task.Task, reply raw.ICMPReceiveReply) (string, *task
 }
 
 func eventType(created task.Task) string {
+	if created.Kind == task.KindDNS {
+		return "probe.dns.result.v1"
+	}
 	if created.Kind == task.KindTraceroute {
 		return "probe.traceroute.hop.v1"
 	}

@@ -66,6 +66,8 @@ func batchCommand(args []string) (pkgcli.BatchCommand, []string, error) {
 		return pkgcli.BatchCommandPing, args[1:], nil
 	case "traceroute", "trace", "mtr":
 		return pkgcli.BatchCommandTraceroute, args[1:], nil
+	case "dns":
+		return pkgcli.BatchCommandDNS, args[1:], nil
 	case "list":
 		return pkgcli.BatchCommandSources, args[1:], nil
 	case "sources":
@@ -77,7 +79,7 @@ func batchCommand(args []string) (pkgcli.BatchCommand, []string, error) {
 		}
 		return pkgcli.BatchCommandSources, args[2:], nil
 	default:
-		return "", nil, fmt.Errorf("unsupported command %q; use ping, traceroute, list or version", args[0])
+		return "", nil, fmt.Errorf("unsupported command %q; use ping, traceroute, dns, list or version", args[0])
 	}
 }
 
@@ -133,7 +135,7 @@ func (handler *CLIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cliArgs[0] == "help" || cliArgs[0] == "--help" || cliArgs[0] == "-h" {
-		writeFrame(w, http.StatusOK, "Usage:\n  ping [flags] TARGET (use --tcp with HOST:PORT)\n  traceroute [flags] TARGET\n  list\n  sources ls\n  version", nil)
+		writeFrame(w, http.StatusOK, "Usage:\n  ping [flags] TARGET (use --tcp with HOST:PORT)\n  traceroute [flags] TARGET\n  dns [flags] --resolver RESOLVER TARGET\n  list\n  sources ls\n  version", nil)
 		return
 	}
 	command, args, err := batchCommand(cliArgs)

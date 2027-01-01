@@ -81,6 +81,7 @@ type TargetSpec struct {
 type Spec struct {
 	Sources         []SourceSpec `json:"sources" bson:"sources"`
 	Targets         []TargetSpec `json:"targets" bson:"targets"`
+	DNS             *DNSSpec     `json:"dns,omitempty" bson:"dns,omitempty"`
 	L4PacketType    string       `json:"l4_packet_type,omitempty" bson:"l4_packet_type,omitempty"`
 	Count           int          `json:"count,omitempty" bson:"count,omitempty"`
 	IntervalMS      int          `json:"interval_ms,omitempty" bson:"interval_ms,omitempty"`
@@ -98,10 +99,11 @@ type Source struct {
 }
 
 type Target struct {
-	TargetID           string `json:"target_id" bson:"target_id"`
-	Kind               string `json:"kind" bson:"kind"`
-	Input              string `json:"input" bson:"input"`
-	CanonicalTargetKey string `json:"canonical_target_key" bson:"canonical_target_key"`
+	TargetID           string     `json:"target_id" bson:"target_id"`
+	Kind               string     `json:"kind" bson:"kind"`
+	Input              string     `json:"input" bson:"input"`
+	CanonicalTargetKey string     `json:"canonical_target_key" bson:"canonical_target_key"`
+	DNS                *DNSTarget `json:"dns,omitempty" bson:"dns,omitempty"`
 }
 
 type Cell struct {
@@ -183,13 +185,22 @@ func NewTask(id string, owner Owner, kind Kind, spec Spec, client *Client, now t
 	default:
 		return Task{}, invalid("kind", "unsupported task kind")
 	}
+	if kind == KindDNS {
+		var err error
+		spec, err = normalizeDNSSpec(spec)
+		if err != nil {
+			return Task{}, err
+		}
+	} else if spec.DNS != nil {
+		return Task{}, invalid("spec.dns", "is only valid for DNS tasks")
+	}
 	if len(spec.Sources) == 0 {
 		return Task{}, invalid("spec.sources", "at least one source is required")
 	}
 	if len(spec.Targets) == 0 {
 		return Task{}, invalid("spec.targets", "at least one target is required")
 	}
-	if len(spec.Sources) > MaxTaskCells || len(spec.Targets) > MaxTaskCells || len(spec.Sources)*len(spec.Targets) > MaxTaskCells {
+	if len(spec.Sources) > MaxTaskCells || (kind != KindDNS && (len(spec.Targets) > MaxTaskCells || len(spec.Sources)*len(spec.Targets) > MaxTaskCells)) {
 		return Task{}, invalid("spec", fmt.Sprintf("plan exceeds %d cells", MaxTaskCells))
 	}
 	l4PacketType := spec.L4PacketType
@@ -219,8 +230,18 @@ func NewTask(id string, owner Owner, kind Kind, spec Spec, client *Client, now t
 		plan.Sources = append(plan.Sources, Source{SourceID: name, NodeName: name})
 	}
 
+	if kind == KindDNS {
+		expanded, err := expandDNSTargets(spec, len(plan.Sources))
+		if err != nil {
+			return Task{}, err
+		}
+		plan.Targets = expanded
+	}
 	seenTargets := make(map[string]struct{}, len(spec.Targets))
 	for i, input := range spec.Targets {
+		if kind == KindDNS {
+			break
+		}
 		var canonical, normalizedInput string
 		var err error
 		if tcpPing {
@@ -288,6 +309,9 @@ func NewTask(id string, owner Owner, kind Kind, spec Spec, client *Client, now t
 	}
 	if effective.IntervalMS < 1 || effective.IntervalMS > 3600000 {
 		return Task{}, invalid("spec.interval_ms", "must be between 1 and 3600000")
+	}
+	if kind == KindDNS && (effective.PacketTimeoutMS < MinDNSPacketTimeoutMS || effective.PacketTimeoutMS > MaxDNSPacketTimeoutMS) {
+		return Task{}, invalid("spec.pkt_timeout_ms", "must be between 10 and 10000 for DNS tasks")
 	}
 	if effective.PacketTimeoutMS < 1 || effective.PacketTimeoutMS > 600000 {
 		return Task{}, invalid("spec.pkt_timeout_ms", "must be between 1 and 600000")

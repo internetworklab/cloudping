@@ -1,11 +1,20 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { RouteQueryType } from "../../apis/types";
-import { defaultDraft, defaultProbeOptions, loadDraft, sanitizeDraft, saveDraft, type ComposerDraft } from "../draft";
+import {
+  defaultDNSOptions,
+  defaultDraft,
+  defaultProbeOptions,
+  loadDraft,
+  sanitizeDraft,
+  saveDraft,
+  type ComposerDraft,
+} from "../draft";
 
 const stored: ComposerDraft = {
   tool: "ping",
   sources: ["source-a"],
   options: { ...defaultProbeOptions, protocol: "tcp", count: "8", continuous: true },
+  dns: defaultDNSOptions,
   ipProviders: ["db-ip"],
   routeType: RouteQueryType.Origin_ASN,
 };
@@ -48,6 +57,37 @@ describe("sanitizeDraft", () => {
     });
     expect(sanitizeDraft({ tool: "ping", options: { protocol: "tcp" } })).toMatchObject({ options: { protocol: "tcp" } });
   });
+
+  it("keeps a DNS draft with its own query type, transport and resolvers", () => {
+    const dns: ComposerDraft = {
+      ...defaultDraft,
+      tool: "dns",
+      dns: { queryType: "mx", transport: "tls", resolvers: "1.1.1.1 dns.google" },
+    };
+    expect(sanitizeDraft(dns)).toEqual(dns);
+  });
+
+  it("never lets a DNS draft inherit continuous probes, an L4 protocol, TTL ranges or an IP preference", () => {
+    expect(sanitizeDraft({
+      tool: "dns",
+      options: { protocol: "tcp", ipVersion: "v6", continuous: true, count: "8", intervalMS: "500", timeoutMS: "2500", firstTTL: "3", maxHops: "9" },
+    })).toEqual({
+      ...defaultDraft,
+      tool: "dns",
+      // Only the bounded parameters DNS shares with Ping survive.
+      options: { ...defaultProbeOptions, count: "8", intervalMS: "500", timeoutMS: "2500" },
+    });
+  });
+
+  it("defaults a DNS draft to plain UDP and A records and repairs unknown values", () => {
+    expect(sanitizeDraft({ tool: "dns" }).dns).toEqual(defaultDNSOptions);
+    expect(sanitizeDraft({ tool: "dns", dns: { queryType: "any", transport: "quic", resolvers: 7 } }).dns).toEqual(defaultDNSOptions);
+    expect(sanitizeDraft({ tool: "dns", dns: { queryType: "txt", transport: "http/3", resolvers: "https://1.1.1.1/dns-query" } }).dns).toEqual({
+      queryType: "txt",
+      transport: "http/3",
+      resolvers: "https://1.1.1.1/dns-query",
+    });
+  });
 });
 
 describe("loadDraft and saveDraft", () => {
@@ -85,5 +125,15 @@ describe("loadDraft and saveDraft", () => {
     expect(loadDraft()).toMatchObject({ tool: "traceroute", sources: ["source-b"], options: { protocol: "icmp" } });
     values.set("cloudping.composer.v2", "{not json");
     expect(loadDraft()).toBe(defaultDraft);
+  });
+
+  it("restores a draft stored before DNS existed", () => {
+    withWindow();
+    values.set("cloudping.composer.v2", JSON.stringify({ tool: "ping", sources: ["source-a"], options: { protocol: "udp" } }));
+    expect(loadDraft()).toEqual({
+      ...defaultDraft,
+      sources: ["source-a"],
+      options: { ...defaultProbeOptions, protocol: "udp" },
+    });
   });
 });

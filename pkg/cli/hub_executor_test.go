@@ -54,3 +54,21 @@ func TestHubRequiresMongoDBBeforeStartingListeners(t *testing.T) {
 		t.Fatalf("empty MongoDB environment name error = %v", err)
 	}
 }
+
+func TestMockTaskSourcesAdvertiseDNS(t *testing.T) {
+	sources, err := newMockTaskSources([]string{"mock-a", "mock-a", " mock-b "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 2 {
+		t.Fatalf("mock sources = %+v, want two unique sources", sources)
+	}
+	for _, item := range sources {
+		if !hasSourceCapability(item, "ping") || !hasSourceCapability(item, "udp") || !hasSourceCapability(item, "dns") {
+			t.Fatalf("mock source %q capabilities = %v", item.NodeName, item.Capabilities)
+		}
+	}
+	if _, err := newMockTaskSources([]string{" "}); err == nil || !strings.Contains(err.Error(), "cannot be empty") {
+		t.Fatalf("empty mock source error = %v", err)
+	}
+}

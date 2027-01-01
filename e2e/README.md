@@ -4,6 +4,8 @@
 
 本目录验证持久化 Task 的最小垂直切片，不启动独立 Web 进程或浏览器，不执行真实 ICMP/TCP 网络探测，也不依赖公网 STUN/TURN。被测服务端是 `taskapi.Hub` 的真实 HTTP 与 Pion WebRTC 路由，测试公共入口统一挂载在 `/api`；`globalping hub` 必须配置可用的 `CLOUDPING_MONGODB_URI` 才能启动并挂载该 handler。测试默认使用进程内 `task.MemoryStore`，无环境变量、Docker 或外部 MongoDB 即可完整运行；显式设置 `CLOUDPING_TEST_MONGODB_URI` 时，同一套用例切换为真实 `taskmongo.Store`。mock executor 和可编程 probe runner 直接调用与生产 hub 相同的 Store、backhaul 与 executor 接口，因此测试重点是事件提交、订阅协议、访问适配器和恢复语义，而不是实际网络测量。
 
+`dns_task_test.go` 是上述可编程 runner 的例外：它通过真实 `PingHandler`/`DNSPinger` 向 loopback 动态端口的本地 UDP DNS server 发查询，DNS wire 查询也只访问 loopback。
+
 除 Pion mock UA 外，`task_cli_test.go` 还运行真实 `globalping cli` 命令实现：默认/强制 WebRTC DataChannel 优先，NDJSON 使用同一 Task 和游标回退。CLI 作为主动 offerer，client-side ICE servers 为空；生产 hub 使用公网 UDPMux host candidate，本目录则只使用 loopback candidate。测试不会把文档地址上的 mock 结果描述为真实网络测量。
 
 ## 拓扑
@@ -49,9 +51,17 @@ Pion mock UA ── QUIC/WSS Trickle ICE ──> taskapi.Hub ── task.Store
 - `mtr` 是 `traceroute` 的别名，复用 `kind=traceroute`，每个 `sample_seq` 是一轮路由测量；输出 hop 级 Rx/Tx/Loss 和 peer RTT，不另造 MTR 命令类型、renderer 或事件协议。CLI 的 Ping／Traceroute 统一以 `-c 0` 表示持续执行并拒绝负数，持续 Traceroute E2E 验证中断后进入 cancelled。
 - `traceroute_cli_test.go` 使用可编程 Agent、生产 executor 和真实动态 IPInfo DataChannel mock，覆盖同 hop 多 IP、额外 observation、最新 timeout 指示与后续 reply 洗白，以及 Provider rDNS／ASN／位置注入后的表格输出。
 
+### DNS Task 真实本地查询
+
+- `dns_task_test.go` 使用真实 Pion WebRTC backhaul、生产 `agentexec` 和真实 `PingHandler`/`DNSPinger`；两个自包含 UDP resolver 均绑定 `127.0.0.1` 动态端口，不依赖公网、Docker、证书或外部秘密。
+- HTTP Task API 创建两轮、双 resolver 的 A 查询，检查 `kind=dns`、resolver 展开后的 spec/plan、`CapabilityDNSProbe` 对应的 `dns` Source 能力、operation/correlation identity，以及每个结果的 rcode、answers、elapsed 和 `sample_seq`。主 resolver 返回两条 A 答案，次 resolver 返回 NXDOMAIN；两者都完成且整个 Task 为 completed。
+- 同一完成日志从游标 2 经真实 WebRTC DataChannel 和有界 NDJSON replay，逐条核对事件身份；最终 Keyframe 覆盖两个 cell，并保留各自第二轮结果。
+- CLI 分别以 WebRTC 执行 TXT、以 NDJSON 执行 PTR，检查实际答案、输出和持久化。另有真实 JWT validator／测试 token 保护的生产 `/api/mcp` 验收，覆盖无 token 401、DNS 工具发现、执行返回与 Store 事件一致性。
+- 不应答的本地查询产生 `timeout` observation 和 `dns_reply_timeout`，但 Task 为 completed；长 Task 的显式 HTTP 取消经 backhaul 传到真实 PingHandler，最终状态为 cancelled，且未伪造查询结果。HTTP Task 不在本用例范围内。
+
 ### Hub MCP 2026-07-28 全链路验收
 
-- `mcp_acceptance_test.go` 的 `TestMCPFullAcceptance` 使用真实 JWT validator 和测试 token、官方 Go SDK、公共 `/api/mcp`、生产 `agentexec`、动态 IPInfo Service/registry/backhaul 与可编程 Probe Agent。覆盖无 token／错误 token 401、`server/discover` 与 `resultType=complete`、五个工具、Source/Task/IPInfo 资源、Ping/Traceroute 富化与持久化、owner 隔离和运行中显式取消。
+- `mcp_acceptance_test.go` 的 `TestMCPFullAcceptance` 使用真实 JWT validator 和测试 token、官方 Go SDK、公共 `/api/mcp`、生产 `agentexec`、动态 IPInfo Service/registry/backhaul 与可编程 Probe Agent。覆盖无 token／错误 token 401、`server/discover` 与 `resultType=complete`、工具发现、Source/Task/IPInfo 资源、Ping/Traceroute 富化与持久化、owner 隔离和运行中显式取消；DNS 的真实本地查询见上一节。
 - 同一验收还经真实 `/api/v1`＋JWT 创建 513 个 probe 事件，验证 512＋剩余事件分页、resource 游标、事件身份和精确 watermark；Provider 的 RDNS 在 resolver 为空时也必须保留。
 - `mcp_test.go` 继续以真实 Pion backhaul 验证生产 Agent 的 MCP Ping 路径。
 - `mcp_process_acceptance_test.go` 的 `TestMCPHubProcessAcceptance` 在真实 Mongo 模式下构建并启动真实 `globalping hub` 子进程，验证公共 `/api/mcp` 的 discovery、Ping、Sources 和无／错 token 401；未设置 `CLOUDPING_TEST_MONGODB_URI` 时明确 skip，运行 `./e2e/run-mongodb.sh` 时实际执行，不启动独立 MCP 进程。

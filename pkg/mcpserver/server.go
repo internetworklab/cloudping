@@ -64,7 +64,7 @@ func newServer(config Config) (*mcp.Server, error) {
 		Name: "cloudping-hub", Title: "CloudPing Hub", Version: config.Version,
 		WebsiteURL: "https://github.com/internetworklab/cloudping",
 	}, &mcp.ServerOptions{
-		Instructions:              "Run bounded CloudPing measurements and inspect their durable Tasks. Ping and traceroute wait for the terminal Task state; unfinished Tasks are cancelled after 45 seconds. Use task-cancel to stop a Task earlier. Read cloudping://sources before selecting from sources explicitly.",
+		Instructions:              "Run bounded CloudPing measurements and inspect their durable Tasks. Ping, traceroute, and DNS wait for the terminal Task state; unfinished Tasks are cancelled after 45 seconds. Use task-cancel to stop a Task earlier. Read cloudping://sources before selecting from sources explicitly.",
 		SupportedProtocolVersions: []string{ProtocolVersion},
 		SetCacheable: func(_ context.Context, _ mcp.Request, cacheable *mcp.Cacheable) {
 			cacheable.TTLMs = 0
@@ -78,6 +78,7 @@ func newServer(config Config) (*mcp.Server, error) {
 
 	mcp.AddTool(srv, &mcp.Tool{Name: "ping", Description: "Run a bounded ICMP, UDP, or TCP ping Task and return its terminal Task and committed v1 events."}, s.ping)
 	mcp.AddTool(srv, &mcp.Tool{Name: "traceroute", Description: "Run a bounded traceroute Task and return its terminal Task and committed v1 events."}, s.traceroute)
+	mcp.AddTool(srv, &mcp.Tool{Name: "dns", Description: "Run a bounded DNS Task over UDP, TCP, DoT, or explicitly requested DoH and return its terminal Task and committed v1 events. Use DoH (http/2 or http/3) only when the user explicitly asks for secure DNS."}, s.dns)
 	mcp.AddTool(srv, &mcp.Tool{Name: "task-get", Description: "Read an owned Task and one bounded page of committed events using after_stream_seq and limit."}, s.taskGet)
 	mcp.AddTool(srv, &mcp.Tool{Name: "task-cancel", Description: "Explicitly cancel an owned Task and its real Hub executor."}, s.taskCancel)
 	mcp.AddTool(srv, &mcp.Tool{Name: "ip-query", Description: "Query IPInfo through the providers connected to this Hub."}, s.ipQuery)

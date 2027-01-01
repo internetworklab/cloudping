@@ -221,5 +221,5 @@ web/
 - 不做世界地图（v0 有）：数据密度不如矩阵，且移动端成本高。
 - 不做分享链接：Task API 按 owner 隔离，没有公开只读路由。
 - 文本复制先做；PNG 导出作为后续项。
-- DNS / HTTP 入口继续隐藏，等服务端 Task 能力完成后再接入同一套 Composer。
+- DNS 已接入同一套 Composer、Task 恢复和结果卡片，支持域名×resolver、A/AAAA/CNAME/MX/NS/PTR/TXT、UDP/TCP/DoT/DoH、多轮结果和文本复制；主操作始终位于选项面板之后。HTTP 入口继续隐藏，等服务端 Task 能力完成后再接入。
 - MRT 路由查询的入口和结果页已按同一套设计系统重做，但本地没有 MRT 服务，未用真实数据验证；入口仍由 `NEXT_PUBLIC_ENABLE_ROUTE_QUERY` 控制。

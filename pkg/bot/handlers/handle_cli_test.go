@@ -16,14 +16,16 @@ import (
 )
 
 type fakeTaskClient struct {
+	kind task.Kind
 	spec task.Spec
 }
 
 func (c *fakeTaskClient) Sources(context.Context) ([]source.Info, error) {
-	return []source.Info{{NodeName: "S1", Capabilities: []string{"ping", "tcp"}}}, nil
+	return []source.Info{{NodeName: "S1", Capabilities: []string{"ping", "tcp", "dns"}}}, nil
 }
 
 func (c *fakeTaskClient) CreateTask(_ context.Context, kind task.Kind, spec task.Spec) (task.Task, error) {
+	c.kind = kind
 	c.spec = spec
 	return task.NewTask("telegram-task", task.Owner{OwnerID: "subject:test", Subject: "test"}, kind, spec, nil, time.Now())
 }
@@ -93,6 +95,38 @@ func TestCommandHandlerTCPPingUsesBoundedSharedRunner(t *testing.T) {
 	usage := handler.GetPingUsage()
 	if !strings.Contains(usage, "--tcp") || !strings.Contains(usage, "HOST:PORT") {
 		t.Fatalf("Telegram Ping usage = %q", usage)
+	}
+}
+
+func TestCommandHandlerDNSUsesBoundedSharedRunner(t *testing.T) {
+	client := &fakeTaskClient{}
+	handler := &CommandHandler{Runner: &pkgcli.TaskBatchRunner{Client: client}}
+	message := &models.Message{Text: "/dns --count=99 --query-type=txt --source=S1 --resolver=1.1.1.1 example.com"}
+	frame := handler.execute(context.Background(), message, pkgcli.BatchCommandDNS)
+	if client.kind != task.KindDNS || client.spec.Count != 5 || len(client.spec.Targets) != 1 || client.spec.Targets[0].Input != "example.com" {
+		t.Fatalf("Telegram DNS kind/spec = %q %+v", client.kind, client.spec)
+	}
+	if client.spec.DNS == nil || client.spec.DNS.QueryType != task.DNSQueryTypeTXT || client.spec.DNS.Transport != task.DNSTransportUDP || len(client.spec.DNS.Resolvers) != 1 || client.spec.DNS.Resolvers[0].Address != "1.1.1.1" {
+		t.Fatalf("Telegram DNS parameters = %+v", client.spec.DNS)
+	}
+	if strings.Contains(frame, "Error:") {
+		t.Fatalf("Telegram DNS frame = %q", frame)
+	}
+	usage := handler.GetDNSUsage()
+	for _, expected := range []string{"--resolver", "--query-type", "--dns-transport", "TARGET"} {
+		if !strings.Contains(usage, expected) {
+			t.Fatalf("Telegram DNS usage %q missing %q", usage, expected)
+		}
+	}
+}
+
+func TestCommandHandlerDNSRejectsMultipleQueryNames(t *testing.T) {
+	client := &fakeTaskClient{}
+	handler := &CommandHandler{Runner: &pkgcli.TaskBatchRunner{Client: client}}
+	message := &models.Message{Text: "/dns --resolver=1.1.1.1 one.example two.example"}
+	frame := handler.execute(context.Background(), message, pkgcli.BatchCommandDNS)
+	if client.kind != "" || !strings.Contains(frame, "Error:") || !strings.Contains(frame, "exactly one query name") {
+		t.Fatalf("Telegram DNS error = %q, created kind = %q", frame, client.kind)
 	}
 }
 

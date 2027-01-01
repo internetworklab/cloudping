@@ -2,8 +2,11 @@ package agent
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/internetworklab/cloudping/pkg/dnsprobe"
 	"github.com/internetworklab/cloudping/pkg/nodereg"
 	"github.com/internetworklab/cloudping/pkg/pinger"
 )
@@ -54,5 +57,38 @@ func TestNewDefaultAgentHasRealBackhaulCapabilities(t *testing.T) {
 		if instance.NodeAttributes[key] == "" {
 			t.Errorf("default capability %s is missing", key)
 		}
+	}
+}
+
+func TestLocalProbeRunnerPropagatesDNSLookupErrors(t *testing.T) {
+	runner := NewLocalProbeRunner(LocalProbeConfig{})
+	l7 := pinger.L7ProtoDNS
+	events := runner.Probe(context.Background(), &pinger.SimplePingRequest{
+		L7PacketType: &l7,
+		DNSTargets: []dnsprobe.LookupParameter{{
+			AddrPort:  "127.0.0.1:53",
+			Target:    "example.test",
+			QueryType: dnsprobe.DNSQueryType("invalid"),
+		}},
+	})
+
+	select {
+	case event, ok := <-events:
+		if !ok {
+			t.Fatal("local agent DNS probe closed without an error event")
+		}
+		if event.Error == nil || event.Err == nil || !strings.Contains(*event.Err, "query type") {
+			t.Fatalf("local agent DNS error event = %+v", event)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for local agent DNS error")
+	}
+	select {
+	case _, ok := <-events:
+		if ok {
+			t.Fatal("local agent DNS probe emitted more than one terminal error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("local agent DNS probe did not close after the error")
 	}
 }

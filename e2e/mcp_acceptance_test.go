@@ -515,7 +515,7 @@ func TestMCPFullAcceptance(t *testing.T) {
 		toolNames = append(toolNames, tool.Name)
 	}
 	slices.Sort(toolNames)
-	if !slices.Equal(toolNames, []string{"ip-query", "ping", "task-cancel", "task-get", "traceroute"}) {
+	if !slices.Equal(toolNames, []string{"dns", "ip-query", "ping", "task-cancel", "task-get", "traceroute"}) {
 		t.Fatalf("MCP tools = %v", toolNames)
 	}
 	resources, err := session.ListResources(ctx, nil)

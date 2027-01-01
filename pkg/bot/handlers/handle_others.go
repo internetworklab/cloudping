@@ -24,7 +24,7 @@ func HandleLegacyCallback(ctx context.Context, b *bot.Bot, update *models.Update
 	}
 	if _, err := b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
 		CallbackQueryID: update.CallbackQuery.ID,
-		Text:            "This button is from an older command. Please send a new /ping or /traceroute command.",
+		Text:            "This button is from an older command. Please send a new /ping, /traceroute or /dns command.",
 	}); err != nil {
 		log.Printf("failed to answer legacy callback: %v", err)
 	}

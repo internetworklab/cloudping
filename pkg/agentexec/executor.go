@@ -42,17 +42,19 @@ func (e *Executor) NormalizeSpec(ctx context.Context, kind task.Kind, spec task.
 	if err := ctx.Err(); err != nil {
 		return task.Spec{}, err
 	}
-	if kind != task.KindPing && kind != task.KindTraceroute {
+	if kind != task.KindPing && kind != task.KindTraceroute && kind != task.KindDNS {
 		return spec, nil
 	}
-	if spec.L4PacketType == "" {
-		spec.L4PacketType = "icmp"
-	}
-	if kind == task.KindTraceroute && spec.L4PacketType == "tcp" {
-		return task.Spec{}, validation("spec.l4_packet_type", "agent executor does not support TCP traceroute")
-	}
-	if spec.L4PacketType != "icmp" && spec.L4PacketType != "udp" && spec.L4PacketType != "tcp" {
-		return task.Spec{}, validation("spec.l4_packet_type", "agent executor supports icmp, udp or tcp")
+	if kind != task.KindDNS {
+		if spec.L4PacketType == "" {
+			spec.L4PacketType = "icmp"
+		}
+		if kind == task.KindTraceroute && spec.L4PacketType == "tcp" {
+			return task.Spec{}, validation("spec.l4_packet_type", "agent executor does not support TCP traceroute")
+		}
+		if spec.L4PacketType != "icmp" && spec.L4PacketType != "udp" && spec.L4PacketType != "tcp" {
+			return task.Spec{}, validation("spec.l4_packet_type", "agent executor supports icmp, udp or tcp")
+		}
 	}
 	if spec.PreferV4 && spec.PreferV6 {
 		return task.Spec{}, validation("spec", "prefer_v4 and prefer_v6 are mutually exclusive")
@@ -97,11 +99,11 @@ func (e *Executor) NormalizeSpec(ctx context.Context, kind task.Kind, spec task.
 			spec.Count = *e.PktCountClamp
 		}
 	}
-	_, err := task.NewTask("normalization-check", task.Owner{OwnerID: "subject:normalization", Subject: "normalization"}, kind, spec, nil, time.Now())
+	checked, err := task.NewTask("normalization-check", task.Owner{OwnerID: "subject:normalization", Subject: "normalization"}, kind, spec, nil, time.Now())
 	if err != nil {
 		return task.Spec{}, err
 	}
-	return spec, nil
+	return checked.Spec, nil
 }
 
 func (e *Executor) remotePinger(ctx context.Context, created task.Task, cell task.Cell, totalPkts int, ttl pinger.TTLGenerator) (pinger.Pinger, bool, error) {
@@ -167,6 +169,8 @@ func (e *Executor) executeCell(ctx context.Context, created task.Task, cell task
 		return e.executePingCell(ctx, created, cell)
 	case task.KindTraceroute:
 		return e.executeTracerouteCell(ctx, created, cell)
+	case task.KindDNS:
+		return e.executeDNSCell(ctx, created, cell)
 	default:
 		return fmt.Errorf("agent executor does not support task kind %q", created.Kind)
 	}

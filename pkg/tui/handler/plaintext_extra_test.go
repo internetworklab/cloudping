@@ -27,3 +27,14 @@ func TestCLIHandlerHelpAndErrorsStayReadablePlainText(t *testing.T) {
 		t.Fatalf("ANSI escaped into error response: %q", recorder.Body.String())
 	}
 }
+
+func TestCLIHandlerHelpIncludesDNSButNotHTTP(t *testing.T) {
+	handler, _ := newTestCLIHandler()
+	request := httptest.NewRequest(http.MethodPost, "/cli", strings.NewReader("help"))
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	body := recorder.Body.String()
+	if recorder.Code != http.StatusOK || !strings.Contains(body, "dns [flags] --resolver RESOLVER TARGET") || strings.Contains(body, "http") {
+		t.Fatalf("help response = %d %q", recorder.Code, body)
+	}
+}

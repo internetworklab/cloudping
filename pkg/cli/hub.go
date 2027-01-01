@@ -378,19 +378,10 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 			MinPktInterval:          minPktInterval, MaxPktTimeout: maxPktTimeout, PktCountClamp: hubCmd.PktCountClamp,
 		}
 	case "mock":
-		mockSources := make(source.StaticProvider, 0, len(hubCmd.MockTaskSources))
-		seen := make(map[string]struct{}, len(hubCmd.MockTaskSources))
-		for _, name := range hubCmd.MockTaskSources {
-			name = strings.TrimSpace(name)
-			if name == "" {
-				_ = store.Close(context.Background())
-				return fmt.Errorf("mock Task source cannot be empty")
-			}
-			if _, ok := seen[name]; ok {
-				continue
-			}
-			seen[name] = struct{}{}
-			mockSources = append(mockSources, source.Info{SourceID: name, NodeName: name, Capabilities: []string{"ping", "udp"}})
+		mockSources, err := newMockTaskSources(hubCmd.MockTaskSources)
+		if err != nil {
+			_ = store.Close(context.Background())
+			return err
 		}
 		sourceProvider = mockSources
 		executor = &taskmock.Executor{Store: store}
@@ -527,4 +518,21 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	case err := <-serveErrors:
 		return err
 	}
+}
+
+func newMockTaskSources(names []string) (source.StaticProvider, error) {
+	mockSources := make(source.StaticProvider, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, fmt.Errorf("mock Task source cannot be empty")
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		mockSources = append(mockSources, source.Info{SourceID: name, NodeName: name, Capabilities: []string{"ping", "udp", "dns"}})
+	}
+	return mockSources, nil
 }

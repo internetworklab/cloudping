@@ -155,6 +155,10 @@ func (handler *CommandHandler) HandleTraceroute(ctx context.Context, b *telegram
 	handler.handle(ctx, b, update, pkgcli.BatchCommandTraceroute)
 }
 
+func (handler *CommandHandler) HandleDNS(ctx context.Context, b *telegram.Bot, update *models.Update) {
+	handler.handle(ctx, b, update, pkgcli.BatchCommandDNS)
+}
+
 func (handler *CommandHandler) HandleList(ctx context.Context, b *telegram.Bot, update *models.Update) {
 	handler.handle(ctx, b, update, pkgcli.BatchCommandSources)
 }
@@ -163,7 +167,7 @@ func HandleUnsupportedProbe(ctx context.Context, b *telegram.Bot, update *models
 	if update == nil || update.Message == nil {
 		return
 	}
-	text := "The /probe command is no longer supported. Use /ping or /traceroute."
+	text := "The /probe command is no longer supported. Use /ping, /traceroute or /dns."
 	sendPlainText(ctx, b, update.Message.Chat.ID, update.Message.ID, text)
 }
 
@@ -173,4 +177,8 @@ func (handler *CommandHandler) GetPingUsage() string {
 
 func (handler *CommandHandler) GetTracerouteUsage() string {
 	return "[--source NODE] [-4|-6] [-c ROUNDS] [--max-hops N] TARGET"
+}
+
+func (handler *CommandHandler) GetDNSUsage() string {
+	return "[--source NODE] [--query-type TYPE] [--dns-transport TRANSPORT] --resolver RESOLVER [--server-name RESOLVER=NAME] [-c COUNT] TARGET (bounded)"
 }

@@ -44,3 +44,18 @@ type ProbePayload struct {
 	RTTNS       []int64      `json:"rtt_ns"`
 	Replies     []ProbeReply `json:"replies"`
 }
+
+// DNSResultPayload is the final result of one DNS query operation. Answers is
+// bounded before persistence; AnswersTruncated reports omitted or shortened data.
+type DNSResultPayload struct {
+	Resolver         string    `json:"resolver"`
+	Query            string    `json:"query"`
+	QueryType        string    `json:"query_type"`
+	Transport        string    `json:"transport"`
+	ServerName       string    `json:"server_name,omitempty"`
+	Rcode            string    `json:"rcode,omitempty"`
+	Answers          []string  `json:"answers"`
+	AnswersTruncated bool      `json:"answers_truncated,omitempty"`
+	ElapsedNS        int64     `json:"elapsed_ns"`
+	StartedAt        time.Time `json:"started_at"`
+}
