@@ -14,6 +14,8 @@ export interface SSOProvider {
   icon_data_url: string;
   /** Hub same-origin relative path. */
   start_url: string;
+  /** Ascending position of the login button; 0 when the Hub does not send one. */
+  sort_order: number;
 }
 
 export const SSO_PROVIDERS_URL = "/api/login/providers";
@@ -35,6 +37,10 @@ function isImageDataURL(value: unknown): value is string {
   return typeof value === "string" && /^data:image\//i.test(value);
 }
 
+function toSortOrder(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
 function isHubRelativePath(value: string): boolean {
   if (!value.startsWith("/")) return false;
   try {
@@ -52,6 +58,7 @@ function toSSOProvider(entry: unknown): SSOProvider | null {
   const displayName = entry["display_name"];
   const iconDataURL = entry["icon_data_url"];
   const startURL = entry["start_url"];
+  const sortOrder = entry["sort_order"];
   if (!isNonEmptyString(id) || !isNonEmptyString(type) || !isNonEmptyString(displayName)) return null;
   if (!isNonEmptyString(startURL) || !isHubRelativePath(startURL)) return null;
   return {
@@ -60,7 +67,15 @@ function toSSOProvider(entry: unknown): SSOProvider | null {
     display_name: displayName,
     icon_data_url: isImageDataURL(iconDataURL) ? iconDataURL : "",
     start_url: startURL,
+    sort_order: toSortOrder(sortOrder),
   };
+}
+
+// Ascending sort_order, then id by raw code-unit order: no locale rules and no display_name tie-break.
+function compareProviders(a: SSOProvider, b: SSOProvider): number {
+  if (a.sort_order !== b.sort_order) return a.sort_order < b.sort_order ? -1 : 1;
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? -1 : 1;
 }
 
 /** Maps the frozen `{"providers":[...]}` body; a wrong top-level shape is a load failure. */
@@ -78,7 +93,7 @@ export function parseSSOProviders(body: unknown): SSOProvider[] {
     seen.add(provider.id);
     providers.push(provider);
   }
-  return providers;
+  return providers.sort(compareProviders);
 }
 
 export async function fetchSSOProviders(signal?: AbortSignal): Promise<SSOProvider[]> {

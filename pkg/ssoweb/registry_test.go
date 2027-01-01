@@ -83,6 +83,27 @@ func TestRegistryPublishesAllProviderTypesWithoutSecrets(t *testing.T) {
 	}
 }
 
+func TestRegistrySortsProvidersByOrderThenID(t *testing.T) {
+	registry := newTestRegistry()
+	providers := testProviders()
+	orders := map[string]int{"visitor": 10, "github": 10, "google": 1, "entra": 10, "iedon": 5, "kioubit": 10}
+	for i := range providers {
+		providers[i].DisplayName = "Same display name"
+		providers[i].SortOrder = orders[providers[i].ID]
+	}
+	if err := registry.Apply(providers); err != nil {
+		t.Fatal(err)
+	}
+	response, _ := getProviders(t, registry)
+	wantIDs := []string{"google", "iedon", "entra", "github", "kioubit", "visitor"}
+	wantOrders := []int{1, 5, 10, 10, 10, 10}
+	for i, provider := range response.Providers {
+		if provider.ID != wantIDs[i] || provider.SortOrder != wantOrders[i] {
+			t.Fatalf("provider %d = %+v, want %s at order %d", i, provider, wantIDs[i], wantOrders[i])
+		}
+	}
+}
+
 func TestRegistryHotUpdateAndTypeChangeKeepsLastGoodSnapshot(t *testing.T) {
 	registry := newTestRegistry()
 	initial := testProviders()

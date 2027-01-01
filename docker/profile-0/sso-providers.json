@@ -4,6 +4,7 @@
       "id": "visitor",
       "type": "visitor",
       "display_name": "Visitor",
+            "sort_order": 10,
       "enabled": true,
       "config": {}
     }

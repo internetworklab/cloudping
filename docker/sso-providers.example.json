@@ -1,11 +1,11 @@
 {
   "providers": [
-    {"id":"github","type":"github","display_name":"GitHub","enabled":false,"config":{}},
-    {"id":"google","type":"google","display_name":"Google","enabled":false,"config":{}},
-    {"id":"entra","type":"entra_id","display_name":"Entra ID","enabled":false,"config":{}},
-    {"id":"iedon","type":"generic_oidc","display_name":"iEdon","enabled":false,"config":{"issuer_url":"https://auth.iedon.net"}},
-    {"id":"kioubit","type":"generic_oidc","display_name":"Kioubit","enabled":false,"config":{"issuer_url":"https://dn42.g-load.eu"}},
-    {"id":"generic","type":"generic_oidc","display_name":"Generic OIDC","enabled":false,"config":{"issuer_url":"https://idp.example.com/realms/main"}},
-    {"id":"visitor","type":"visitor","display_name":"Visitor","enabled":true,"config":{}}
+    {"id":"github","type":"github","display_name":"GitHub","sort_order":10,"enabled":false,"config":{}},
+    {"id":"google","type":"google","display_name":"Google","sort_order":20,"enabled":false,"config":{}},
+    {"id":"entra","type":"entra_id","display_name":"Entra ID","sort_order":30,"enabled":false,"config":{}},
+    {"id":"iedon","type":"generic_oidc","display_name":"iEdon","sort_order":40,"enabled":false,"config":{"issuer_url":"https://auth.iedon.net"}},
+    {"id":"kioubit","type":"generic_oidc","display_name":"Kioubit","sort_order":50,"enabled":false,"config":{"issuer_url":"https://dn42.g-load.eu"}},
+    {"id":"generic","type":"generic_oidc","display_name":"Generic OIDC","sort_order":60,"enabled":false,"config":{"issuer_url":"https://idp.example.com/realms/main"}},
+    {"id":"visitor","type":"visitor","display_name":"Visitor","sort_order":70,"enabled":true,"config":{}}
   ]
 }

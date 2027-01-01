@@ -179,7 +179,7 @@ func TestHubPublicRoutingAndLoginAuthentication(t *testing.T) {
 	if response.StatusCode != http.StatusOK || response.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("public providers = %d cache=%q", response.StatusCode, response.Header.Get("Cache-Control"))
 	}
-	for _, expected := range []string{"github", "google", "visitor", "start_url", "icon_data_url"} {
+	for _, expected := range []string{"github", "google", "visitor", "start_url", "icon_data_url", "sort_order"} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("public providers response missing %q: %s", expected, body)
 		}

@@ -21,6 +21,7 @@ const github: SSOProvider = {
   display_name: "GitHub",
   icon_data_url: "data:image/svg+xml;base64,PHN2Zy8+",
   start_url: "/api/login/as/github/start",
+  sort_order: 0,
 };
 const visitor: SSOProvider = {
   id: "visitor",
@@ -28,10 +29,15 @@ const visitor: SSOProvider = {
   display_name: "Visitor",
   icon_data_url: "data:image/svg+xml;base64,PHN2Zy8+",
   start_url: "/api/login/as/visitor",
+  sort_order: 0,
 };
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+}
+
+function ids(providers: SSOProvider[]): string[] {
+  return providers.map((provider) => provider.id);
 }
 
 afterEach(() => {
@@ -41,7 +47,7 @@ afterEach(() => {
 
 describe("fetchSSOProviders", () => {
   it("reads the Hub endpoint without caching and maps the providers", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ providers: [github, visitor] }));
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ providers: [visitor, github] }));
     vi.stubGlobal("fetch", fetchMock);
     expect(await fetchSSOProviders()).toEqual([github, visitor]);
     expect(fetchMock).toHaveBeenCalledWith("/api/login/providers", expect.objectContaining({ cache: "no-store" }));
@@ -76,14 +82,39 @@ describe("parseSSOProviders", () => {
     expect(parseSSOProviders({ providers: [] })).toEqual([]);
   });
 
-  it("maps the wire fields and keeps the Hub order", () => {
-    const okta = { id: "okta", type: "generic_oidc", display_name: "Okta", icon_data_url: "", start_url: "/api/login/as/okta/start" };
-    expect(parseSSOProviders({ providers: [visitor, okta, github] })).toEqual([visitor, okta, github]);
+  it("maps the wire fields and sorts by ascending sort_order", () => {
+    const okta = { ...github, id: "okta", type: "generic_oidc", display_name: "Okta", icon_data_url: "", start_url: "/api/login/as/okta/start", sort_order: 1 };
+    const first = { ...github, id: "first", sort_order: -10 };
+    expect(parseSSOProviders({ providers: [okta, visitor, first] })).toEqual([first, visitor, okta]);
+  });
+
+  it("orders equal sort_order by id with plain < > comparison", () => {
+    // Raw code units put "Zeta" before "alpha" and a shorter id before its extensions, whatever
+    // a locale would say; the display names are chosen to sort the other way.
+    const zeta = { ...github, id: "Zeta", display_name: "Zulu" };
+    const alpha = { ...github, id: "alpha", display_name: "Alpha" };
+    const extension = { ...github, id: "github-enterprise", display_name: "GitHub Enterprise" };
+    expect(ids(parseSSOProviders({ providers: [alpha, extension, zeta, github] })))
+      .toEqual(["Zeta", "alpha", "github", "github-enterprise"]);
+  });
+
+  it("treats a missing or unusable sort_order as 0", () => {
+    const legacy = { id: "legacy", type: "github", display_name: "Legacy", icon_data_url: "", start_url: "/api/login/as/legacy/start" };
+    const parsed = parseSSOProviders({ providers: [
+      { ...github, id: "positive", sort_order: 1 },
+      legacy,
+      { ...github, id: "string", sort_order: "3" },
+      { ...github, id: "null", sort_order: null },
+      { ...github, id: "explicit", sort_order: 0 },
+      { ...github, id: "negative", sort_order: -1 },
+    ] });
+    expect(ids(parsed)).toEqual(["negative", "explicit", "legacy", "null", "string", "positive"]);
+    expect(parsed.map((provider) => provider.sort_order)).toEqual([-1, 0, 0, 0, 0, 1]);
   });
 
   it("keeps a provider type the page does not know yet", () => {
     const future = { id: "future", type: "passkey", display_name: "Passkey", icon_data_url: "", start_url: "/api/login/as/future/start" };
-    expect(parseSSOProviders({ providers: [future] })).toEqual([future]);
+    expect(parseSSOProviders({ providers: [future] })).toEqual([{ ...future, sort_order: 0 }]);
   });
 
   it("drops entries that cannot be rendered or started safely", () => {
@@ -103,7 +134,7 @@ describe("parseSSOProviders", () => {
       { ...valid, id: "backslash", start_url: "/\\evil.example/api/login/as/x/start" },
       { ...valid, id: "script", start_url: "javascript:alert(1)" },
     ];
-    expect(parseSSOProviders({ providers: [...dropped, valid] })).toEqual([valid]);
+    expect(parseSSOProviders({ providers: [...dropped, valid] })).toEqual([{ ...valid, sort_order: 0 }]);
   });
 
   it("clears an icon that is not an image data URL", () => {
@@ -113,7 +144,9 @@ describe("parseSSOProviders", () => {
       { ...github, id: "markup", icon_data_url: "data:text/html;base64,PHN2Zz4=" },
       { ...github, id: "missing", icon_data_url: undefined },
     ];
-    expect(parseSSOProviders({ providers }).map((provider) => provider.icon_data_url)).toEqual(["", "", "", ""]);
+    const parsed = parseSSOProviders({ providers });
+    expect(ids(parsed)).toEqual(["markup", "missing", "remote", "script"]);
+    expect(parsed.map((provider) => provider.icon_data_url)).toEqual(["", "", "", ""]);
     expect(parseSSOProviders({ providers: [{ ...github, icon_data_url: "DATA:IMAGE/PNG;base64,AA==" }] })[0].icon_data_url)
       .toBe("DATA:IMAGE/PNG;base64,AA==");
   });

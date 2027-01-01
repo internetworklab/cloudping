@@ -57,8 +57,8 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 		return fmt.Errorf("SSO store is not initialized with a MongoDB client")
 	}
 	model := mongo.IndexModel{
-		Keys:    bson.D{{Key: "display_name", Value: 1}, {Key: "_id", Value: 1}},
-		Options: options.Index().SetName("display_name_id"),
+		Keys:    bson.D{{Key: "sort_order", Value: 1}, {Key: "_id", Value: 1}},
+		Options: options.Index().SetName("sort_order_id"),
 	}
 	if _, err := s.providers.Indexes().CreateOne(ctx, model); err != nil {
 		return fmt.Errorf("create SSO provider index: %w", err)
@@ -90,7 +90,7 @@ func (s *Store) listDocumentsConsistent(ctx context.Context) ([]Provider, error)
 		if err != nil {
 			return nil, err
 		}
-		cursor, err := s.providers.Find(ctx, bson.M{}, options.Find().SetSort(bson.D{{Key: "display_name", Value: 1}, {Key: "_id", Value: 1}}))
+		cursor, err := s.providers.Find(ctx, bson.M{}, options.Find().SetSort(bson.D{{Key: "sort_order", Value: 1}, {Key: "_id", Value: 1}}))
 		if err != nil {
 			return nil, fmt.Errorf("list SSO providers: %w", err)
 		}

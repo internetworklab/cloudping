@@ -30,6 +30,22 @@ func TestReadProvidersJSON(t *testing.T) {
 	}
 }
 
+func TestReadProvidersJSONSortOrder(t *testing.T) {
+	p := testProvider(ProviderTypeGenericOIDC)
+	p.SortOrder = 42
+	raw := encodeProviderImport(t, []Provider{p})
+	providers, err := ReadProvidersJSON(bytes.NewReader(raw))
+	if err != nil || len(providers) != 1 || providers[0].SortOrder != 42 {
+		t.Fatalf("sort_order was not decoded: %+v, %v", providers, err)
+	}
+	for _, invalid := range []string{`"sort_order":1.5`, `"sort_order":"42"`} {
+		document := strings.Replace(string(raw), `"sort_order":42`, invalid, 1)
+		if _, err := ReadProvidersJSON(strings.NewReader(document)); err == nil {
+			t.Fatalf("non-integer sort_order accepted: %s", invalid)
+		}
+	}
+}
+
 func TestReadProvidersJSONRejectsInvalidDocuments(t *testing.T) {
 	p := testProvider(ProviderTypeGitHub)
 	valid := encodeProviderImport(t, []Provider{p})

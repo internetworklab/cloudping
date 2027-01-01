@@ -60,9 +60,9 @@ func TestMongoImportListAndManifest(t *testing.T) {
 	store, _ := newMongoIntegrationStore(t)
 	ctx := context.Background()
 	github := testProvider(ProviderTypeGitHub)
-	github.ID, github.DisplayName = "github", "Zulu"
+	github.ID, github.DisplayName, github.SortOrder = "github", "Zulu", 20
 	visitor := testProvider(ProviderTypeVisitor)
-	visitor.ID, visitor.DisplayName = "visitor", "A visitor"
+	visitor.ID, visitor.DisplayName, visitor.SortOrder = "visitor", "A visitor", 10
 	if err := store.ImportProviders(ctx, []Provider{github, visitor}, false); err != nil {
 		t.Fatalf("initial import: %v", err)
 	}

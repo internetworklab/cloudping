@@ -27,6 +27,7 @@ Browser 静态 /login → TanStack Query 定时/聚焦刷新 → 动态按钮
 | `_id` / JSON `id` | 唯一实例标识，用于路由和身份命名空间，最长 64 位小写字母、数字、`_`、`-` |
 | `type` | 实现大类：`github`、`google`、`entra_id`、`generic_oidc`、`visitor` |
 | `display_name` | 用户可见名称，1～80 字符，与 ID 无关 |
+      | `sort_order` | 展示序号，0～1000000 的整数，缺省为 0；按升序展示，重复时按 `id` 字典序升序 |
 | `enabled` | 是否出现在公开列表并允许后续登录 |
 | `icon_data_url` | 实际存入数据库的 data URL 图标；空输入按 type 填默认值 |
 | `config` | 类型化配置，公开 API 不返回 |
@@ -60,6 +61,7 @@ client secret 使用独立 32 字节密钥进行 AES-256-GCM 加密，密文带 
       "id": "acme",
       "type": "generic_oidc",
       "display_name": "Acme OIDC",
+            "sort_order": 10,
       "icon_data_url": "data:image/svg+xml;base64,...",
       "start_url": "/api/login/as/acme/start"
     }
@@ -67,7 +69,7 @@ client secret 使用独立 32 字节密钥进行 AES-256-GCM 加密，密文带 
 }
 ```
 
-无可用 provider 时返回 `{"providers":[]}`。visitor 的 `start_url` 为 `/api/login/as/visitor`，其他类型为 `/api/login/as/<id>/start`。公开响应不包含 `config` 或 client secret。
+无可用 provider 时返回 `{"providers":[]}`。visitor 的 `start_url` 为 `/api/login/as/visitor`，其他类型为 `/api/login/as/<id>/start`。公开响应不包含 `config` 或 client secret。API 和前端均按 `sort_order` 升序排列，重复序号按 `id` 字典序升序，`display_name` 不参与决胜；旧记录缺少该字段时按 0 处理。
 
 登录回调统一为 `https://<公开域名>/api/login/as/<id>/auth`。dispatcher 只接受精确路径和 GET，不再使用旧 handler 的宽泛后缀匹配。
 

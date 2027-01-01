@@ -16,6 +16,7 @@ const github: SSOProvider = {
   display_name: "GitHub",
   icon_data_url: "data:image/svg+xml;base64,PHN2Zy8+",
   start_url: "/api/login/as/github/start",
+  sort_order: 0,
 };
 // A second instance of the same type: buttons are per id, never per type.
 const githubEnterprise: SSOProvider = {
@@ -30,6 +31,7 @@ const visitor: SSOProvider = {
   display_name: "Visitor",
   icon_data_url: "data:image/svg+xml;base64,PHN2Zy8+",
   start_url: "/api/login/as/visitor",
+  sort_order: 0,
 };
 const providers = [github, githubEnterprise, visitor];
 

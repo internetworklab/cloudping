@@ -20,6 +20,7 @@ type Provider struct {
 	ID          string           `json:"id"`
 	Type        sso.ProviderType `json:"type"`
 	DisplayName string           `json:"display_name"`
+	SortOrder   int              `json:"sort_order"`
 	IconDataURL string           `json:"icon_data_url"`
 	StartURL    string           `json:"start_url"`
 }
@@ -185,14 +186,15 @@ func (r *Registry) Apply(providers []sso.Provider) error {
 		}
 		next.public = append(next.public, Provider{
 			ID: provider.ID, Type: provider.Type, DisplayName: provider.DisplayName,
+			SortOrder:   provider.SortOrder,
 			IconDataURL: provider.IconDataURL, StartURL: startURL,
 		})
 	}
 	sort.Slice(next.public, func(i, j int) bool {
-		if next.public[i].DisplayName == next.public[j].DisplayName {
+		if next.public[i].SortOrder == next.public[j].SortOrder {
 			return next.public[i].ID < next.public[j].ID
 		}
-		return next.public[i].DisplayName < next.public[j].DisplayName
+		return next.public[i].SortOrder < next.public[j].SortOrder
 	})
 	r.current.Store(next)
 	return nil

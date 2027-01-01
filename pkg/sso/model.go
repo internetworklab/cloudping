@@ -23,6 +23,7 @@ const (
 )
 
 const maxProviderIDLength = 64
+const maxProviderSortOrder = 1_000_000
 
 // ProviderConfig contains only string, []string, and boolean values after
 // normalization. Store.List returns client_secret decrypted; MongoDB stores it encrypted.
@@ -33,6 +34,7 @@ type Provider struct {
 	ID          string         `json:"id" bson:"_id"`
 	Type        ProviderType   `json:"type" bson:"type"`
 	DisplayName string         `json:"display_name" bson:"display_name"`
+	SortOrder   int            `json:"sort_order" bson:"sort_order"`
 	Enabled     bool           `json:"enabled" bson:"enabled"`
 	IconDataURL string         `json:"icon_data_url" bson:"icon_data_url"`
 	Config      ProviderConfig `json:"config" bson:"config"`
@@ -97,6 +99,9 @@ func NormalizeProvider(p Provider) (Provider, error) {
 	if length := utf8.RuneCountInString(p.DisplayName); length < 1 || length > 80 {
 		return Provider{}, fmt.Errorf("provider %q display_name must contain 1..80 characters", p.ID)
 	}
+	if p.SortOrder < 0 || p.SortOrder > maxProviderSortOrder {
+		return Provider{}, fmt.Errorf("provider %q sort_order must be between 0 and %d", p.ID, maxProviderSortOrder)
+	}
 	config, err := normalizeConfig(p.ID, p.Type, p.Config, p.Enabled)
 	if err != nil {
 		return Provider{}, err
@@ -139,10 +144,10 @@ func NormalizeProviders(providers []Provider) ([]Provider, error) {
 
 func sortProviders(providers []Provider) {
 	sort.Slice(providers, func(i, j int) bool {
-		if providers[i].DisplayName == providers[j].DisplayName {
+		if providers[i].SortOrder == providers[j].SortOrder {
 			return providers[i].ID < providers[j].ID
 		}
-		return providers[i].DisplayName < providers[j].DisplayName
+		return providers[i].SortOrder < providers[j].SortOrder
 	})
 }
 

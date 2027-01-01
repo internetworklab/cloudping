@@ -4,6 +4,7 @@
       "id": "github",
       "type": "github",
       "display_name": "GitHub",
+            "sort_order": 10,
       "enabled": true,
       "config": {
         "client_id": "${GITHUB_OAUTH_CLIENT_ID}",
@@ -15,6 +16,7 @@
       "id": "visitor",
       "type": "visitor",
       "display_name": "Visitor",
+            "sort_order": 20,
       "enabled": true,
       "config": {}
     }

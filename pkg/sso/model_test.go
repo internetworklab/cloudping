@@ -248,11 +248,32 @@ func TestNormalizeProvidersRejectsDuplicatesAndSorts(t *testing.T) {
 	second.ID = "a-id"
 	third := testProvider(ProviderTypeGenericOIDC)
 	third.ID, third.DisplayName = "b-id", "Alpha"
-	normalized, err := NormalizeProviders([]Provider{first, third, second})
+	first.SortOrder, second.SortOrder, third.SortOrder = 20, 20, 20
+	fourth := testProvider(ProviderTypeGitHub)
+	fourth.ID, fourth.DisplayName, fourth.SortOrder = "z-first", "Zulu", 10
+	normalized, err := NormalizeProviders([]Provider{first, third, second, fourth})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if normalized[0].ID != "a-id" || normalized[1].ID != "b-id" || normalized[2].ID != "same" {
-		t.Fatalf("snapshot not sorted by display name and ID")
+	if normalized[0].ID != "z-first" || normalized[1].ID != "a-id" || normalized[2].ID != "b-id" || normalized[3].ID != "same" {
+		t.Fatalf("snapshot not sorted by sort_order and ID: %+v", normalized)
+	}
+}
+
+func TestProviderSortOrderDefaultsAndValidation(t *testing.T) {
+	p := testProvider(ProviderTypeGitHub)
+	normalized, err := NormalizeProvider(p)
+	if err != nil || normalized.SortOrder != 0 {
+		t.Fatalf("missing sort_order did not default to zero: %+v, %v", normalized, err)
+	}
+	for _, order := range []int{-1, maxProviderSortOrder + 1} {
+		p.SortOrder = order
+		if err := ValidateProvider(p); err == nil {
+			t.Errorf("invalid sort_order %d accepted", order)
+		}
+	}
+	p.SortOrder = maxProviderSortOrder
+	if err := ValidateProvider(p); err != nil {
+		t.Fatalf("maximum sort_order rejected: %v", err)
 	}
 }
