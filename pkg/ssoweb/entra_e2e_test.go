@@ -140,6 +140,8 @@ func (idp *entraE2EAuthority) serveToken(w http.ResponseWriter, r *http.Request)
 		"sub":                entraE2EObjectID,
 		"preferred_username": entraE2EPreferredName,
 		"email":              entraE2EEmail,
+		"tid":                "entra-e2e-tenant-id",
+		"organization":       "Entra E2E Org",
 		"iss":                idp.URL + "/tenant/v2.0",
 		"aud":                entraE2EClientID,
 		"iat":                time.Now().Unix(),
@@ -327,6 +329,9 @@ func TestRegistryEntraIDEndToEnd(t *testing.T) {
 	}
 	if claims.Username != entraE2EEmail {
 		t.Errorf("session username = %q, want mock email", claims.Username)
+	}
+	if claims.IdpID != "entra" || claims.ExternalSubject != entraE2EObjectID || claims.Email != entraE2EEmail || claims.Organization != "Entra E2E Org" || claims.OrganizationID != "entra-e2e-tenant-id" {
+		t.Errorf("Entra normalized identity claims = %+v", claims)
 	}
 	if len(claims.Audience) != 1 || claims.Audience[0] != pkgauth.AudSession {
 		t.Errorf("session audience = %v, want session", claims.Audience)

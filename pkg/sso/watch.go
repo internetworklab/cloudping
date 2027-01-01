@@ -22,15 +22,30 @@ func (s *Store) Run(ctx context.Context, apply func([]Provider) error) error {
 	return s.Watch(ctx, apply)
 }
 
+// RunSnapshot is the full-snapshot counterpart of Run.
+func (s *Store) RunSnapshot(ctx context.Context, apply func(Snapshot) error) error {
+	return s.WatchSnapshot(ctx, apply)
+}
+
 // Watch opens the change stream before the initial full List, closing the
 // startup race. Callback errors are logged and do not stop later updates; the
 // callback should validate a candidate fully before replacing its registry.
 func (s *Store) Watch(ctx context.Context, apply func([]Provider) error) error {
+	if apply == nil {
+		return fmt.Errorf("SSO provider watch callback is nil")
+	}
+	return s.WatchSnapshot(ctx, func(snapshot Snapshot) error {
+		return apply(snapshot.Providers)
+	})
+}
+
+// WatchSnapshot delivers providers and mappings from the same stable revision.
+func (s *Store) WatchSnapshot(ctx context.Context, apply func(Snapshot) error) error {
 	if s == nil || s.database == nil {
 		return fmt.Errorf("SSO store is not initialized with a MongoDB client")
 	}
 	if apply == nil {
-		return fmt.Errorf("SSO provider watch callback is nil")
+		return fmt.Errorf("SSO snapshot watch callback is nil")
 	}
 	backoff := watchInitialBackoff
 	var stream *mongo.ChangeStream
@@ -39,8 +54,8 @@ func (s *Store) Watch(ctx context.Context, apply func([]Provider) error) error {
 	for ctx.Err() == nil {
 		stream, err = s.openChangeStream(ctx, nil)
 		if err == nil {
-			var initial []Provider
-			initial, err = s.List(ctx)
+			var initial Snapshot
+			initial, err = s.ListSnapshot(ctx)
 			if err == nil {
 				applySnapshot(apply, initial)
 				break
@@ -74,7 +89,7 @@ func (s *Store) Watch(ctx context.Context, apply func([]Provider) error) error {
 				_ = stream.Close(context.Background())
 				return nil
 			}
-			snapshot, err := s.List(ctx)
+			snapshot, err := s.ListSnapshot(ctx)
 			if err != nil {
 				if ctx.Err() == nil {
 					log.Printf("SSO provider snapshot reload failed: %v", err)
@@ -111,8 +126,8 @@ func (s *Store) Watch(ctx context.Context, apply func([]Provider) error) error {
 					resumeToken = nil
 				}
 			} else {
-				var snapshot []Provider
-				snapshot, err = s.List(ctx)
+				var snapshot Snapshot
+				snapshot, err = s.ListSnapshot(ctx)
 				if err == nil {
 					applySnapshot(apply, snapshot)
 					backoff = watchInitialBackoff
@@ -131,7 +146,7 @@ func (s *Store) Watch(ctx context.Context, apply func([]Provider) error) error {
 }
 
 func (s *Store) openChangeStream(ctx context.Context, resumeToken bson.Raw) (*mongo.ChangeStream, error) {
-	pipeline := mongo.Pipeline{{{Key: "$match", Value: bson.M{"ns.coll": bson.M{"$in": bson.A{providerCollectionName, manifestCollectionName}}}}}}
+	pipeline := mongo.Pipeline{{{Key: "$match", Value: bson.M{"ns.coll": bson.M{"$in": bson.A{providerCollectionName, mappingCollectionName, namespaceCollectionName, manifestCollectionName}}}}}}
 	streamOptions := options.ChangeStream().SetBatchSize(32)
 	if len(resumeToken) != 0 {
 		streamOptions.SetResumeAfter(resumeToken)
@@ -143,7 +158,7 @@ func (s *Store) openChangeStream(ctx context.Context, resumeToken bson.Raw) (*mo
 	return stream, nil
 }
 
-func applySnapshot(apply func([]Provider) error, snapshot []Provider) {
+func applySnapshot(apply func(Snapshot) error, snapshot Snapshot) {
 	if err := apply(snapshot); err != nil {
 		log.Printf("SSO provider snapshot callback rejected update: %v", err)
 	}

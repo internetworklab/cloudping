@@ -69,26 +69,37 @@ func expandSSOEnv(value any) (any, error) {
 }
 
 func readSSOProviders(reader io.Reader) ([]sso.Provider, error) {
-	raw, err := io.ReadAll(io.LimitReader(reader, 8<<20+1))
+	document, err := readSSOImport(reader)
 	if err != nil {
 		return nil, err
 	}
+	if len(document.FieldMappings) != 0 {
+		return nil, fmt.Errorf("provider-only SSO reader cannot discard field_mappings")
+	}
+	return document.Providers, nil
+}
+
+func readSSOImport(reader io.Reader) (sso.ImportDocument, error) {
+	raw, err := io.ReadAll(io.LimitReader(reader, 8<<20+1))
+	if err != nil {
+		return sso.ImportDocument{}, err
+	}
 	if len(raw) > 8<<20 {
-		return nil, fmt.Errorf("SSO import file exceeds 8 MiB")
+		return sso.ImportDocument{}, fmt.Errorf("SSO import file exceeds 8 MiB")
 	}
 	var document any
 	if err := json.Unmarshal(raw, &document); err != nil {
-		return nil, err
+		return sso.ImportDocument{}, err
 	}
 	expanded, err := expandSSOEnv(document)
 	if err != nil {
-		return nil, err
+		return sso.ImportDocument{}, err
 	}
 	canonical, err := json.Marshal(expanded)
 	if err != nil {
-		return nil, err
+		return sso.ImportDocument{}, err
 	}
-	return sso.ReadProvidersJSON(bytes.NewReader(canonical))
+	return sso.ReadImportJSON(bytes.NewReader(canonical))
 }
 
 func loadSSOConfigCipher(envName, filePath string) (*sso.ConfigCipher, error) {
@@ -137,7 +148,7 @@ func (cmd *SSOImportCmd) Run() error {
 		return fmt.Errorf("open SSO provider import file: %w", err)
 	}
 	defer file.Close()
-	providers, err := readSSOProviders(file)
+	document, err := readSSOImport(file)
 	if err != nil {
 		return fmt.Errorf("parse SSO provider import file: %w", err)
 	}
@@ -160,9 +171,9 @@ func (cmd *SSOImportCmd) Run() error {
 	if err := store.EnsureIndexes(ctx); err != nil {
 		return fmt.Errorf("ensure SSO provider indexes: %w", err)
 	}
-	if err := store.ImportProviders(ctx, providers, cmd.Replace); err != nil {
+	if err := store.ImportSnapshot(ctx, document, cmd.Replace); err != nil {
 		return fmt.Errorf("import SSO providers: %w", err)
 	}
-	fmt.Printf("Imported %d SSO providers (replace=%t). Running Hubs will reload automatically.\n", len(providers), cmd.Replace)
+	fmt.Printf("Imported %d SSO providers and %d claim mappings (replace=%t). Running Hubs will reload automatically.\n", len(document.Providers), len(document.FieldMappings), cmd.Replace)
 	return nil
 }

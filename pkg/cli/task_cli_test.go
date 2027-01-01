@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,6 +85,7 @@ func TestKongPingDefaultsToContinuousAndAcceptsDebug(t *testing.T) {
 }
 
 func TestSignalingTransportDefaultsToQUICAndAllowsWSS(t *testing.T) {
+	t.Setenv("CLOUDPING_JWT_TOKEN", "test-static-token")
 	var root TaskCLICmd
 	parser, err := kong.New(&root)
 	if err != nil {
@@ -123,6 +127,7 @@ func TestSignalingTransportDefaultsToQUICAndAllowsWSS(t *testing.T) {
 }
 
 func TestInsecureAllowsSelfSignedHubAndParsesFlag(t *testing.T) {
+	t.Setenv("CLOUDPING_JWT_TOKEN", "test-static-token")
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/sources" {
 			http.NotFound(w, r)
@@ -157,6 +162,177 @@ func TestInsecureAllowsSelfSignedHubAndParsesFlag(t *testing.T) {
 	}
 	if !parsed.Insecure {
 		t.Fatal("--insecure was not parsed")
+	}
+}
+
+func TestTaskCLIAuthFlagsDefaultEnvironmentAndExplicitValues(t *testing.T) {
+	t.Setenv("CLOUDPING_AUTH_FLOW", "")
+	t.Setenv("CLOUDPING_ORIGIN_DOMAIN", "")
+	var root TaskCLICmd
+	parser, err := kong.New(&root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parser.Parse([]string{"ping", "192.0.2.1"}); err != nil {
+		t.Fatal(err)
+	}
+	if root.resolvedAuthFlow() != "pkce" || root.resolvedOriginDomain() != "https://ping2.sh" || root.AuthTimeout != 5*time.Minute {
+		t.Fatalf("auth defaults: flow=%q origin=%q timeout=%s", root.resolvedAuthFlow(), root.resolvedOriginDomain(), root.AuthTimeout)
+	}
+
+	t.Setenv("CLOUDPING_AUTH_FLOW", "device")
+	t.Setenv("CLOUDPING_ORIGIN_DOMAIN", "http://localhost:8082")
+	root = TaskCLICmd{}
+	parser, err = kong.New(&root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parser.Parse([]string{"ping", "192.0.2.1"}); err != nil {
+		t.Fatal(err)
+	}
+	if root.AuthFlow != "device" || root.OriginDomain != "http://localhost:8082" {
+		t.Fatalf("auth environment: flow=%q origin=%q", root.AuthFlow, root.OriginDomain)
+	}
+
+	root = TaskCLICmd{}
+	parser, err = kong.New(&root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parser.Parse([]string{"ping", "--auth-flow=pkce", "--origin-domain=https://hub.example", "--auth-timeout=45s", "192.0.2.1"}); err != nil {
+		t.Fatal(err)
+	}
+	if root.AuthFlow != "pkce" || root.OriginDomain != "https://hub.example" || root.AuthTimeout != 45*time.Second {
+		t.Fatalf("explicit auth flags: flow=%q origin=%q timeout=%s", root.AuthFlow, root.OriginDomain, root.AuthTimeout)
+	}
+}
+
+func TestTaskCLIStaticTokenBypassesInteractiveAuthAndCache(t *testing.T) {
+	configHome := t.TempDir() + "/config"
+	t.Setenv("HOME", configHome)
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+	t.Setenv("CLOUDPING_JWT_TOKEN", "static-test-token")
+	var requests atomic.Int32
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		requests.Add(1)
+		if request.URL.Path != "/api/v1/sources" {
+			t.Errorf("static token unexpectedly reached %s", request.URL.Path)
+			http.NotFound(w, request)
+			return
+		}
+		if request.Header.Get("Authorization") != "Bearer static-test-token" {
+			t.Errorf("Authorization header = %q", request.Header.Get("Authorization"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer hub.Close()
+	root := &TaskCLICmd{
+		HubURL: hub.URL, OriginDomain: "://not-an-origin", AuthFlow: "invalid-but-unused", AuthTimeout: -time.Second,
+		configureAuthResolver: func(*authFlowResolver) { t.Error("static token constructed an interactive resolver") },
+	}
+	client, err := root.newClientWithContext(context.Background(), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Sources(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("requests = %d", requests.Load())
+	}
+	entries, err := os.ReadDir(configHome)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("static token touched credential cache: %v", entries)
+	}
+}
+
+func TestTaskCLIEmptyTokenUsesExplicitDeviceFlow(t *testing.T) {
+	t.Setenv("CLOUDPING_JWT_TOKEN", "")
+	var deviceRequests atomic.Int32
+	var pkceRequests atomic.Int32
+	authorizationHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/api/oauth/device_authorization":
+			deviceRequests.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"device_code":"cli-device-code","user_code":"CLI-CODE","verification_uri":"https://hub.example/verify","expires_in":60}`))
+		case "/api/oauth/token":
+			deviceRequests.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"interactive-device-token","token_type":"Bearer","expires_in":120,"scope":"cloudping"}`))
+		case "/api/oauth/authorize":
+			pkceRequests.Add(1)
+			http.Error(w, "unexpected PKCE", http.StatusBadRequest)
+		default:
+			http.NotFound(w, request)
+		}
+	}))
+	defer authorizationHub.Close()
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Authorization") != "Bearer interactive-device-token" {
+			t.Errorf("Authorization header = %q", request.Header.Get("Authorization"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer hub.Close()
+	var output bytes.Buffer
+	root := &TaskCLICmd{HubURL: hub.URL, OriginDomain: authorizationHub.URL, AuthFlow: "device", AuthTimeout: time.Second}
+	root.configureAuthResolver = func(resolver *authFlowResolver) {
+		resolver.disableCache = true
+		resolver.openBrowser = func(context.Context, string) error { return nil }
+	}
+	client, err := root.newClientWithContext(context.Background(), &output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Sources(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if deviceRequests.Load() != 2 || pkceRequests.Load() != 0 {
+		t.Fatalf("device requests = %d, PKCE requests = %d", deviceRequests.Load(), pkceRequests.Load())
+	}
+	if !strings.Contains(output.String(), "CLI-CODE") || strings.Contains(output.String(), "cli-device-code") {
+		t.Fatalf("device output = %q", output.String())
+	}
+}
+
+func TestTaskBatchRunnerEmptyTokenSkipsInteractiveAuth(t *testing.T) {
+	t.Setenv("CLOUDPING_JWT_TOKEN", "")
+	var requests atomic.Int32
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		requests.Add(1)
+		if request.URL.Path != "/api/v1/sources" {
+			t.Errorf("batch request path = %q", request.URL.Path)
+			http.NotFound(w, request)
+			return
+		}
+		if authorization := request.Header.Get("Authorization"); authorization != "" {
+			t.Errorf("batch Authorization header = %q, want empty", authorization)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer hub.Close()
+	root := TaskCLICmd{HubURL: hub.URL}
+	root.configureAuthResolver = func(resolver *authFlowResolver) {
+		t.Error("batch runner constructed an interactive resolver")
+		resolver.disableCache = true
+		resolver.random = strings.NewReader("")
+	}
+	runner := &TaskBatchRunner{Root: root}
+	if err := runner.Run(context.Background(), BatchCommandSources, nil, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("batch Hub requests = %d", requests.Load())
+	}
+	if root.disableInteractiveAuth {
+		t.Fatal("batch runner mutated the caller's root configuration")
 	}
 }
 

@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/google/uuid"
 	pkgauth "github.com/internetworklab/cloudping/pkg/auth"
 	pkggoogle "github.com/internetworklab/cloudping/pkg/google"
+	"github.com/internetworklab/cloudping/pkg/sso"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 )
 
@@ -43,6 +43,8 @@ type GoogleOAuthLoginHandler struct {
 	GoogleOAuthUserInfoEndpoint   string
 	GoogleOAuthRevocationEndpoint string
 	AdditionalSubjectPrefix       string
+	ProviderID                    string
+	ClaimMapping                  sso.ClaimMapping
 
 	LoginSuccessRedirectURL string
 
@@ -102,6 +104,9 @@ func (h *GoogleOAuthLoginHandler) getGoogleOAuthRedirectURL(nonce string) string
 }
 
 func (h *GoogleOAuthLoginHandler) handleStart(w http.ResponseWriter, r *http.Request) {
+	if !prepareLoginReturnTo(w, r) {
+		return
+	}
 	ctx := r.Context()
 	nonce, err := h.NonceIssuer.IssueNonce(ctx)
 	if err != nil {
@@ -248,38 +253,30 @@ func (h *GoogleOAuthLoginHandler) handleAuthorizationCode(w http.ResponseWriter,
 	}
 
 	// Fetch user profile using the access token
-	var profile *pkggoogle.GoogleUserInfoResponse
-	if h.GoogleOAuthUserInfoEndpoint == "" {
-		profile, err = pkggoogle.GetGoogleProfileByToken(ctx, tokenResp.AccessToken)
-	} else {
-		profile, err = pkggoogle.GetGoogleProfileByTokenAtURL(ctx, tokenResp.AccessToken, h.GoogleOAuthUserInfoEndpoint)
+	userInfoEndpoint := h.GoogleOAuthUserInfoEndpoint
+	if userInfoEndpoint == "" {
+		userInfoEndpoint = "https://openidconnect.googleapis.com/v1/userinfo"
 	}
+	profile, err := fetchRawUserInfo(ctx, userInfoEndpoint, tokenResp.AccessToken)
 	if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: fmt.Sprintf("Failed to get Google user profile: %v", err)})
 		return
 	}
 
-	googleId := profile.Sub
-	if googleId == "" {
-		googleId = profile.Id
+	providerID := h.ProviderID
+	if providerID == "" {
+		providerID = "google"
 	}
-	if googleId == "" {
+	identity, err := sso.NormalizeIdentity(providerID, sso.ProviderTypeGoogle, h.ClaimMapping, profile)
+	if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
-		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: "Failed to get Id of google user"})
+		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: "Failed to normalize Google user identity"})
 		return
 	}
+	subjectId := sessionSubject(sso.ProviderTypeGoogle, providerID, h.AdditionalSubjectPrefix, identity.ExternalSubject)
 
-	subjectId := fmt.Sprintf("google:%s", googleId)
-	if h.AdditionalSubjectPrefix != "" {
-		subjectId = fmt.Sprintf("%s:%s", h.AdditionalSubjectPrefix, googleId)
-	}
-	username := profile.Email
-	if username == "" {
-		username = profile.Name
-	}
-
-	claims, err := h.GetMapClaims(r, subjectId, username)
+	claims, err := h.GetIdentityMapClaims(r, identity, subjectId)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: fmt.Sprintf("Failed to get claims: %v", err)})
@@ -296,13 +293,8 @@ func (h *GoogleOAuthLoginHandler) handleAuthorizationCode(w http.ResponseWriter,
 	cookieObj := h.BuildCookieFromToken(DefaultJWTCookieKey, token)
 	http.SetCookie(w, cookieObj)
 
-	redirUrl := "/"
-	if u := h.LoginSuccessRedirectURL; u != "" {
-		redirUrl = u
-	}
-
-	log.Printf("User %s (id=%s) from google has been successfully logged in, redirecting to %s", username, googleId, redirUrl)
-	http.Redirect(w, r, redirUrl, http.StatusTemporaryRedirect)
+	log.Printf("User %s from google provider %q has been successfully logged in", identity.Username, providerID)
+	redirectAfterLogin(w, r, h.LoginSuccessRedirectURL)
 }
 
 func (h *GoogleOAuthLoginHandler) BuildCookieFromToken(name, value string) *http.Cookie {
@@ -317,18 +309,11 @@ func (h *GoogleOAuthLoginHandler) BuildCookieFromToken(name, value string) *http
 }
 
 func (h *GoogleOAuthLoginHandler) GetMapClaims(r *http.Request, subjectId string, username string) (jwt.MapClaims, error) {
+	return newSessionMapClaims(sso.Identity{ProviderID: h.ProviderID, Username: username}, subjectId, h.SessionLifespan)
+}
 
-	customClaims := &pkgauth.CustomClaimType{}
-	customClaims.ID = uuid.NewString()
-	customClaims.Subject = subjectId
-	customClaims.Audience = make([]string, 0)
-	customClaims.Audience = append(customClaims.Audience, pkgauth.AudSession)
-	now := time.Now()
-	customClaims.NotBefore = jwt.NewNumericDate(now)
-	customClaims.ExpiresAt = jwt.NewNumericDate(now.Add(h.SessionLifespan))
-	customClaims.Username = username
-
-	return pkgauth.NewMapClaims(customClaims)
+func (h *GoogleOAuthLoginHandler) GetIdentityMapClaims(r *http.Request, identity sso.Identity, subjectID string) (jwt.MapClaims, error) {
+	return newSessionMapClaims(identity, subjectID, h.SessionLifespan)
 }
 
 // revokeGoogleToken revokes the Google OAuth access token.

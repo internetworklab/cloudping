@@ -34,6 +34,9 @@ type TaskCLICmd struct {
 	Debug               bool                          `name:"debug" help:"Enable diagnostic logging"`
 	HubURL              string                        `name:"hub-url" env:"CLOUDPING_HUB_URL" default:"http://127.0.0.1:8082" help:"Hub root URL or public /api base URL"`
 	TokenFromEnv        string                        `name:"token-from-env" default:"CLOUDPING_JWT_TOKEN" help:"Environment variable containing the hub Bearer token"`
+	AuthFlow            string                        `name:"auth-flow" env:"CLOUDPING_AUTH_FLOW" default:"pkce" help:"Interactive authorization flow when the token is empty: pkce or device"`
+	OriginDomain        string                        `name:"origin-domain" env:"CLOUDPING_ORIGIN_DOMAIN" default:"https://ping2.sh" help:"Hub origin used only for OAuth authorization"`
+	AuthTimeout         time.Duration                 `name:"auth-timeout" default:"5m" help:"Maximum time to complete interactive authorization"`
 	SignalingTransport  taskclient.SignalingTransport `name:"signaling-transport" env:"CLOUDPING_SIGNALING_TRANSPORT" enum:"quic,wss" default:"quic" help:"Task and dynamic-agent signaling transport"`
 	BackhaulURL         string                        `name:"backhaul-url" env:"CLOUDPING_BACKHAUL_URL" help:"Explicit WebSocket control URL used with --signaling-transport=wss; derived from --hub-url when empty"`
 	BackhaulQUICAddress string                        `name:"backhaul-quic-address" env:"CLOUDPING_BACKHAUL_QUIC_ADDRESS" help:"Optional hub QUIC control address for Task and dynamic-agent signaling"`
@@ -41,8 +44,10 @@ type TaskCLICmd struct {
 	Insecure            bool                          `name:"insecure" help:"Skip TLS certificate verification for hub API and dynamic agent control (testing only)"`
 	BackhaulTimeout     time.Duration                 `name:"backhaul-timeout" default:"15s" help:"Dynamic agent signaling and DataChannel open timeout"`
 
-	dynamicAgentFactory dynamicAgentFactoryFunc
-	backhaulConfig      backhaul.Config
+	dynamicAgentFactory    dynamicAgentFactoryFunc
+	backhaulConfig         backhaul.Config
+	configureAuthResolver  func(*authFlowResolver)
+	disableInteractiveAuth bool
 
 	Sources SourcesCmd   `cmd:"sources" help:"List measurement sources"`
 	Ping    TaskPingCmd  `cmd:"ping" help:"Ping a host through CloudPing"`
@@ -60,7 +65,31 @@ func (c *TaskCLICmd) resolvedHubURL() string {
 	return "http://127.0.0.1:8082"
 }
 
+func (c *TaskCLICmd) resolvedAuthFlow() string {
+	if c.AuthFlow != "" {
+		return c.AuthFlow
+	}
+	if flow := os.Getenv("CLOUDPING_AUTH_FLOW"); flow != "" {
+		return flow
+	}
+	return authFlowPKCE
+}
+
+func (c *TaskCLICmd) resolvedOriginDomain() string {
+	if c.OriginDomain != "" {
+		return c.OriginDomain
+	}
+	if origin := os.Getenv("CLOUDPING_ORIGIN_DOMAIN"); origin != "" {
+		return origin
+	}
+	return defaultAuthOrigin
+}
+
 func (c *TaskCLICmd) newClient() (*taskclient.Client, error) {
+	return c.newClientWithContext(context.Background(), os.Stdout)
+}
+
+func (c *TaskCLICmd) newClientWithContext(ctx context.Context, out io.Writer) (*taskclient.Client, error) {
 	hubURL := c.resolvedHubURL()
 	envName := c.TokenFromEnv
 	if envName == "" {
@@ -77,7 +106,22 @@ func (c *TaskCLICmd) newClient() (*taskclient.Client, error) {
 		transport.TLSClientConfig = tlsConfig
 		httpClient = &http.Client{Transport: transport}
 	}
-	client, err := taskclient.New(hubURL, os.Getenv(envName), httpClient)
+	token := os.Getenv(envName)
+	if token == "" && !c.disableInteractiveAuth {
+		resolver := &authFlowResolver{
+			originDomain: c.resolvedOriginDomain(), flow: c.resolvedAuthFlow(), timeout: c.AuthTimeout,
+			httpClient: httpClient, out: out,
+		}
+		if c.configureAuthResolver != nil {
+			c.configureAuthResolver(resolver)
+		}
+		var err error
+		token, err = resolver.resolve(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	client, err := taskclient.New(hubURL, token, httpClient)
 	if err != nil {
 		return nil, err
 	}
@@ -121,11 +165,14 @@ type SourcesCmd struct {
 type SourcesListCmd struct{}
 
 func (cmd *SourcesListCmd) Run(root *TaskCLICmd, kongCtx *kong.Context) error {
-	client, err := root.newClient()
-	if err != nil {
-		return err
-	}
-	return runWithSignals(func(ctx context.Context) error { return cmd.RunWithClient(ctx, client, commandOutput(kongCtx)) })
+	out := commandOutput(kongCtx)
+	return runWithSignals(func(ctx context.Context) error {
+		client, err := root.newClientWithContext(ctx, out)
+		if err != nil {
+			return err
+		}
+		return cmd.RunWithClient(ctx, client, out)
+	})
 }
 
 func (cmd *SourcesListCmd) RunWithClient(ctx context.Context, client TaskAPIClient, out io.Writer) error {
@@ -300,11 +347,11 @@ func (cmd *TaskPingCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedCo
 	out := commandOutput(kongCtx)
 	ui := &cliUI{out: out}
 	ui.banner(sharedCtx.BuildVersion)
-	client, err := root.newClient()
-	if err != nil {
-		return err
-	}
 	return runWithSignals(func(ctx context.Context) error {
+		client, err := root.newClientWithContext(ctx, out)
+		if err != nil {
+			return err
+		}
 		return root.withDynamicSourceProgress(ctx, cmd.Probe, func(probe probeFlags) error {
 			updated := *cmd
 			updated.Probe = probe
@@ -345,11 +392,11 @@ func (cmd *TaskTraceCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedC
 	out := commandOutput(kongCtx)
 	ui := &cliUI{out: out}
 	ui.banner(sharedCtx.BuildVersion)
-	client, err := root.newClient()
-	if err != nil {
-		return err
-	}
 	return runWithSignals(func(ctx context.Context) error {
+		client, err := root.newClientWithContext(ctx, out)
+		if err != nil {
+			return err
+		}
 		return root.withDynamicSourceProgress(ctx, cmd.Probe, func(probe probeFlags) error {
 			updated := *cmd
 			updated.Probe = probe

@@ -53,7 +53,7 @@ func hubTestCommand() *HubCmd {
 	}
 }
 
-func newHubTestHandler(t *testing.T, command *HubCmd, blacklist pkgauth.BlackListProvider) (http.Handler, []byte) {
+func newHubTestHandler(t *testing.T, command *HubCmd, blacklist pkgauth.BlackListProvider, oauthServices ...http.Handler) (http.Handler, []byte) {
 	t.Helper()
 	secret := []byte("hub-test-secret")
 	if blacklist == nil {
@@ -80,7 +80,7 @@ func newHubTestHandler(t *testing.T, command *HubCmd, blacklist pkgauth.BlackLis
 			"client_id": "test-client", "client_secret": "test-secret", "redirect_url": "https://hub.example/api/login/as/google/auth",
 		}},
 	}
-	handler, _, err := command.assembleHubPublicHandler(ctx, api, web, validator, pkgauth.NewStaticSecretProvider(secret), providers)
+	handler, _, err := command.assembleHubPublicHandler(ctx, api, web, validator, pkgauth.NewStaticSecretProvider(secret), providers, oauthServices...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestHubPublicRoutingAndLoginAuthentication(t *testing.T) {
 		t.Fatalf("exact /api did not enter API: %d %q", response.StatusCode, body)
 	}
 
-	for _, path := range []string{"/login", "/_next/static/app.js", "/public/reports"} {
+	for _, path := range []string{"/login", "/login/authorize", "/login/device", "/_next/static/app.js", "/public/reports"} {
 		response, body = doHubTestRequest(t, client, server.URL, http.MethodGet, path, "")
 		if response.StatusCode != http.StatusOK || !strings.HasPrefix(body, "web:") {
 			t.Errorf("public Web path %s = %d %q", path, response.StatusCode, body)
@@ -200,6 +200,21 @@ func TestHubPublicRoutingAndLoginAuthentication(t *testing.T) {
 	response, _ = doHubTestRequest(t, client, server.URL, http.MethodPost, "/api/login/exit", "")
 	if response.StatusCode != http.StatusFound || len(response.Cookies()) == 0 {
 		t.Fatalf("logout = %d cookies=%v", response.StatusCode, response.Cookies())
+	}
+}
+
+func TestHubOAuthRoutesBypassTaskAuthentication(t *testing.T) {
+	command := hubTestCommand()
+	oauth := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, "{\"path\":%q}", r.URL.Path)
+	})
+	handler, _ := newHubTestHandler(t, command, nil, oauth)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	response, body := doHubTestRequest(t, server.Client(), server.URL, http.MethodPost, "/api/oauth/token", "")
+	if response.StatusCode != http.StatusOK || !strings.Contains(body, "/oauth/token") {
+		t.Fatalf("OAuth route response = %d %q", response.StatusCode, body)
 	}
 }
 

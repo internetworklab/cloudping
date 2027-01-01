@@ -31,15 +31,17 @@ type ProviderConfig map[string]any
 
 // Provider is the dynamic SSO provider document stored in MongoDB.
 type Provider struct {
-	ID          string         `json:"id" bson:"_id"`
-	Type        ProviderType   `json:"type" bson:"type"`
-	DisplayName string         `json:"display_name" bson:"display_name"`
-	SortOrder   int            `json:"sort_order" bson:"sort_order"`
-	Enabled     bool           `json:"enabled" bson:"enabled"`
-	IconDataURL string         `json:"icon_data_url" bson:"icon_data_url"`
-	Config      ProviderConfig `json:"config" bson:"config"`
-	CreatedAt   time.Time      `json:"created_at" bson:"created_at"`
-	UpdatedAt   time.Time      `json:"updated_at" bson:"updated_at"`
+	ID                   string         `json:"id" bson:"_id"`
+	Type                 ProviderType   `json:"type" bson:"type"`
+	DisplayName          string         `json:"display_name" bson:"display_name"`
+	SortOrder            int            `json:"sort_order" bson:"sort_order"`
+	Enabled              bool           `json:"enabled" bson:"enabled"`
+	IconDataURL          string         `json:"icon_data_url" bson:"icon_data_url"`
+	ClaimMappingID       string         `json:"claim_mapping_id,omitempty" bson:"claim_mapping_id,omitempty"`
+	Config               ProviderConfig `json:"config" bson:"config"`
+	CreatedAt            time.Time      `json:"created_at" bson:"created_at"`
+	UpdatedAt            time.Time      `json:"updated_at" bson:"updated_at"`
+	ResolvedClaimMapping ClaimMapping   `json:"-" bson:"-"`
 }
 
 var providerSchemas = map[ProviderType][]string{
@@ -101,6 +103,14 @@ func NormalizeProvider(p Provider) (Provider, error) {
 	}
 	if p.SortOrder < 0 || p.SortOrder > maxProviderSortOrder {
 		return Provider{}, fmt.Errorf("provider %q sort_order must be between 0 and %d", p.ID, maxProviderSortOrder)
+	}
+	if p.ClaimMappingID != "" {
+		if p.Type == ProviderTypeVisitor {
+			return Provider{}, fmt.Errorf("visitor provider %q must not reference a claim mapping", p.ID)
+		}
+		if err := validateClaimMappingIDForProvider(p.ClaimMappingID); err != nil {
+			return Provider{}, fmt.Errorf("provider %q claim_mapping_id: %w", p.ID, err)
+		}
 	}
 	config, err := normalizeConfig(p.ID, p.Type, p.Config, p.Enabled)
 	if err != nil {

@@ -30,10 +30,13 @@ Browser 静态 /login → TanStack Query 定时/聚焦刷新 → 动态按钮
       | `sort_order` | 展示序号，0～1000000 的整数，缺省为 0；按升序展示，重复时按 `id` 字典序升序 |
 | `enabled` | 是否出现在公开列表并允许后续登录 |
 | `icon_data_url` | 实际存入数据库的 data URL 图标；空输入按 type 填默认值 |
+| `claim_mapping_id` | 可选的 claims 映射实体 ID；空值使用该 provider 类型的内置默认映射，visitor 不允许配置 |
 | `config` | 类型化配置，公开 API 不返回 |
 | `created_at` / `updated_at` | 导入时维护的时间戳 |
 
 导入时禁止同一 ID 改 type；需要换类型时应使用新 ID。一个快照最多一个 visitor。
+
+集合 `sso_claim_mappings` 保存可复用的字段映射。`user_id`、`username`、`email`、`organization`、`organization_id` 都是有序 JSON Pointer 数组，按顺序取第一个非空标量；`user_id` 至少一项。原始 claims 使用无损 JSON 数字解码，唯一标识缺失时拒绝登录，其余属性可以为空。provider 与 mapping 作为同一 revision 的快照加载，两者变化都会触发热更新；公开 provider API 不暴露 mapping 内容。
 
 类型化 `config`：
 
@@ -84,7 +87,8 @@ globalping sso import \
   --sso-provider-config-key-from-file=/secure/path/sso-config-key
 ```
 
-- `--replace` 在同一事务中删除文件外 provider；省略时只 upsert。
+- 导入 envelope 除 `providers` 外可包含 `field_mappings`，旧文件保持有效。多个 provider 可以引用同一个 mapping，悬空引用和 visitor 引用会被拒绝。
+- `--replace` 在同一事务中替换文件描述的 provider 与 mapping 集合；省略时只 upsert。旧文件没有 mapping 时，其 provider 使用默认映射。
 - JSON 字符串支持 `${ENV_NAME}` 占位符。CLI 在解析后安全展开并编码，secret 不必写入 JSON。
 - 导入成功后会递增 revision，运行中的 Hub 自动重载，无需重启。
 - 导入使用独立 Mongo client；Hub 复用 Task 的 client，并在 disconnect 前停止 watcher。
@@ -111,7 +115,11 @@ globalping sso import \
 | Entra `entra` | `entraid-entra:<oid-or-sub>` |
 | visitor | `visitor:<uuid>` |
 
-默认 ID 的既有 subject 保持不变。额外的 GitHub/Google 实例使用 `github:<id>:<numeric-id>`、`google:<id>:<sub>`，避免不同部署共用外部 ID 时碰撞。Task owner 继续由 subject 派生，因此 ID 不应随展示名变化。
+普通默认 ID 的既有 subject 保持不变。额外的 GitHub/Google 实例使用 `github:<id>:<numeric-id>`、`google:<id>:<sub>`。默认 Google 的原始 sub 含冒号时可能与额外实例碰撞，因此该特殊情况使用 `sso2:google:<base64url(raw-sub)>`；普通默认 subject 不变。Task owner 继续由 subject 派生，因此 provider ID 不应随展示名变化，修改 subject 映射或 IdP issuer 也必须按 owner 迁移处理。
+
+Hub JWT 另含可选 `idp_id`、`external_subject`、`email`、`organization`、`organization_id`。组织属性不参与 owner；GitHub company、Google hosted domain 等不能未经验证就当作组织授权依据。Generic OIDC 的 UserInfo sub 与 ID Token sub 不一致时拒绝登录。详细 CLI 授权和映射契约见 [CLI 授权与统一身份映射设计](CLI授权与身份映射设计.md)。
+
+集合 `sso_identity_namespaces` 持久保存 provider ID 到 type/身份来源的不可变绑定，防止同一 provider ID 更换 issuer 或删除重建后把另一个 IdP 的相同 sub 错绑到旧 owner。首次加载绑定当前来源；之后身份来源变化、类型变化或删除后用同 ID 接入另一个 IdP 都会被拒绝，`--replace` 不删除绑定。更换 IdP 必须使用新 provider ID。
 
 ## 7. 验证结果
 
@@ -121,4 +129,7 @@ globalping sso import \
 - Firefox：两个任意 OIDC、GitHub、Google、visitor 均完成真实登录；热新增 Fourth Realm 可直接登录；热改名/删除、空列表、503 错误和 Retry 均已验证。
 - 数据层：全类型示例导入成功，secret 为密文，非法直接更新保留旧快照，合法导入可恢复。
 
-Entra 验收使用 MSAL 当前实现和 mock 流程，不替代其线上 ID Token 密码学校验。原有 OAuth state 一次性消费、PKCE、服务端会话撤销和 basic profile 的 `subject_id` 语义问题不在本次改造范围内。
+- 追加字段映射与 namespace：真实 Mongo 覆盖默认/自定义 mapping、热更新、旧库无 List 导入、replace 删除重建、事务回滚和 race；同一外部 sub 在不同 provider 中产生不同 owner。
+- CLI OAuth：Chrome 完成 PKCE、Device 与拒绝路径，真实 Agent DNS 返回 NOERROR；Web 更新为 448 个测试，静态构建通过。详见 [CLI 授权与统一身份映射设计](CLI授权与身份映射设计.md)。
+
+Entra 验收使用 MSAL 当前实现和 mock 流程，不替代其线上 ID Token 密码学校验。第三方 SSO 自身的 PKCE、服务端会话撤销和 basic profile 的 `subject_id` 语义问题仍未改造；CLI→Hub 的 PKCE 与 Device Flow 已实现，不应与上游 SSO 事务混淆。

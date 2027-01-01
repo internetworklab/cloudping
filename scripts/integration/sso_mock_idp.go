@@ -103,6 +103,8 @@ func (m *mockIdP) token(w http.ResponseWriter, r *http.Request) {
 		response["scope"] = "openid profile email"
 		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
 			"iss": m.baseURL, "aud": m.clientID, "sub": m.subject, "preferred_username": m.username,
+			"employee_id": m.subject, "email": m.username + "@example.test",
+			"organization": "Example Organization", "organization_id": "org-example",
 			"nonce": nonce, "iat": time.Now().Unix(), "exp": time.Now().Add(5 * time.Minute).Unix(),
 		})
 		token.Header["kid"] = "e2e-key"
@@ -131,7 +133,10 @@ func (m *mockIdP) userinfo(w http.ResponseWriter, r *http.Request) {
 	case "google":
 		_ = json.NewEncoder(w).Encode(map[string]any{"sub": m.subject, "email": m.username + "@example.test"})
 	case "generic_oidc":
-		_ = json.NewEncoder(w).Encode(map[string]any{"sub": m.subject, "preferred_username": m.username})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sub": m.subject, "preferred_username": m.username, "employee_id": m.subject,
+			"email": m.username + "@example.test", "organization": "Example Organization", "organization_id": "org-example",
+		})
 	default:
 		http.Error(w, "unsupported provider", http.StatusBadRequest)
 	}

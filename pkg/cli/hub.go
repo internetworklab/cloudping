@@ -23,6 +23,7 @@ import (
 	"github.com/internetworklab/cloudping/pkg/ipinfobackhaul"
 	"github.com/internetworklab/cloudping/pkg/mcpserver"
 	pkgnodereg "github.com/internetworklab/cloudping/pkg/nodereg"
+	"github.com/internetworklab/cloudping/pkg/oauth"
 	pkgproxy "github.com/internetworklab/cloudping/pkg/proxy"
 	pkgsafemap "github.com/internetworklab/cloudping/pkg/safemap"
 	"github.com/internetworklab/cloudping/pkg/source"
@@ -74,6 +75,7 @@ type HubCmd struct {
 	VisitorSessionTicketGenIntv time.Duration `name:"visitor-jwt-ticket-gen-intv" help:"Interval at which visitor login tickets are generated" default:"1s"`
 	LoginSessionValidity        time.Duration `name:"named-session-validity" help:"Validity of named SSO login sessions" default:"168h"`
 	NonceValidity               time.Duration `name:"nonce-validity" help:"Validity of temporary signed nonces" default:"5m"`
+	PublicOriginDomain          string        `name:"public-origin-domain" env:"CLOUDPING_ORIGIN_DOMAIN" help:"External Hub origin used for CLI OAuth verification URLs" default:"https://ping2.sh"`
 
 	SSOProviderConfigKeyFromEnv  string `name:"sso-provider-config-key-from-env" help:"Name of the environment variable containing the 32-byte base64/hex SSO provider config encryption key" default:"SSO_PROVIDER_CONFIG_KEY"`
 	SSOProviderConfigKeyFromFile string `name:"sso-provider-config-key-from-file" help:"Path to a file containing the SSO provider config encryption key" type:"path"`
@@ -444,6 +446,21 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		blProvider = pkgauth.NewNullBlackListProvider()
 	}
 	jwtValidator := pkgauth.NewStaticKeyJWTValidator(keyProvider, blProvider, hubCmd.RejectVisitor)
+	oauthService, err := oauth.NewService(oauth.Config{
+		Client: store.Client(), Database: hubCmd.MongoDBDatabase, Origin: hubCmd.PublicOriginDomain,
+		IssuerID: hubCmd.JWTIssuerId, TokenIssuer: pkgauth.NewStaticKeyJWTIssuer(keyProvider, hubCmd.JWTIssuerId),
+		SessionValidator: jwtValidator, SessionCookieName: pkghandler.DefaultJWTCookieKey,
+		TokenTTL: hubCmd.LoginSessionValidity,
+	})
+	if err != nil {
+		return fmt.Errorf("create Hub OAuth authorization service: %w", err)
+	}
+	oauthCtx, cancelOAuth := context.WithTimeout(context.Background(), 20*time.Second)
+	err = oauthService.EnsureIndexes(oauthCtx)
+	cancelOAuth()
+	if err != nil {
+		return fmt.Errorf("ensure Hub OAuth indexes: %w", err)
+	}
 	controlJWT := &pkgnodereg.ControlServer{
 		Registry: cr, Backhaul: backhaulHub, IPInfoRegistry: ipInfoRegistry, IPInfoBackhaul: ipInfoBackhaul,
 		ShouldValidateJWT: true, JWTValidator: jwtValidator, TaskSignaling: taskSignaling,
@@ -457,7 +474,7 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	// short-lived ticket inside task_offer before any Task is answered.
 	muxerPublic.Handle("/wt", pkghandler.WithJWTAuth(publicWT, jwtValidator, publicWT))
 
-	handlerWithWeb, loginRegistry, err := hubCmd.newHubPublicHandler(ctx, sharedCtx, publicHandler, jwtValidator, keyProvider, initialProviders)
+	handlerWithWeb, loginRegistry, err := hubCmd.newHubPublicHandler(ctx, sharedCtx, publicHandler, jwtValidator, keyProvider, initialProviders, oauthService.Handler())
 	if err != nil {
 		return fmt.Errorf("assemble Hub public Web and API handler: %w", err)
 	}

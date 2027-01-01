@@ -237,11 +237,11 @@ func (cmd *TaskDNSCmd) Run(root *TaskCLICmd, sharedCtx *pkgutils.GlobalSharedCon
 	out := commandOutput(kongCtx)
 	ui := &cliUI{out: out}
 	ui.banner(sharedCtx.BuildVersion)
-	client, err := root.newClient()
-	if err != nil {
-		return err
-	}
 	return runWithSignals(func(ctx context.Context) error {
+		client, err := root.newClientWithContext(ctx, out)
+		if err != nil {
+			return err
+		}
 		return root.withDynamicSourceProgress(ctx, cmd.probeFlags(), func(probe probeFlags) error {
 			updated := *cmd
 			updated.applyProbeFlags(probe)

@@ -168,3 +168,84 @@ func TestRegistryEmptySnapshotAndMethodGuards(t *testing.T) {
 		t.Fatalf("POST providers = %d Allow=%q", recorder.Code, recorder.Header().Get("Allow"))
 	}
 }
+
+func TestRegistryIdentityNamespaceSurvivesDeletionAndFailedApply(t *testing.T) {
+	registry := newTestRegistry()
+	initial := testProviders()
+	if err := registry.Apply(initial); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := getProviders(t, registry)
+	changed := testProviders()
+	for i := range changed {
+		if changed[i].ID == "iedon" {
+			changed[i].Config["issuer_url"] = "https://different-idp.example"
+		}
+	}
+	if err := registry.Apply(changed); err == nil {
+		t.Fatal("issuer change with a stable provider ID was accepted")
+	}
+	after, _ := getProviders(t, registry)
+	if len(after.Providers) != len(before.Providers) {
+		t.Fatal("failed identity source update replaced last-good snapshot")
+	}
+	if err := registry.Apply(nil); err != nil {
+		t.Fatal(err)
+	}
+	recreated := testProviders()[4:5]
+	recreated[0].Config["issuer_url"] = "https://different-idp.example"
+	if err := registry.Apply(recreated); err == nil {
+		t.Fatal("delete/recreate with a different issuer was accepted")
+	}
+	recreated[0].Config["issuer_url"] = "https://auth.iedon.net"
+	if err := registry.Apply(recreated); err != nil {
+		t.Fatalf("recreating the same IdP with the same provider ID should remain valid: %v", err)
+	}
+}
+
+func TestRegistryClaimMappingHotUpdateAndLastGoodHandler(t *testing.T) {
+	registry := newTestRegistry()
+	provider := testProviders()[4]
+	mapping := sso.ClaimMapping{ID: "corp", UserID: []string{"/sub"}, Username: []string{"/name"}}
+	provider.ClaimMappingID = mapping.ID
+	if err := registry.Apply([]sso.Provider{provider}); err == nil {
+		t.Fatal("legacy Apply accepted an unresolved mapping reference")
+	}
+	if err := registry.ApplySnapshot(sso.Snapshot{Providers: []sso.Provider{provider}, FieldMappings: []sso.ClaimMapping{mapping}}); err != nil {
+		t.Fatal(err)
+	}
+	first := registry.current.Load().entries[provider.ID].handler.(*pkghandler.GenericOIDCLoginHandler)
+	if len(first.ClaimMapping.Username) != 1 || first.ClaimMapping.Username[0] != "/name" {
+		t.Fatalf("initial handler mapping = %+v", first.ClaimMapping)
+	}
+	mapping.Username = []string{"/display_name", "/name"}
+	resolved, err := sso.NormalizeSnapshot(sso.Snapshot{Providers: []sso.Provider{provider}, FieldMappings: []sso.ClaimMapping{mapping}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Apply(resolved.Providers); err != nil {
+		t.Fatalf("legacy Apply with Store-resolved providers failed: %v", err)
+	}
+	second := registry.current.Load().entries[provider.ID].handler.(*pkghandler.GenericOIDCLoginHandler)
+	if first == second || len(second.ClaimMapping.Username) != 2 || second.ClaimMapping.Username[0] != "/display_name" {
+		t.Fatal("legacy hot update did not rebuild the handler with the new mapping")
+	}
+	if err := registry.ApplySnapshot(sso.Snapshot{Providers: []sso.Provider{provider}}); err == nil {
+		t.Fatal("snapshot with a missing mapping was accepted")
+	}
+	if got := registry.current.Load().entries[provider.ID].handler; got != second {
+		t.Fatal("invalid mapping update replaced the last-good handler")
+	}
+}
+
+func TestRegistryVisitorHandlerHasProviderSpecificIdentity(t *testing.T) {
+	registry := newTestRegistry()
+	visitor := testProviders()[0]
+	if err := registry.Apply([]sso.Provider{visitor}); err != nil {
+		t.Fatal(err)
+	}
+	cloned := registry.current.Load().entries[visitor.ID].handler.(*pkghandler.VisitorLoginHandler)
+	if cloned == registry.config.VisitorHandler || cloned.ProviderID != visitor.ID || registry.config.VisitorHandler.ProviderID != "" {
+		t.Fatal("visitor provider ID leaked through a shared handler or was not injected")
+	}
+}

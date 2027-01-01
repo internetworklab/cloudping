@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/google/uuid"
 	pkgauth "github.com/internetworklab/cloudping/pkg/auth"
 	pkggithub "github.com/internetworklab/cloudping/pkg/github"
+	"github.com/internetworklab/cloudping/pkg/sso"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 )
 
@@ -49,6 +49,8 @@ type GithubOAuthLoginHandler struct {
 	GithubOAuthUserInfoURL   string
 	GithubOAuthRevocationURL string
 	AdditionalSubjectPrefix  string
+	ProviderID               string
+	ClaimMapping             sso.ClaimMapping
 
 	LoginSuccessRedirectURL string
 
@@ -107,6 +109,9 @@ func (h *GithubOAuthLoginHandler) getGithubOAuthRedirectURL(nonce string) string
 }
 
 func (h *GithubOAuthLoginHandler) handleStart(w http.ResponseWriter, r *http.Request) {
+	if !prepareLoginReturnTo(w, r) {
+		return
+	}
 	ctx := r.Context()
 	nonce, err := h.NonceIssuer.IssueNonce(ctx)
 	if err != nil {
@@ -211,32 +216,30 @@ func (h *GithubOAuthLoginHandler) handleAuthorizationCode(w http.ResponseWriter,
 		defer revokeGithubTokenAtURL(h.GithubOAuthClientId, h.GithubOAuthAppSecret, tokenResp.AccessToken, h.GithubOAuthRevocationURL)
 	}
 
-	var profile *pkggithub.GithubProfileResponse
-	if h.GithubOAuthUserInfoURL == "" {
-		profile, err = pkggithub.GetGithubProfileByToken(ctx, tokenResp.AccessToken)
-	} else {
-		profile, err = pkggithub.GetGithubProfileByTokenAtURL(ctx, tokenResp.AccessToken, h.GithubOAuthUserInfoURL)
+	userInfoURL := h.GithubOAuthUserInfoURL
+	if userInfoURL == "" {
+		userInfoURL = "https://api.github.com/user"
 	}
+	profile, err := fetchRawUserInfo(ctx, userInfoURL, tokenResp.AccessToken)
 	if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: fmt.Sprintf("Failed to get Github user profile: %v", err)})
 		return
 	}
 
-	githubId := profile.Id
-	if githubId == nil {
+	providerID := h.ProviderID
+	if providerID == "" {
+		providerID = "github"
+	}
+	identity, err := sso.NormalizeIdentity(providerID, sso.ProviderTypeGitHub, h.ClaimMapping, profile)
+	if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
-		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: "Failed to get Id of github user"})
+		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: "Failed to normalize GitHub user identity"})
 		return
 	}
+	subjectId := sessionSubject(sso.ProviderTypeGitHub, providerID, h.AdditionalSubjectPrefix, identity.ExternalSubject)
 
-	subjectId := fmt.Sprintf("github:%d", *githubId)
-	if h.AdditionalSubjectPrefix != "" {
-		subjectId = fmt.Sprintf("%s:%d", h.AdditionalSubjectPrefix, *githubId)
-	}
-	username := profile.Login
-
-	claims, err := h.GetMapClaims(r, subjectId, username)
+	claims, err := h.GetIdentityMapClaims(r, identity, subjectId)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: fmt.Sprintf("Failed to get claims: %v", err)})
@@ -253,14 +256,8 @@ func (h *GithubOAuthLoginHandler) handleAuthorizationCode(w http.ResponseWriter,
 	cookieObj := h.BuildCookieFromToken(DefaultJWTCookieKey, token)
 	http.SetCookie(w, cookieObj)
 
-	redirUrl := "/"
-
-	if u := h.LoginSuccessRedirectURL; u != "" {
-		redirUrl = u
-	}
-
-	log.Printf("User %s (id=%d) from github has been successfully logged in, redirecting to %s", username, *githubId, redirUrl)
-	http.Redirect(w, r, redirUrl, http.StatusTemporaryRedirect)
+	log.Printf("User %s from github provider %q has been successfully logged in", identity.Username, providerID)
+	redirectAfterLogin(w, r, h.LoginSuccessRedirectURL)
 }
 
 func (h *GithubOAuthLoginHandler) BuildCookieFromToken(name, value string) *http.Cookie {
@@ -275,18 +272,11 @@ func (h *GithubOAuthLoginHandler) BuildCookieFromToken(name, value string) *http
 }
 
 func (h *GithubOAuthLoginHandler) GetMapClaims(r *http.Request, subjectId string, username string) (jwt.MapClaims, error) {
+	return newSessionMapClaims(sso.Identity{ProviderID: h.ProviderID, Username: username}, subjectId, h.SessionLifespan)
+}
 
-	customClaims := &pkgauth.CustomClaimType{}
-	customClaims.ID = uuid.NewString()
-	customClaims.Subject = subjectId
-	customClaims.Audience = make([]string, 0)
-	customClaims.Audience = append(customClaims.Audience, pkgauth.AudSession)
-	now := time.Now()
-	customClaims.NotBefore = jwt.NewNumericDate(now)
-	customClaims.ExpiresAt = jwt.NewNumericDate(now.Add(h.SessionLifespan))
-	customClaims.Username = username
-
-	return pkgauth.NewMapClaims(customClaims)
+func (h *GithubOAuthLoginHandler) GetIdentityMapClaims(r *http.Request, identity sso.Identity, subjectID string) (jwt.MapClaims, error) {
+	return newSessionMapClaims(identity, subjectID, h.SessionLifespan)
 }
 
 func revokeGithubToken(cliId, cliSec, token string) error {

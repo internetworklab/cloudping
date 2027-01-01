@@ -14,7 +14,12 @@ import (
 
 type CustomClaimType struct {
 	jwt.RegisteredClaims
-	Username string `json:"username,omitempty"`
+	Username        string `json:"username,omitempty"`
+	IdpID           string `json:"idp_id,omitempty"`
+	ExternalSubject string `json:"external_subject,omitempty"`
+	Email           string `json:"email,omitempty"`
+	Organization    string `json:"organization,omitempty"`
+	OrganizationID  string `json:"organization_id,omitempty"`
 }
 
 type JWTIssuer interface {

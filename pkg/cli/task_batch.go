@@ -158,11 +158,13 @@ func parseBatchArgs(model any, name string, args []string, out io.Writer) (bool,
 	return false, nil
 }
 
-func (r *TaskBatchRunner) client() (TaskAPIClient, error) {
+func (r *TaskBatchRunner) client(ctx context.Context, out io.Writer) (TaskAPIClient, error) {
 	if r.Client != nil {
 		return r.Client, nil
 	}
-	return r.Root.newClient()
+	root := r.Root
+	root.disableInteractiveAuth = true
+	return root.newClientWithContext(ctx, out)
 }
 
 func (r *TaskBatchRunner) acquire(ctx context.Context, limits BatchLimits) (func(), error) {
@@ -243,7 +245,7 @@ func (r *TaskBatchRunner) Run(ctx context.Context, command BatchCommand, args []
 		return &BatchUsageError{Err: fmt.Errorf("unsupported command %q", command)}
 	}
 
-	client, err := r.client()
+	client, err := r.client(ctx, out)
 	if err != nil {
 		return err
 	}

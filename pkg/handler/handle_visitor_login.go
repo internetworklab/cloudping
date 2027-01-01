@@ -11,30 +11,25 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	pkgauth "github.com/internetworklab/cloudping/pkg/auth"
+	"github.com/internetworklab/cloudping/pkg/sso"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 )
 
 type VisitorLoginHandler struct {
-	JWTIssuer       pkgauth.JWTIssuer
-	Validity        time.Duration
-	TicketGenerator pkgauth.TicketGenerator
+	JWTIssuer               pkgauth.JWTIssuer
+	Validity                time.Duration
+	TicketGenerator         pkgauth.TicketGenerator
+	ProviderID              string
+	LoginSuccessRedirectURL string
 }
 
 func (h *VisitorLoginHandler) GetMapClaims(r *http.Request) (jwt.MapClaims, error) {
 	visitorId := rand.IntN(65536)
 	visitorIdStr := fmt.Sprintf("%05d", visitorId)
 
-	customClaims := &pkgauth.CustomClaimType{}
-	customClaims.ID = uuid.NewString()
-	customClaims.Subject = pkgauth.VisitorSubjectPrefix + uuid.NewString()
-	customClaims.Audience = make([]string, 0)
-	customClaims.Audience = append(customClaims.Audience, pkgauth.AudSession)
-	now := time.Now()
-	customClaims.NotBefore = jwt.NewNumericDate(now)
-	customClaims.ExpiresAt = jwt.NewNumericDate(now.Add(h.Validity))
-	customClaims.Username = "visitor-" + visitorIdStr
-
-	return pkgauth.NewMapClaims(customClaims)
+	externalSubject := uuid.NewString()
+	identity := sso.Identity{ProviderID: h.ProviderID, ExternalSubject: externalSubject, Username: "visitor-" + visitorIdStr}
+	return newSessionMapClaims(identity, pkgauth.VisitorSubjectPrefix+externalSubject, h.Validity)
 }
 
 func (h *VisitorLoginHandler) BuildCookieFromToken(token string) *http.Cookie {
@@ -49,6 +44,10 @@ func (h *VisitorLoginHandler) BuildCookieFromToken(token string) *http.Cookie {
 }
 
 func (h *VisitorLoginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !prepareLoginReturnTo(w, r) {
+		return
+	}
+	returnTo := validatedRequestReturnTo(r)
 	ctx := r.Context()
 	_, err := h.TicketGenerator.GetTicket(ctx)
 	if err != nil {
@@ -80,5 +79,5 @@ func (h *VisitorLoginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	cookieObj := h.BuildCookieFromToken(token)
 
 	http.SetCookie(w, cookieObj)
-	http.Redirect(w, r, "/", http.StatusTemporaryRedirect)
+	redirectAfterLoginWithTarget(w, r, h.LoginSuccessRedirectURL, returnTo)
 }

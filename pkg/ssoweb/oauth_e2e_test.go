@@ -11,6 +11,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,14 +24,17 @@ import (
 )
 
 type mockOAuthProvider struct {
-	kind       sso.ProviderType
-	server     *httptest.Server
-	privateKey *rsa.PrivateKey
-	mu         sync.Mutex
-	code       string
-	nonce      string
-	revoked    bool
-	wrongNonce bool
+	kind             sso.ProviderType
+	server           *httptest.Server
+	privateKey       *rsa.PrivateKey
+	mu               sync.Mutex
+	code             string
+	nonce            string
+	revoked          bool
+	wrongNonce       bool
+	wrongUserinfoSub bool
+	idTokenClaims    map[string]any
+	userinfoClaims   map[string]any
 }
 
 func newMockOAuthProvider(t *testing.T, kind sso.ProviderType) *mockOAuthProvider {
@@ -124,11 +128,15 @@ func (m *mockOAuthProvider) handleToken(w http.ResponseWriter, r *http.Request) 
 		if wrongNonce {
 			nonce += "-wrong"
 		}
-		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		claims := jwt.MapClaims{
 			"iss": m.server.URL, "aud": "mock-client", "sub": "oidc-subject",
 			"preferred_username": "oidc-user", "nonce": nonce,
 			"iat": time.Now().Unix(), "exp": time.Now().Add(5 * time.Minute).Unix(),
-		})
+		}
+		for key, value := range m.idTokenClaims {
+			claims[key] = value
+		}
+		token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 		token.Header["kid"] = "mock-key"
 		signed, err := token.SignedString(m.privateKey)
 		if err != nil {
@@ -150,16 +158,25 @@ func (m *mockOAuthProvider) handleUserInfo(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	var claims map[string]any
 	switch m.kind {
 	case sso.ProviderTypeGitHub:
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": 12345, "login": "github-user"})
+		claims = map[string]any{"id": 12345, "login": "github-user"}
 	case sso.ProviderTypeGoogle:
-		_ = json.NewEncoder(w).Encode(map[string]any{"sub": "google-subject", "email": "google-user@example.test"})
+		claims = map[string]any{"sub": "google-subject", "email": "google-user@example.test"}
 	case sso.ProviderTypeGenericOIDC:
-		_ = json.NewEncoder(w).Encode(map[string]any{"sub": "oidc-subject", "preferred_username": "oidc-user"})
+		claims = map[string]any{"sub": "oidc-subject", "preferred_username": "oidc-user"}
 	default:
 		http.Error(w, "unsupported provider", http.StatusBadRequest)
+		return
 	}
+	for key, value := range m.userinfoClaims {
+		claims[key] = value
+	}
+	if m.wrongUserinfoSub {
+		claims["sub"] = "different-userinfo-subject"
+	}
+	_ = json.NewEncoder(w).Encode(claims)
 }
 
 func mockProvider(id string, kind sso.ProviderType, mock *mockOAuthProvider, hubURL string) sso.Provider {
@@ -179,6 +196,10 @@ func mockProvider(id string, kind sso.ProviderType, mock *mockOAuthProvider, hub
 }
 
 func newLoginTestHub(t *testing.T, provider sso.Provider) *httptest.Server {
+	return newLoginTestHubWithMapping(t, provider, nil)
+}
+
+func newLoginTestHubWithMapping(t *testing.T, provider sso.Provider, mapping *sso.ClaimMapping) *httptest.Server {
 	t.Helper()
 	secret := []byte("login-test-signing-secret")
 	issuer := pkgauth.NewStaticKeyJWTIssuer(pkgauth.NewStaticSecretProvider(secret), "login-test")
@@ -193,10 +214,47 @@ func newLoginTestHub(t *testing.T, provider sso.Provider) *httptest.Server {
 	hub := httptest.NewTLSServer(mux)
 	t.Cleanup(hub.Close)
 	provider.Config["redirect_url"] = hub.URL + "/login/as/" + provider.ID + "/auth"
-	if err := registry.Apply([]sso.Provider{provider}); err != nil {
-		t.Fatal(err)
+	if mapping == nil {
+		if err := registry.Apply([]sso.Provider{provider}); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		provider.ClaimMappingID = mapping.ID
+		if err := registry.ApplySnapshot(sso.Snapshot{Providers: []sso.Provider{provider}, FieldMappings: []sso.ClaimMapping{*mapping}}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return hub
+}
+
+func assertSessionIdentity(t *testing.T, hub *httptest.Server, client *http.Client, providerID, externalSubject string) *pkgauth.CustomClaimType {
+	t.Helper()
+	hubURL, err := url.Parse(hub.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessionCookie string
+	for _, cookie := range client.Jar.Cookies(hubURL) {
+		if cookie.Name == pkghandler.DefaultJWTCookieKey {
+			sessionCookie = cookie.Value
+		}
+		if cookie.Name == pkghandler.DefaultReturnToCookieKey {
+			t.Error("return_to cookie remained after successful login")
+		}
+	}
+	if sessionCookie == "" {
+		t.Fatal("session JWT cookie was not stored")
+	}
+	claims := &pkgauth.CustomClaimType{}
+	keys := pkgauth.NewStaticSecretProvider([]byte("login-test-signing-secret"))
+	token, err := jwt.ParseWithClaims(sessionCookie, claims, keys.GetSecret, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
+	if err != nil || !token.Valid {
+		t.Fatalf("parse session JWT: %v", err)
+	}
+	if claims.IdpID != providerID || claims.ExternalSubject != externalSubject {
+		t.Fatalf("identity claims = idp:%q external:%q, want %q/%q", claims.IdpID, claims.ExternalSubject, providerID, externalSubject)
+	}
+	return claims
 }
 
 func loginClient(hub *httptest.Server) *http.Client {
@@ -218,19 +276,20 @@ func readResponseBody(t *testing.T, response *http.Response) string {
 
 func TestOAuthAndArbitraryOIDCLoginFlows(t *testing.T) {
 	tests := []struct {
-		name, id, wantSubject string
-		kind                  sso.ProviderType
+		name, id, wantSubject, wantExternal string
+		kind                                sso.ProviderType
 	}{
-		{name: "github", id: "github", kind: sso.ProviderTypeGitHub, wantSubject: "github:12345"},
-		{name: "google", id: "google", kind: sso.ProviderTypeGoogle, wantSubject: "google:google-subject"},
-		{name: "generic one", id: "acme", kind: sso.ProviderTypeGenericOIDC, wantSubject: "oidc-acme:oidc-subject"},
-		{name: "generic two", id: "other-realm", kind: sso.ProviderTypeGenericOIDC, wantSubject: "oidc-other-realm:oidc-subject"},
+		{name: "github", id: "github", kind: sso.ProviderTypeGitHub, wantSubject: "github:12345", wantExternal: "12345"},
+		{name: "google", id: "google", kind: sso.ProviderTypeGoogle, wantSubject: "google:google-subject", wantExternal: "google-subject"},
+		{name: "generic one", id: "acme", kind: sso.ProviderTypeGenericOIDC, wantSubject: "oidc-acme:oidc-subject", wantExternal: "oidc-subject"},
+		{name: "generic two", id: "other-realm", kind: sso.ProviderTypeGenericOIDC, wantSubject: "oidc-other-realm:oidc-subject", wantExternal: "oidc-subject"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			mock := newMockOAuthProvider(t, test.kind)
 			hub := newLoginTestHub(t, mockProvider(test.id, test.kind, mock, ""))
-			response, err := loginClient(hub).Get(hub.URL + "/login/as/" + test.id + "/start")
+			client := loginClient(hub)
+			response, err := client.Get(hub.URL + "/login/as/" + test.id + "/start")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -240,6 +299,7 @@ func TestOAuthAndArbitraryOIDCLoginFlows(t *testing.T) {
 			if body := readResponseBody(t, response); body != test.wantSubject {
 				t.Fatalf("subject = %q, want %q", body, test.wantSubject)
 			}
+			assertSessionIdentity(t, hub, client, test.id, test.wantExternal)
 			mock.mu.Lock()
 			revoked := mock.revoked
 			mock.mu.Unlock()
@@ -296,4 +356,79 @@ func TestGenericOIDCRejectsNonceMismatch(t *testing.T) {
 		t.Fatalf("nonce mismatch status = %d", response.StatusCode)
 	}
 	response.Body.Close()
+}
+
+func TestGenericOIDCRejectsUserInfoSubjectMismatch(t *testing.T) {
+	mock := newMockOAuthProvider(t, sso.ProviderTypeGenericOIDC)
+	mock.wrongUserinfoSub = true
+	hub := newLoginTestHub(t, mockProvider("acme", sso.ProviderTypeGenericOIDC, mock, ""))
+	response, err := loginClient(hub).Get(hub.URL + "/login/as/acme/start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("userinfo sub mismatch status = %d, want 401", response.StatusCode)
+	}
+}
+
+func TestCustomClaimMappingAndReturnToEndToEnd(t *testing.T) {
+	mock := newMockOAuthProvider(t, sso.ProviderTypeGenericOIDC)
+	mock.idTokenClaims = map[string]any{"employee_id": "employee-123"}
+	mock.userinfoClaims = map[string]any{
+		"profile":      map[string]any{"name": "Mapped User"},
+		"contact":      map[string]any{"email": "mapped@example.test"},
+		"organization": map[string]any{"name": "Mapped Org", "id": "mapped-org-id"},
+	}
+	mapping := &sso.ClaimMapping{
+		ID: "corp", UserID: []string{"/employee_id", "/sub"}, Username: []string{"/profile/name"},
+		Email: []string{"/contact/email"}, Organization: []string{"/organization/name"}, OrganizationID: []string{"/organization/id"},
+	}
+	hub := newLoginTestHubWithMapping(t, mockProvider("acme", sso.ProviderTypeGenericOIDC, mock, ""), mapping)
+	client := loginClient(hub)
+	hubURL, _ := url.Parse(hub.URL)
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL.Host == hubURL.Host && req.URL.Path == "/login/authorize" {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	const target = "/login/authorize?request_id=request-123"
+	response, err := client.Get(hub.URL + "/login/as/acme/start?return_to=" + url.QueryEscape(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusTemporaryRedirect || response.Header.Get("Location") != target {
+		t.Fatalf("return_to response = %d Location=%q", response.StatusCode, response.Header.Get("Location"))
+	}
+	if strings.Contains(response.Header.Get("Location"), "mock-code") || strings.Contains(response.Header.Get("Location"), "state=") {
+		t.Fatal("OAuth callback parameters leaked into return_to")
+	}
+	claims := assertSessionIdentity(t, hub, client, "acme", "employee-123")
+	if claims.Subject != "oidc-acme:employee-123" || claims.Username != "Mapped User" || claims.Email != "mapped@example.test" || claims.Organization != "Mapped Org" || claims.OrganizationID != "mapped-org-id" {
+		t.Fatalf("mapped identity claims = %+v", claims)
+	}
+}
+
+func TestGithubLargeNumericIDEndToEnd(t *testing.T) {
+	mock := newMockOAuthProvider(t, sso.ProviderTypeGitHub)
+	const rawID = "9007199254740993123456789"
+	mock.userinfoClaims = map[string]any{"id": json.Number(rawID), "email": "large-id@example.test", "company": "Example Org"}
+	hub := newLoginTestHub(t, mockProvider("github", sso.ProviderTypeGitHub, mock, ""))
+	client := loginClient(hub)
+	response, err := client.Get(hub.URL + "/login/as/github/start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("large numeric ID login status = %d", response.StatusCode)
+	}
+	if body := readResponseBody(t, response); body != "github:"+rawID {
+		t.Fatalf("large numeric subject = %q", body)
+	}
+	claims := assertSessionIdentity(t, hub, client, "github", rawID)
+	if claims.Email != "large-id@example.test" || claims.Organization != "Example Org" {
+		t.Fatalf("raw GitHub claims were lost: %+v", claims)
+	}
 }

@@ -35,3 +35,14 @@ func TestReadSSOProvidersRejectsMissingEnvironmentAndTrailingJSON(t *testing.T) 
 		t.Fatal("expected trailing JSON to fail")
 	}
 }
+
+func TestReadSSOImportSupportsOptionalClaimMappings(t *testing.T) {
+	input := `{"providers":[{"id":"acme","type":"generic_oidc","display_name":"Acme","enabled":true,"claim_mapping_id":"corp","config":{"issuer_url":"https://issuer.example","client_id":"client","client_secret":"test-only-secret","redirect_url":"https://hub.example/api/login/as/acme/auth"}}],"field_mappings":[{"id":"corp","user_id":["/employee_id","/sub"],"username":["/name"],"email":["/email"],"organization":["/org/name"],"organization_id":["/org/id"]}]}`
+	document, err := readSSOImport(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(document.Providers) != 1 || len(document.FieldMappings) != 1 || document.Providers[0].ClaimMappingID != "corp" || document.FieldMappings[0].UserID[0] != "/employee_id" {
+		t.Fatalf("unexpected CLI import document: %+v", document)
+	}
+}

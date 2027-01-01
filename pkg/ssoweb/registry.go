@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -51,12 +52,14 @@ type snapshot struct {
 }
 
 type Registry struct {
-	config  Config
-	current atomic.Pointer[snapshot]
+	config     Config
+	current    atomic.Pointer[snapshot]
+	mu         sync.Mutex
+	namespaces map[string]sso.IdentityNamespace
 }
 
 func NewRegistry(config Config) *Registry {
-	r := &Registry{config: config}
+	r := &Registry{config: config, namespaces: map[string]sso.IdentityNamespace{}}
 	r.current.Store(&snapshot{entries: map[string]loginEntry{}, types: map[string]sso.ProviderType{}, public: []Provider{}})
 	return r
 }
@@ -74,6 +77,10 @@ func buildHandler(config Config, provider sso.Provider) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	mapping, err := sso.ResolvedMapping(provider)
+	if err != nil {
+		return nil, err
+	}
 	switch provider.Type {
 	case sso.ProviderTypeGitHub:
 		settings, ok := decoded.(*sso.GitHubConfig)
@@ -87,6 +94,7 @@ func buildHandler(config Config, provider sso.Provider) (http.Handler, error) {
 			GithubOAuthLoginPage: settings.AuthorizeURL, GithubOAuthTokenEndpoint: settings.TokenURL,
 			GithubOAuthUserInfoURL: settings.UserInfoURL, GithubOAuthRevocationURL: settings.RevocationURL,
 			AdditionalSubjectPrefix: additionalSubjectPrefix(provider), LoginSuccessRedirectURL: "/",
+			ProviderID: provider.ID, ClaimMapping: mapping,
 		}, nil
 	case sso.ProviderTypeGoogle:
 		settings, ok := decoded.(*sso.GoogleConfig)
@@ -100,6 +108,7 @@ func buildHandler(config Config, provider sso.Provider) (http.Handler, error) {
 			GoogleOAuthLoginPage: settings.AuthorizeURL, GoogleOAuthTokenEndpoint: settings.TokenURL,
 			GoogleOAuthUserInfoEndpoint: settings.UserInfoURL, GoogleOAuthRevocationEndpoint: settings.RevocationURL,
 			AdditionalSubjectPrefix: additionalSubjectPrefix(provider), LoginSuccessRedirectURL: "/",
+			ProviderID: provider.ID, ClaimMapping: mapping,
 		}, nil
 	case sso.ProviderTypeGenericOIDC:
 		settings, ok := decoded.(*sso.GenericOIDCConfig)
@@ -111,6 +120,7 @@ func buildHandler(config Config, provider sso.Provider) (http.Handler, error) {
 			ProviderName: provider.ID, IssuerURL: settings.IssuerURL, ClientId: settings.ClientID,
 			ClientSecret: settings.ClientSecret, RedirectURL: settings.RedirectURL,
 			Scope: strings.Join(settings.Scopes, " "), LoginSuccessRedirectURL: "/",
+			ClaimMapping: mapping,
 		}, nil
 	case sso.ProviderTypeEntraID:
 		settings, ok := decoded.(*sso.EntraIDConfig)
@@ -139,26 +149,59 @@ func buildHandler(config Config, provider sso.Provider) (http.Handler, error) {
 			ProviderName: provider.ID, EntraIDTenantID: settings.TenantID, EntraIDClientID: settings.ClientID,
 			EntraIDClientSecret: settings.ClientSecret, EntraIDRedirURL: settings.RedirectURL,
 			EntraIDScope: strings.Join(settings.Scopes, " "), LoginSuccessRedirectURL: "/", MSALClient: client,
+			ClaimMapping: mapping,
 		}, nil
 	case sso.ProviderTypeVisitor:
 		if config.VisitorHandler == nil {
 			return nil, fmt.Errorf("visitor login handler is not configured")
 		}
-		return config.VisitorHandler, nil
+		visitor := *config.VisitorHandler
+		visitor.ProviderID = provider.ID
+		return &visitor, nil
 	default:
 		return nil, fmt.Errorf("unsupported SSO provider type %q", provider.Type)
 	}
 }
 
 func (r *Registry) Apply(providers []sso.Provider) error {
+	return r.apply(providers, false)
+}
+
+// ApplySnapshot validates provider+mapping consistency before atomically
+// replacing all login handlers and the public provider list.
+func (r *Registry) ApplySnapshot(snapshot sso.Snapshot) error {
+	normalized, err := sso.NormalizeSnapshot(snapshot)
+	if err != nil {
+		return err
+	}
+	return r.apply(normalized.Providers, true)
+}
+
+func (r *Registry) apply(providers []sso.Provider, resolvedSnapshot bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	next := &snapshot{entries: map[string]loginEntry{}, types: map[string]sso.ProviderType{}, public: []Provider{}}
+	candidateNamespaces := map[string]sso.IdentityNamespace{}
 	visitorCount := 0
 	for _, provider := range providers {
 		if err := sso.ValidateProvider(provider); err != nil {
 			return fmt.Errorf("provider %q: %w", provider.ID, err)
 		}
+		source, err := sso.ProviderIdentitySource(provider)
+		if err != nil {
+			return fmt.Errorf("provider %q identity source: %w", provider.ID, err)
+		}
+		if source != "" {
+			if binding, exists := r.namespaces[provider.ID]; exists && (binding.Type != provider.Type || binding.Source != source) {
+				return fmt.Errorf("provider %q identity namespace is immutable; use a new provider ID for a different IdP", provider.ID)
+			}
+			candidateNamespaces[provider.ID] = sso.IdentityNamespace{ID: provider.ID, Type: provider.Type, Source: source}
+		}
 		if _, exists := next.types[provider.ID]; exists {
 			return fmt.Errorf("duplicate provider id %q", provider.ID)
+		}
+		if !resolvedSnapshot && provider.ClaimMappingID != "" && len(provider.ResolvedClaimMapping.UserID) == 0 {
+			return fmt.Errorf("provider %q claim mapping %q requires ApplySnapshot or a resolved Store snapshot", provider.ID, provider.ClaimMappingID)
 		}
 		next.types[provider.ID] = provider.Type
 		if previous := r.current.Load(); previous != nil {
@@ -196,6 +239,11 @@ func (r *Registry) Apply(providers []sso.Provider) error {
 		}
 		return next.public[i].SortOrder < next.public[j].SortOrder
 	})
+	for id, binding := range candidateNamespaces {
+		if _, exists := r.namespaces[id]; !exists {
+			r.namespaces[id] = binding
+		}
+	}
 	r.current.Store(next)
 	return nil
 }

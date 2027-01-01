@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/google/uuid"
 	pkgauth "github.com/internetworklab/cloudping/pkg/auth"
 	pkgoidc "github.com/internetworklab/cloudping/pkg/oidc"
+	"github.com/internetworklab/cloudping/pkg/sso"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 )
 
@@ -52,8 +52,9 @@ type GenericOIDCLoginHandler struct {
 
 	LoginSuccessRedirectURL string
 
-	TokenIssuer pkgauth.JWTIssuer
-	NonceIssuer pkgauth.NonceIssuer
+	TokenIssuer  pkgauth.JWTIssuer
+	NonceIssuer  pkgauth.NonceIssuer
+	ClaimMapping sso.ClaimMapping
 
 	discoveryCache *pkgoidc.DiscoveryCache
 	providerCache  *pkgoidc.ProviderCache
@@ -126,6 +127,9 @@ func (h *GenericOIDCLoginHandler) buildAuthorizeURL(nonce, authzEndpoint string)
 }
 
 func (h *GenericOIDCLoginHandler) handleStart(w http.ResponseWriter, r *http.Request) {
+	if !prepareLoginReturnTo(w, r) {
+		return
+	}
 	ctx := r.Context()
 
 	disc, err := h.getDiscovery(ctx)
@@ -275,7 +279,7 @@ func (h *GenericOIDCLoginHandler) handleAuthorizationCode(w http.ResponseWriter,
 		return
 	}
 
-	idToken, err := pkgoidc.VerifyIDToken(ctx, h.getProviderCache(), h.ClientId, tokenResp.IdToken, nonce)
+	_, err = pkgoidc.VerifyIDToken(ctx, h.getProviderCache(), h.ClientId, tokenResp.IdToken, nonce)
 	if err != nil {
 		log.Printf("ID token verification failed for OIDC provider %q: %v", h.getProviderName(), err)
 		w.WriteHeader(http.StatusUnauthorized)
@@ -288,53 +292,46 @@ func (h *GenericOIDCLoginHandler) handleAuthorizationCode(w http.ResponseWriter,
 		defer revokeOIDCToken(disc.RevocationEndpoint, tokenResp.AccessToken)
 	}
 
-	// Extract user identity from the verified ID token claims first.
-	idTokenClaims := new(pkgoidc.UserInfoResponse)
-	if err := idToken.Claims(idTokenClaims); err != nil {
+	// Decode the verified token again with UseNumber to retain every raw claim.
+	idTokenClaims, err := decodeVerifiedRawTokenClaims(tokenResp.IdToken)
+	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: fmt.Sprintf("Failed to extract ID token claims: %v", err)})
 		return
 	}
 
-	userId := idTokenClaims.Sub
-	if userId == "" {
+	userId, ok := idTokenClaims["sub"].(string)
+	if !ok || userId == "" {
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: "Failed to get user ID (sub claim) from ID token"})
 		return
 	}
 
-	subjectId := fmt.Sprintf("oidc-%s:%s", h.getProviderName(), userId)
-
-	username := idTokenClaims.PreferredUsername
-	if username == "" {
-		username = idTokenClaims.Email
-	}
-	if username == "" {
-		username = idTokenClaims.Name
-	}
-
 	// Enrich profile from the userinfo endpoint if the provider exposes one.
+	var userinfoClaims map[string]any
 	if disc.UserInfoEndpoint != "" {
-		userinfo, err := pkgoidc.FetchUserInfo(ctx, disc.UserInfoEndpoint, tokenResp.AccessToken)
+		userinfo, err := fetchRawUserInfo(ctx, disc.UserInfoEndpoint, tokenResp.AccessToken)
 		if err != nil {
 			log.Printf("Failed to fetch userinfo from %q (non-fatal): %v", disc.UserInfoEndpoint, err)
 		} else {
-			if userinfo.Sub != "" && userinfo.Sub != userId {
-				log.Printf("userinfo sub %q differs from ID token sub %q", userinfo.Sub, userId)
+			userinfoSub, ok := userinfo["sub"].(string)
+			if !ok || userinfoSub == "" || userinfoSub != userId {
+				w.WriteHeader(http.StatusUnauthorized)
+				json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: "UserInfo subject does not match the verified ID token subject"})
+				return
 			}
-			if username == "" {
-				username = userinfo.PreferredUsername
-			}
-			if username == "" {
-				username = userinfo.Email
-			}
-			if username == "" {
-				username = userinfo.Name
-			}
+			userinfoClaims = userinfo
 		}
 	}
+	identity, err := sso.NormalizeIdentity(h.getProviderName(), sso.ProviderTypeGenericOIDC, h.ClaimMapping, idTokenClaims, userinfoClaims)
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: "Failed to normalize OIDC user identity"})
+		return
+	}
+	subjectId := sessionSubject(sso.ProviderTypeGenericOIDC, h.getProviderName(), "", identity.ExternalSubject)
 
-	claims, err := h.GetMapClaims(r, subjectId, username)
+	claims, err := h.GetIdentityMapClaims(r, identity, subjectId)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: fmt.Sprintf("Failed to get claims: %v", err)})
@@ -350,13 +347,8 @@ func (h *GenericOIDCLoginHandler) handleAuthorizationCode(w http.ResponseWriter,
 
 	http.SetCookie(w, h.BuildCookieFromToken(DefaultJWTCookieKey, token))
 
-	redirUrl := "/"
-	if u := h.LoginSuccessRedirectURL; u != "" {
-		redirUrl = u
-	}
-
-	log.Printf("User %s (id=%s) from OIDC provider %q has been successfully logged in, redirecting to %s", username, userId, h.getProviderName(), redirUrl)
-	http.Redirect(w, r, redirUrl, http.StatusTemporaryRedirect)
+	log.Printf("User %s from OIDC provider %q has been successfully logged in", identity.Username, h.getProviderName())
+	redirectAfterLogin(w, r, h.LoginSuccessRedirectURL)
 }
 
 func (h *GenericOIDCLoginHandler) BuildCookieFromToken(name, value string) *http.Cookie {
@@ -371,18 +363,11 @@ func (h *GenericOIDCLoginHandler) BuildCookieFromToken(name, value string) *http
 }
 
 func (h *GenericOIDCLoginHandler) GetMapClaims(r *http.Request, subjectId string, username string) (jwt.MapClaims, error) {
+	return newSessionMapClaims(sso.Identity{ProviderID: h.getProviderName(), Username: username}, subjectId, h.SessionLifespan)
+}
 
-	customClaims := &pkgauth.CustomClaimType{}
-	customClaims.ID = uuid.NewString()
-	customClaims.Subject = subjectId
-	customClaims.Audience = make([]string, 0)
-	customClaims.Audience = append(customClaims.Audience, pkgauth.AudSession)
-	now := time.Now()
-	customClaims.NotBefore = jwt.NewNumericDate(now)
-	customClaims.ExpiresAt = jwt.NewNumericDate(now.Add(h.SessionLifespan))
-	customClaims.Username = username
-
-	return pkgauth.NewMapClaims(customClaims)
+func (h *GenericOIDCLoginHandler) GetIdentityMapClaims(r *http.Request, identity sso.Identity, subjectID string) (jwt.MapClaims, error) {
+	return newSessionMapClaims(identity, subjectID, h.SessionLifespan)
 }
 
 // revokeOIDCToken revokes the OAuth access token at the provider's revocation endpoint.

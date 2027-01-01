@@ -79,3 +79,36 @@ func TestReadProvidersJSONRejectsInvalidDocuments(t *testing.T) {
 		t.Fatal("nil reader accepted")
 	}
 }
+
+func TestReadImportJSONWithClaimMappings(t *testing.T) {
+	provider := testProvider(ProviderTypeGenericOIDC)
+	provider.ClaimMappingID = "corp"
+	mapping := validTestClaimMapping()
+	raw, err := json.Marshal(ImportDocument{Providers: []Provider{provider}, FieldMappings: []ClaimMapping{mapping}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := ReadImportJSON(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(document.Providers) != 1 || document.Providers[0].ClaimMappingID != "corp" || len(document.FieldMappings) != 1 || document.FieldMappings[0].UserID[0] != "/account/id" {
+		t.Fatalf("unexpected extended import: %+v", document)
+	}
+	if _, err := ReadProvidersJSON(bytes.NewReader(raw)); err == nil {
+		t.Fatal("legacy provider-only decoder silently discarded field_mappings")
+	}
+	invalid := map[string]string{
+		"null mappings":         `{"providers":[],"field_mappings":null}`,
+		"unknown mapping field": `{"providers":[],"field_mappings":[{"id":"corp","user_id":["/sub"],"unexpected":true}]}`,
+		"missing user_id":       `{"providers":[],"field_mappings":[{"id":"corp"}]}`,
+		"invalid pointer":       `{"providers":[],"field_mappings":[{"id":"corp","user_id":["sub"]}]}`,
+	}
+	for name, input := range invalid {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ReadImportJSON(strings.NewReader(input)); err == nil {
+				t.Fatal("invalid mapping import was accepted")
+			}
+		})
+	}
+}

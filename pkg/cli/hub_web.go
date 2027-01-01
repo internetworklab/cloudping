@@ -22,7 +22,7 @@ func isPublicAPIPath(path string) bool {
 }
 
 func isWebAuthExemptPath(path string, whitelist []string) bool {
-	if path == "/login" || path == "/login/" || path == "/_next" || strings.HasPrefix(path, "/_next/") {
+	if path == "/login" || strings.HasPrefix(path, "/login/") || path == "/_next" || strings.HasPrefix(path, "/_next/") {
 		return true
 	}
 	for _, allowed := range whitelist {
@@ -51,7 +51,15 @@ func (hubCmd *HubCmd) assembleHubPublicHandler(
 	jwtValidator pkgauth.JWTValidator,
 	keyProvider pkgauth.SecretProvider,
 	initialProviders []sso.Provider,
+	oauthServices ...http.Handler,
 ) (http.Handler, *ssoweb.Registry, error) {
+	if len(oauthServices) > 1 {
+		return nil, nil, fmt.Errorf("at most one OAuth service may be configured")
+	}
+	var oauthService http.Handler
+	if len(oauthServices) == 1 {
+		oauthService = oauthServices[0]
+	}
 	if hubCmd.VisitorSessionTicketGenIntv <= 0 {
 		return nil, nil, fmt.Errorf("visitor ticket generation interval must be positive")
 	}
@@ -86,6 +94,14 @@ func (hubCmd *HubCmd) assembleHubPublicHandler(
 	}
 	authenticatedAPI := pkghandler.WithJWTAuth(muxerPublic, jwtValidator, anonymousAPI)
 	apiWithLogin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/oauth/") {
+			if oauthService == nil {
+				http.NotFound(w, r)
+				return
+			}
+			oauthService.ServeHTTP(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/login/") {
 			loginMux.ServeHTTP(w, r)
 			return
@@ -147,6 +163,7 @@ func (hubCmd *HubCmd) newHubPublicHandler(
 	jwtValidator pkgauth.JWTValidator,
 	keyProvider pkgauth.SecretProvider,
 	initialProviders []sso.Provider,
+	oauthServices ...http.Handler,
 ) (http.Handler, *ssoweb.Registry, error) {
 	distFS, err := webassets.DistFS()
 	if err != nil {
@@ -163,5 +180,5 @@ func (hubCmd *HubCmd) newHubPublicHandler(
 	if err != nil {
 		return nil, nil, fmt.Errorf("create static web assets handler: %w", err)
 	}
-	return hubCmd.assembleHubPublicHandler(ctx, muxerPublic, staticHandler, jwtValidator, keyProvider, initialProviders)
+	return hubCmd.assembleHubPublicHandler(ctx, muxerPublic, staticHandler, jwtValidator, keyProvider, initialProviders, oauthServices...)
 }

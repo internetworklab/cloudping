@@ -13,8 +13,8 @@ import (
 
 	"github.com/AzureAD/microsoft-authentication-library-for-go/apps/confidential"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/google/uuid"
 	pkgauth "github.com/internetworklab/cloudping/pkg/auth"
+	"github.com/internetworklab/cloudping/pkg/sso"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 )
 
@@ -43,6 +43,7 @@ type EntraIDLoginHandler struct {
 	// Defaults to "entra" if empty.
 	// An example usage is that, we could have multiple Entra ID handler endpoint, each with different Entra ID parameters.
 	ProviderName string
+	ClaimMapping sso.ClaimMapping
 }
 
 func (h *EntraIDLoginHandler) getProviderName() string {
@@ -97,6 +98,9 @@ func (h *EntraIDLoginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *EntraIDLoginHandler) handleStart(w http.ResponseWriter, r *http.Request) {
+	if !prepareLoginReturnTo(w, r) {
+		return
+	}
 	ctx := r.Context()
 
 	nonce, err := h.NonceIssuer.IssueNonce(ctx)
@@ -188,37 +192,30 @@ func (h *EntraIDLoginHandler) handleAuthorizationCode(w http.ResponseWriter, r *
 		return
 	}
 
-	// Entra ID uses "oid" (Object ID) as the stable user identifier; fallback to "sub"
-	entraUserID := result.IDToken.Oid
-	if entraUserID == "" {
-		entraUserID = result.IDToken.Subject
+	entraClaims := make(map[string]any)
+	if result.IDToken.RawToken != "" {
+		entraClaims, err = decodeVerifiedRawTokenClaims(result.IDToken.RawToken)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: "Failed to decode verified Entra ID token claims"})
+			return
+		}
+	} else {
+		entraClaims["oid"] = result.IDToken.Oid
+		entraClaims["sub"] = result.IDToken.Subject
+		entraClaims["email"] = result.IDToken.Email
+		entraClaims["preferred_username"] = result.IDToken.PreferredUsername
+		entraClaims["tid"] = result.IDToken.TenantID
 	}
-
-	// DONT do the following, becase nor preferred_name or email is considered a stable user identifier,
-	// so, if we can't get something that looks like a stable user identifer, we reject the login.
-	// if entraUserID == "" {
-	// 	entraUserID = result.IDToken.PreferredUsername
-	// }
-	// if entraUserID == "" {
-	// 	entraUserID = result.IDToken.Email
-	// }
-
-	if entraUserID == "" {
+	identity, err := sso.NormalizeIdentity(h.getProviderName(), sso.ProviderTypeEntraID, h.ClaimMapping, entraClaims)
+	if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
-		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: "Failed to get stable user ID (e.g. oid/sub) from Entra ID token"})
+		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: "Failed to get a stable Entra user identity (oid/sub)"})
 		return
 	}
+	subjectId := sessionSubject(sso.ProviderTypeEntraID, h.getProviderName(), "", identity.ExternalSubject)
 
-	email := result.IDToken.Email
-	name := result.IDToken.PreferredUsername
-
-	subjectId := fmt.Sprintf("entraid-%s:%s", h.getProviderName(), entraUserID)
-	username := email
-	if username == "" {
-		username = name
-	}
-
-	jwtClaims, err := h.GetMapClaims(r, subjectId, username)
+	jwtClaims, err := h.GetIdentityMapClaims(r, identity, subjectId)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: fmt.Sprintf("Failed to get claims: %v", err)})
@@ -235,13 +232,8 @@ func (h *EntraIDLoginHandler) handleAuthorizationCode(w http.ResponseWriter, r *
 	cookieObj := h.BuildCookieFromToken(DefaultJWTCookieKey, token)
 	http.SetCookie(w, cookieObj)
 
-	redirUrl := "/"
-	if u := h.LoginSuccessRedirectURL; u != "" {
-		redirUrl = u
-	}
-
-	log.Printf("User %s (id=%s) from entra id has been successfully logged in, redirecting to %s", username, entraUserID, redirUrl)
-	http.Redirect(w, r, redirUrl, http.StatusTemporaryRedirect)
+	log.Printf("User %s from Entra provider %q has been successfully logged in", identity.Username, h.getProviderName())
+	redirectAfterLogin(w, r, h.LoginSuccessRedirectURL)
 }
 
 func (h *EntraIDLoginHandler) BuildCookieFromToken(name, value string) *http.Cookie {
@@ -256,17 +248,11 @@ func (h *EntraIDLoginHandler) BuildCookieFromToken(name, value string) *http.Coo
 }
 
 func (h *EntraIDLoginHandler) GetMapClaims(r *http.Request, subjectId string, username string) (jwt.MapClaims, error) {
-	customClaims := &pkgauth.CustomClaimType{}
-	customClaims.ID = uuid.NewString()
-	customClaims.Subject = subjectId
-	customClaims.Audience = make([]string, 0)
-	customClaims.Audience = append(customClaims.Audience, pkgauth.AudSession)
-	now := time.Now()
-	customClaims.NotBefore = jwt.NewNumericDate(now)
-	customClaims.ExpiresAt = jwt.NewNumericDate(now.Add(h.SessionLifespan))
-	customClaims.Username = username
+	return newSessionMapClaims(sso.Identity{ProviderID: h.getProviderName(), Username: username}, subjectId, h.SessionLifespan)
+}
 
-	return pkgauth.NewMapClaims(customClaims)
+func (h *EntraIDLoginHandler) GetIdentityMapClaims(r *http.Request, identity sso.Identity, subjectID string) (jwt.MapClaims, error) {
+	return newSessionMapClaims(identity, subjectID, h.SessionLifespan)
 }
 
 func (h *EntraIDLoginHandler) handleNotFoundForThis(w http.ResponseWriter, r *http.Request) {
