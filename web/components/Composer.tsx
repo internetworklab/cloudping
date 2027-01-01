@@ -24,7 +24,7 @@ import { isValid as isValidIP } from "ipaddr.js";
 import { DBIPQueryProvidersLister, getIPQueryServiceAPIPrefix } from "@/apis/ip-query";
 import { generateRandomTaskId } from "@/apis/random";
 import { listSources } from "@/apis/task-client";
-import { createTaskRequest, splitTargets, type CreateTaskRequest } from "@/apis/task-request";
+import { createTaskRequest, splitTargets, validateProbeTargets, type CreateTaskRequest } from "@/apis/task-request";
 import { getQueryTypeLabel, getQueryTypeTextPlaceholder, RouteQueryType } from "@/apis/types";
 import { OptionsPanel, OptionsTrigger, optionsSummary } from "@/components/AdvancedOptions";
 import { Segmented, type SegmentOption } from "@/components/Segmented";
@@ -33,6 +33,7 @@ import { fontMono } from "@/design/theme";
 import { defaultDraft, loadDraft, saveDraft, type ComposerDraft, type Tool } from "@/lib/draft";
 import { countLabel } from "@/lib/format";
 import { routeQueryEnabled } from "@/lib/site";
+import { resolveSourceSelection } from "@/lib/sources";
 
 // The Task API rejects more than 256 source/target cells.
 const MAX_CELLS = 256;
@@ -67,8 +68,10 @@ export function Composer(props: {
   onCreateProbe: (request: CreateTaskRequest, idempotencyKey: string) => Promise<void>;
   onRunIpLookup: (request: IpLookupRequest) => void;
   onRunRouteLookup: (request: RouteLookupRequest) => void;
+  /** Replaces the draft stored in this browser. Omit it to restore that draft after mount. */
+  initialDraft?: ComposerDraft;
 }) {
-  const [draft, setDraft] = useState<ComposerDraft>(defaultDraft);
+  const [draft, setDraft] = useState<ComposerDraft>(props.initialDraft ?? defaultDraft);
   const [hydrated, setHydrated] = useState(false);
   const [targets, setTargets] = useState("");
   const [optionsOpen, setOptionsOpen] = useState(false);
@@ -81,36 +84,30 @@ export function Composer(props: {
 
   // The first render matches the server; the stored draft applies after mount.
   useEffect(() => {
-    setDraft(loadDraft());
+    if (!props.initialDraft) setDraft(loadDraft());
     setHydrated(true);
+    // Only the first mount restores the stored draft.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
-    if (hydrated) saveDraft(draft);
-  }, [draft, hydrated]);
+    if (hydrated && !props.initialDraft) saveDraft(draft);
+  }, [draft, hydrated, props.initialDraft]);
 
   const tool: Tool = draft.tool === "route" && !routeQueryEnabled ? "ping" : draft.tool;
   const isProbe = tool === "ping" || tool === "traceroute";
 
   const sourcesQuery = useQuery({ queryKey: ["sources"], queryFn: () => listSources(), staleTime: 60_000 });
-  const capable = useMemo(
-    () =>
-      (sourcesQuery.data ?? []).filter(
-        (source) =>
-          source.capabilities.includes("ping") &&
-          (draft.options.protocol !== "udp" || source.capabilities.includes("udp")),
-      ),
-    [sourcesQuery.data, draft.options.protocol],
-  );
+  const probeLabel = tool === "traceroute" ? "Traceroute" : "Ping";
   const parsedTargets = useMemo(() => splitTargets(targets), [targets]);
   const maxSources = Math.max(1, Math.floor(MAX_CELLS / Math.max(1, parsedTargets.length)));
-  const selectedSources = useMemo(() => {
-    const all = capable.slice(0, maxSources).map((source) => source.node_name);
-    if (draft.sources === null) return all;
-    const available = new Set(capable.map((source) => source.node_name));
-    const kept = draft.sources.filter((name) => available.has(name)).slice(0, maxSources);
-    // A saved selection that no longer exists anywhere falls back to every location.
-    return draft.sources.length > 0 && kept.length === 0 ? all : kept;
-  }, [capable, draft.sources, maxSources]);
+  // An explicit selection is only narrowed by a protocol switch, never widened to every location.
+  const selection = useMemo(
+    () => resolveSourceSelection(sourcesQuery.data ?? [], draft.sources, draft.options.protocol, probeLabel, maxSources),
+    [sourcesQuery.data, draft.sources, draft.options.protocol, probeLabel, maxSources],
+  );
+  const capable = selection.capable;
+  const selectedSources = selection.selected;
+  const locationsLoaded = sourcesQuery.isSuccess;
 
   const ipProvidersLister = useMemo(() => new DBIPQueryProvidersLister(getIPQueryServiceAPIPrefix()), []);
   const providersQuery = useQuery({
@@ -123,13 +120,35 @@ export function Composer(props: {
   const provider = draft.ipProviders?.find((name) => providers.includes(name)) ?? providers[0] ?? "";
 
   const setTool = (next: Tool) => {
-    setDraft((current) => ({ ...current, tool: next }));
+    setDraft((current) => ({
+      ...current,
+      tool: next,
+      options: next === "traceroute" && current.options.protocol === "tcp"
+        ? { ...current.options, protocol: "icmp" }
+        : current.options,
+    }));
     setTargetError(undefined);
     setFormError(undefined);
   };
 
+  const tcpPing = tool === "ping" && draft.options.protocol === "tcp";
+  const locationProblem = sourcesQuery.isError
+    ? "Could not load locations. Try again in a moment."
+    : locationsLoaded && selection.problem
+      ? selection.problem.message
+      : "Select at least one location";
+  // A protocol switch that leaves nothing to run from is stated before the user presses Run.
+  const protocolHint = locationsLoaded && (selection.problem?.reason === "none-capable" || selection.problem?.reason === "selection-lost")
+    ? selection.problem.message
+    : undefined;
   const picks =
-    tool === "ip" ? ["1.1.1.1", "8.8.8.8", "9.9.9.9"] : tool === "route" ? [] : ["1.1.1.1", "8.8.8.8", "example.com"];
+    tool === "ip"
+      ? ["1.1.1.1", "8.8.8.8", "9.9.9.9"]
+      : tool === "route"
+        ? []
+        : tcpPing
+          ? ["example.com:443", "1.1.1.1:443", "[2001:db8::1]:443"]
+          : ["1.1.1.1", "8.8.8.8", "example.com"];
   const applyPick = (value: string) => {
     setTargetError(undefined);
     if (tool === "traceroute") {
@@ -165,8 +184,14 @@ export function Composer(props: {
       setTargets("");
       return;
     }
+    try {
+      validateProbeTargets(parsedTargets, tool, draft.options.protocol);
+    } catch (cause) {
+      setTargetError(cause instanceof Error ? cause.message : String(cause));
+      return;
+    }
     if (selectedSources.length === 0) {
-      setFormError(sourcesQuery.isError ? "Could not load locations. Try again in a moment." : "Select at least one location");
+      setFormError(locationProblem);
       return;
     }
     let request: CreateTaskRequest;
@@ -203,7 +228,7 @@ export function Composer(props: {
   };
 
   const targetLabel =
-    tool === "ip" ? "IP addresses" : tool === "route" ? getQueryTypeLabel(draft.routeType) : "To";
+    tool === "ip" ? "IP addresses" : tool === "route" ? getQueryTypeLabel(draft.routeType) : tcpPing ? "To (host:port)" : "To";
   const placeholder =
     tool === "ip"
       ? "1.1.1.1, 8.8.8.8"
@@ -211,10 +236,12 @@ export function Composer(props: {
         ? getQueryTypeTextPlaceholder(draft.routeType)
         : tool === "traceroute"
           ? "example.com"
+          : tcpPing
+            ? "example.com:443, [2001:db8::1]:443"
           : "example.com, 1.1.1.1";
   const runLabel =
     tool === "ping" || tool === "traceroute" ? "Run" : tool === "ip" ? "Go" : "Search";
-  const capped = capable.length > selectedSources.length && draft.sources === null;
+  const capped = selection.capped;
 
   return (
     <Card component="section" aria-label="Create a measurement" sx={{ p: { xs: 2, sm: 2.5 } }}>
@@ -271,24 +298,31 @@ export function Composer(props: {
                 {targetError}
               </Typography>
             ) : (
-              picks.length > 0 && (
-                <>
+              <>
+                {tcpPing && (
                   <Typography variant="caption" color="text.secondary">
-                    Try
+                    Use host:port; bracket IPv6 as [IPv6]:port.
                   </Typography>
-                  {picks.map((pick) => (
-                    <Button
-                      key={pick}
-                      size="small"
-                      variant="text"
-                      onClick={() => applyPick(pick)}
-                      sx={{ minHeight: 26, px: 1, py: 0, fontFamily: fontMono, fontSize: 12.5, color: "var(--cp-accent)" }}
-                    >
-                      {pick}
-                    </Button>
-                  ))}
-                </>
-              )
+                )}
+                {picks.length > 0 && (
+                  <>
+                    <Typography variant="caption" color="text.secondary">
+                      Try
+                    </Typography>
+                    {picks.map((pick) => (
+                      <Button
+                        key={pick}
+                        size="small"
+                        variant="text"
+                        onClick={() => applyPick(pick)}
+                        sx={{ minHeight: 26, px: 1, py: 0, fontFamily: fontMono, fontSize: 12.5, color: "var(--cp-accent)" }}
+                      >
+                        {pick}
+                      </Button>
+                    ))}
+                  </>
+                )}
+              </>
             )}
           </Stack>
         </Box>
@@ -300,7 +334,11 @@ export function Composer(props: {
               selected={selectedSources}
               loading={sourcesQuery.isLoading}
               error={sourcesQuery.isError ? (sourcesQuery.error instanceof Error ? sourcesQuery.error.message : "Could not load locations") : undefined}
-              onChange={(sources) => setDraft((current) => ({ ...current, sources }))}
+              emptyText={locationsLoaded && selection.problem?.reason === "none-capable" ? `${selection.problem.message}.` : undefined}
+              onChange={(sources) => {
+                setFormError(undefined);
+                setDraft((current) => ({ ...current, sources }));
+              }}
             />
           )}
           {isProbe && (
@@ -347,12 +385,22 @@ export function Composer(props: {
           </Typography>
         )}
 
+        {protocolHint && (
+          <Typography role="status" variant="caption" sx={{ color: "var(--cp-warning)" }}>
+            {protocolHint}
+          </Typography>
+        )}
+
         <Collapse in={optionsOpen && isProbe} unmountOnExit>
           <Box sx={{ pt: 2, borderTop: "1px solid var(--cp-border)" }}>
             <OptionsPanel
               options={draft.options}
               traceroute={tool === "traceroute"}
-              onChange={(options) => setDraft((current) => ({ ...current, options }))}
+              onChange={(options) => {
+                setTargetError(undefined);
+                setFormError(undefined);
+                setDraft((current) => ({ ...current, options }));
+              }}
             />
           </Box>
         </Collapse>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { aggregatePingEvents } from "../../apis/task-results";
-import { probeEvent, taskFixture } from "../../apis/__tests__/fixtures";
+import { probeEvent, taskFixture, tcpReply, tcpTaskFixture } from "../../apis/__tests__/fixtures";
 import { buildPingMatrix, cellKey, matrixToText, sortRows } from "../ping";
 
 const task = taskFixture("ping");
@@ -90,6 +90,36 @@ describe("matrixToText", () => {
       "Target\tSOURCE-A\tSOURCE-B",
       "one.example\t10.0 ms (50% loss)\t20.0 ms",
       "192.0.2.2\t30.0 ms\t…",
+    ]);
+  });
+});
+
+describe("TCP Ping matrix", () => {
+  const tcpTask = tcpTaskFixture();
+  const tcpResults = aggregatePingEvents(tcpTask, [
+    probeEvent({ task: tcpTask, seq: 1, sample: 1, type: "probe.tcp.result.v1", replies: [tcpReply()], rttNS: [15_000_000], outcomeRTTMS: 15 }),
+    probeEvent({ task: tcpTask, seq: 2, sample: 2, type: "probe.tcp.result.v1", status: "timeout" }),
+    probeEvent({ task: tcpTask, seq: 3, sourceIndex: 1, sample: 1, type: "probe.tcp.result.v1", replies: [tcpReply()], rttNS: [25_000_000], outcomeRTTMS: 25 }),
+  ]);
+
+  it("labels targets with their ports and keeps matrix statistics", () => {
+    const matrix = buildPingMatrix(tcpTask, tcpResults, "targets-rows");
+    expect(matrix.rows.map((row) => row.label)).toEqual(["one.example:443", "[2001:db8::2]:8443"]);
+    expect(matrix.at("T000001", "source-a")).toMatchObject({ sent: 2, received: 1, lossPercent: 50, avg: 15 });
+    expect(matrix.at("T000001", "source-a")?.samples).toEqual([
+      { seq: 1, rtt: 15, ok: true },
+      { seq: 2, rtt: undefined, ok: false },
+    ]);
+    expect(matrix.at("T000001", "source-b")).toMatchObject({ sent: 1, received: 1, avg: 25 });
+    expect([...matrix.best]).toEqual([cellKey("source-a", "T000001")]);
+  });
+
+  it("exports port-qualified targets as text", () => {
+    const matrix = buildPingMatrix(tcpTask, tcpResults, "targets-rows");
+    expect(matrixToText(matrix).split("\n")).toEqual([
+      "Target\tSOURCE-A\tSOURCE-B",
+      "one.example:443\t15.0 ms (50% loss)\t25.0 ms",
+      "[2001:db8::2]:8443\t…\t…",
     ]);
   });
 });

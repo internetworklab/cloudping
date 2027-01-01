@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,12 +33,12 @@ const (
 )
 
 type PingArgs struct {
-	Destinations    []string `json:"destinations" jsonschema:"Up to four destination hostnames or IP addresses."`
+	Destinations    []string `json:"destinations" jsonschema:"Up to four destinations. ICMP/UDP use hostnames or IP addresses without ports; TCP uses host:port or [IPv6]:port."`
 	From            []string `json:"from,omitempty" jsonschema:"Source node names. Required when multiple sources are visible; at most four."`
 	Count           int      `json:"count,omitempty" jsonschema:"Packets per destination, from 1 to 5. Defaults to 1."`
 	IntervalMS      int      `json:"interval_ms,omitempty" jsonschema:"Packet interval in milliseconds, from 1 to 1000. Defaults to 1000."`
 	PacketTimeoutMS int      `json:"pkt_timeout_ms,omitempty" jsonschema:"Per-packet timeout in milliseconds, from 1 to 1000. Defaults to 1000."`
-	L4PacketType    string   `json:"l4_packet_type,omitempty" jsonschema:"Transport protocol: icmp or udp. Defaults to icmp."`
+	L4PacketType    string   `json:"l4_packet_type,omitempty" jsonschema:"Transport protocol: icmp, udp, or tcp. Defaults to icmp. TCP requires explicit destination ports and sources with ping and tcp capabilities."`
 	PreferV4        bool     `json:"prefer-ipv4,omitempty" jsonschema:"Prefer IPv4 when resolving a hostname. Mutually exclusive with prefer-ipv6."`
 	PreferV6        bool     `json:"prefer-ipv6,omitempty" jsonschema:"Prefer IPv6 when resolving a hostname. Mutually exclusive with prefer-ipv4."`
 }
@@ -110,7 +112,7 @@ func (s *server) ping(ctx context.Context, _ *mcp.CallToolRequest, args PingArgs
 	if err != nil {
 		return nil, MeasurementResult{}, err
 	}
-	spec, err := s.probeSpec(ctx, args.From, args.Destinations, task.Spec{
+	spec, err := s.probeSpec(ctx, task.KindPing, args.From, args.Destinations, task.Spec{
 		Count: count, L4PacketType: args.L4PacketType,
 		IntervalMS: args.IntervalMS, PacketTimeoutMS: args.PacketTimeoutMS,
 		PreferV4: args.PreferV4, PreferV6: args.PreferV6,
@@ -140,7 +142,7 @@ func (s *server) traceroute(ctx context.Context, _ *mcp.CallToolRequest, args Tr
 	if firstTTL < 1 || firstTTL > maxTracerouteHops || maxHops < firstTTL || maxHops > maxTracerouteHops {
 		return nil, MeasurementResult{}, fmt.Errorf("first_ttl and max_hops must satisfy 1 <= first_ttl <= max_hops <= %d", maxTracerouteHops)
 	}
-	spec, err := s.probeSpec(ctx, args.From, []string{args.IP}, task.Spec{
+	spec, err := s.probeSpec(ctx, task.KindTraceroute, args.From, []string{args.IP}, task.Spec{
 		Count: count, L4PacketType: args.L4PacketType,
 		IntervalMS: args.IntervalMS, PacketTimeoutMS: args.PacketTimeoutMS,
 		FirstTTL: firstTTL, MaxHops: maxHops, PreferV4: args.PreferV4, PreferV6: args.PreferV6,
@@ -255,11 +257,20 @@ func boundedMilliseconds(value, maximum int, field string) (int, error) {
 	return value, nil
 }
 
-func (s *server) probeSpec(ctx context.Context, from, targets []string, spec task.Spec) (task.Spec, error) {
+func (s *server) probeSpec(ctx context.Context, kind task.Kind, from, targets []string, spec task.Spec) (task.Spec, error) {
 	if spec.L4PacketType == "" {
 		spec.L4PacketType = "icmp"
 	}
-	if spec.L4PacketType != "icmp" && spec.L4PacketType != "udp" {
+	switch spec.L4PacketType {
+	case "icmp", "udp":
+	case "tcp":
+		if kind != task.KindPing {
+			return task.Spec{}, fmt.Errorf("l4_packet_type must be icmp or udp for traceroute")
+		}
+	default:
+		if kind == task.KindPing {
+			return task.Spec{}, fmt.Errorf("l4_packet_type must be icmp, udp, or tcp")
+		}
 		return task.Spec{}, fmt.Errorf("l4_packet_type must be icmp or udp")
 	}
 	if spec.PreferV4 && spec.PreferV6 {
@@ -283,6 +294,9 @@ func (s *server) probeSpec(ctx context.Context, from, targets []string, spec tas
 		if target == "" {
 			return task.Spec{}, fmt.Errorf("targets cannot be empty")
 		}
+		if err := validatePingDestination(target, spec.L4PacketType); err != nil {
+			return task.Spec{}, err
+		}
 		if _, ok := seen[target]; ok {
 			continue
 		}
@@ -295,6 +309,36 @@ func (s *server) probeSpec(ctx context.Context, from, targets []string, spec tas
 	return spec, nil
 }
 
+func validatePingDestination(target, protocol string) error {
+	if protocol != "tcp" {
+		if _, _, err := net.SplitHostPort(target); err == nil {
+			return fmt.Errorf("destination %q must not include a port unless l4_packet_type is tcp", target)
+		}
+		return nil
+	}
+	host, port, err := net.SplitHostPort(target)
+	if err != nil || host == "" || host != strings.TrimSpace(host) {
+		return fmt.Errorf("TCP destination %q must use host:port or [IPv6]:port", target)
+	}
+	if strings.HasPrefix(target, "[") {
+		address, parseErr := netip.ParseAddr(host)
+		if parseErr != nil || !address.Is6() {
+			return fmt.Errorf("TCP destination %q must use host:port or [IPv6]:port", target)
+		}
+	}
+	if _, _, err := task.CanonicalTarget(task.TargetSpec{Kind: "host", Input: host}); err != nil {
+		return fmt.Errorf("invalid TCP destination %q: %w", target, err)
+	}
+	if port == "" || strings.IndexFunc(port, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return fmt.Errorf("TCP destination %q port must be an integer from 1 to 65535", target)
+	}
+	portNumber, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || portNumber == 0 {
+		return fmt.Errorf("TCP destination %q port must be an integer from 1 to 65535", target)
+	}
+	return nil
+}
+
 func (s *server) selectSources(ctx context.Context, requested []string, protocol string) ([]task.SourceSpec, error) {
 	page, err := s.tasks.ListSources(ctx)
 	if err != nil {
@@ -302,7 +346,7 @@ func (s *server) selectSources(ctx context.Context, requested []string, protocol
 	}
 	available := make(map[string]struct{}, len(page.Items))
 	for _, info := range page.Items {
-		if !slices.Contains(info.Capabilities, "ping") || (protocol == "udp" && !slices.Contains(info.Capabilities, "udp")) {
+		if !slices.Contains(info.Capabilities, "ping") || (protocol != "icmp" && !slices.Contains(info.Capabilities, protocol)) {
 			continue
 		}
 		available[info.NodeName] = struct{}{}

@@ -22,7 +22,7 @@ type fakeTaskClient struct {
 }
 
 func (c *fakeTaskClient) Sources(context.Context) ([]source.Info, error) {
-	return []source.Info{{NodeName: "S1", Capabilities: []string{"ping"}}}, nil
+	return []source.Info{{NodeName: "S1", Capabilities: []string{"ping", "tcp"}}}, nil
 }
 
 func (c *fakeTaskClient) CreateTask(_ context.Context, kind task.Kind, spec task.Spec) (task.Task, error) {
@@ -107,6 +107,22 @@ func TestCLIHandlerTracerouteReturnsPlainTextDespiteHTMLAccept(t *testing.T) {
 	}
 	if strings.Contains(body, "<pre>") || strings.Contains(body, "\x1b") {
 		t.Fatalf("unescaped HTML or ANSI leaked: %q", body)
+	}
+}
+
+func TestCLIHandlerTCPPingUsesSharedBoundedRunner(t *testing.T) {
+	handler, client := newTestCLIHandler()
+	request := httptest.NewRequest(http.MethodPost, "/cli", strings.NewReader("ping --tcp --count=0 --source=S1 [2001:db8::1]:443"))
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if client.spec.L4PacketType != "tcp" || client.spec.Count != 1 || len(client.spec.Targets) != 1 || client.spec.Targets[0].Input != "[2001:db8::1]:443" {
+		t.Fatalf("HTTP TCP spec = %+v", client.spec)
+	}
+	if !strings.Contains(recorder.Body.String(), "TCP PING [2001:db8::1]:443 from S1") {
+		t.Fatalf("HTTP TCP frame = %q", recorder.Body.String())
 	}
 }
 

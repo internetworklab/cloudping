@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
+	"strconv"
 	"time"
 
 	"github.com/internetworklab/cloudping/pkg/task"
@@ -80,10 +82,23 @@ func (e *Executor) append(ctx context.Context, created task.Task, cell task.Cell
 }
 
 func targetAddress(target task.Target) string {
-	if address, err := netip.ParseAddr(target.Input); err == nil {
+	input := target.Input
+	if host, _, err := net.SplitHostPort(input); err == nil {
+		input = host
+	}
+	if address, err := netip.ParseAddr(input); err == nil {
 		return address.String()
 	}
 	return "192.0.2.1"
+}
+
+func targetPort(target task.Target) int {
+	_, port, err := net.SplitHostPort(target.Input)
+	if err != nil {
+		return 0
+	}
+	value, _ := strconv.Atoi(port)
+	return value
 }
 
 func targetForCell(created task.Task, cell task.Cell) task.Target {
@@ -116,12 +131,25 @@ func (e *Executor) executePing(ctx context.Context, created task.Task, cell task
 			rttNS := int64(10+len(cell.SourceID)%20)*int64(time.Millisecond) + allocated*250000
 			rttMS := float64(rttNS) / 1e6
 			payload.RTTNS = []int64{rttNS}
-			payload.Replies = []Reply{{Peer: targetAddress(targetForCell(created, cell)), ReceivedTTL: 54, Size: 64, LastHop: true}}
+			target := targetForCell(created, cell)
+			payload.Replies = []Reply{{Peer: targetAddress(target), ReceivedTTL: 54, Size: 64, LastHop: true}}
+			if created.Plan.Effective.L4PacketType == "tcp" {
+				mss, headerLen := 1460, 24
+				payload.Replies[0].PeerPort = targetPort(target)
+				payload.Replies[0].MSS = &mss
+				payload.Replies[0].TCPHeaderLen = &headerLen
+				payload.Replies[0].TCPSYN = true
+				payload.Replies[0].TCPACK = true
+				payload.Replies[0].IPProto = 6
+			}
 			outcome.RTTMS = &rttMS
 		}
 		eventType := "probe.icmp.result.v1"
 		if created.Plan.Effective.L4PacketType == "udp" {
 			eventType = "probe.udp.result.v1"
+		}
+		if created.Plan.Effective.L4PacketType == "tcp" {
+			eventType = "probe.tcp.result.v1"
 		}
 		if err := e.append(ctx, created, cell, allocated, 0, true, eventType, outcome, payload, probeErr); err != nil {
 			return err

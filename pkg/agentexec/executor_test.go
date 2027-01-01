@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/internetworklab/cloudping/pkg/backhaul"
 	"github.com/internetworklab/cloudping/pkg/datachannel"
 	"github.com/internetworklab/cloudping/pkg/handler"
@@ -19,6 +20,7 @@ import (
 	"github.com/internetworklab/cloudping/pkg/raw"
 	"github.com/internetworklab/cloudping/pkg/safemap"
 	"github.com/internetworklab/cloudping/pkg/task"
+	"github.com/internetworklab/cloudping/pkg/tcping"
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
 )
@@ -38,6 +40,10 @@ func loopbackConfig() backhaul.Config {
 }
 
 func newMockAgent(t *testing.T, registry *nodereg.ConnRegistry, name string, serve mockRunnerFunc) *mockAgent {
+	return newMockAgentWithKey(t, registry, name, name, serve)
+}
+
+func newMockAgentWithKey(t *testing.T, registry *nodereg.ConnRegistry, key, name string, serve mockRunnerFunc) *mockAgent {
 	t.Helper()
 	mock := &mockAgent{}
 	runner := probeRunnerFunc(func(ctx context.Context, request *pinger.SimplePingRequest) <-chan pinger.PingEvent {
@@ -73,21 +79,22 @@ func newMockAgent(t *testing.T, registry *nodereg.ConnRegistry, name string, ser
 	if err := agent.WaitReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	registry.OpenConnection(name)
-	if err := registry.Register(name, nodereg.RegisterPayload{NodeName: name}, nil); err != nil {
+	registry.OpenConnection(key)
+	if err := registry.Register(key, nodereg.RegisterPayload{NodeName: name}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.SetAttributes(name, &nodereg.AttributesAnnouncementPayload{Attributes: nodereg.ConnectionAttributes{
+	if err := registry.SetAttributes(key, &nodereg.AttributesAnnouncementPayload{Attributes: nodereg.ConnectionAttributes{
 		nodereg.AttributeKeyNodeName: name, nodereg.AttributeKeyPingCapability: "true",
+		nodereg.AttributeKeySupportTCP:       "true",
 		nodereg.AttributeKeyBackhaulProtocol: backhaul.ProtocolVersion, nodereg.AttributeKeyLivenessCheck: "true",
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.AttachBackhaul(name, peer); err != nil {
+	if err := registry.AttachBackhaul(key, peer); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		registry.CloseConnection(name)
+		registry.CloseConnection(key)
 		agent.Close()
 	})
 	return mock
@@ -104,6 +111,14 @@ func newRegistry() *nodereg.ConnRegistry {
 }
 
 func legacyEvents(entries ...raw.ICMPTrackerEntry) []pinger.PingEvent {
+	events := make([]pinger.PingEvent, 0, len(entries))
+	for _, entry := range entries {
+		events = append(events, pinger.PingEvent{Data: entry})
+	}
+	return events
+}
+
+func tcpEvents(entries ...tcping.TrackerEvent) []pinger.PingEvent {
 	events := make([]pinger.PingEvent, 0, len(entries))
 	for _, entry := range entries {
 		events = append(events, pinger.PingEvent{Data: entry})
@@ -168,6 +183,188 @@ func TestExecutorPingThroughBackhaul(t *testing.T) {
 	}
 	if events[1].AgentEventID != nil || events[2].AgentEventID != nil || agent.requests.Load() != 1 {
 		t.Fatalf("identity or request count: id=%v requests=%d", events[1].AgentEventID, agent.requests.Load())
+	}
+}
+
+func TestExecutorTCPPingThroughBackhaul(t *testing.T) {
+	registry := newRegistry()
+	agent := newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+		if request.From[0] != "agent-a" || request.Targets[0] != "example.com:443" || *request.TotalPkts != 2 || request.TTL.String() != "64" || request.L4PacketType == nil || *request.L4PacketType != pinger.L4ProtoTCP {
+			t.Errorf("unexpected TCP Ping request: %+v", request)
+		}
+		return tcpEvents(successfulTCPEvent(0), timeoutTCPEvent(1))
+	})
+	store := task.NewMemoryStore()
+	executor := &Executor{Store: store, ConnRegistry: registry}
+	created := createExecutorTask(t, store, task.KindPing, task.Spec{
+		Sources: []task.SourceSpec{{NodeName: "agent-a"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "example.com:443"}},
+		Count: 2, IntervalMS: 1, PacketTimeoutMS: 100, L4PacketType: "tcp",
+	})
+	if err := executor.Execute(context.Background(), created); err != nil {
+		t.Fatal(err)
+	}
+	events := readExecutorEvents(t, store, created.TaskID)
+	if len(events) != 4 || agent.requests.Load() != 1 {
+		t.Fatalf("TCP events=%d requests=%d", len(events), agent.requests.Load())
+	}
+	for index, event := range events[1:3] {
+		if event.Type != "probe.tcp.result.v1" || !event.MatrixEligible || !event.Operation.Final || event.Operation.ObservationSeq != 0 || event.Cell.SampleSeq != int64(index+1) {
+			t.Fatalf("TCP event %d = %+v", index, event)
+		}
+	}
+	if events[1].Outcome.Status != "ok" || events[2].Outcome.Status != "timeout" || events[2].Error.Code != "reply_timeout" {
+		t.Fatalf("TCP outcomes = %+v, %+v", events[1].Outcome, events[2].Outcome)
+	}
+	var payload task.ProbePayload
+	if err := json.Unmarshal(events[1].Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.ProtocolSeq != 1 || len(payload.Replies) != 1 || payload.Replies[0].PeerPort != 443 || payload.Replies[0].MSS == nil {
+		t.Fatalf("TCP wire payload = %+v", payload)
+	}
+}
+
+func TestExecutorTCPRequiresCapability(t *testing.T) {
+	registry := newRegistry()
+	agent := newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+		t.Error("TCP request reached agent without SupportTCP")
+		return nil
+	})
+	if err := registry.SetAttributes("agent-a", &nodereg.AttributesAnnouncementPayload{Attributes: nodereg.ConnectionAttributes{nodereg.AttributeKeySupportTCP: "false"}}); err != nil {
+		t.Fatal(err)
+	}
+	store := task.NewMemoryStore()
+	executor := &Executor{Store: store, ConnRegistry: registry}
+	created := createExecutorTask(t, store, task.KindPing, task.Spec{
+		Sources: []task.SourceSpec{{NodeName: "agent-a"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "example.com:443"}}, L4PacketType: "tcp",
+	})
+	if err := executor.Execute(context.Background(), created); err != nil {
+		t.Fatal(err)
+	}
+	events := readExecutorEvents(t, store, created.TaskID)
+	if agent.requests.Load() != 0 || events[1].Type != "probe.tcp.result.v1" || events[1].Error.Code != "agent_unavailable" {
+		t.Fatalf("TCP capability result requests=%d events=%+v", agent.requests.Load(), events)
+	}
+}
+
+func TestExecutorTCPSelectsCapabilitiesAtomicallyAcrossDuplicateNames(t *testing.T) {
+	registry := newRegistry()
+	pingOnly := newMockAgentWithKey(t, registry, "a-ping-only", "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+		return tcpEvents(successfulTCPEvent(0))
+	})
+	otherOwner := newMockAgentWithKey(t, registry, "b-other-owner", "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+		return tcpEvents(successfulTCPEvent(0))
+	})
+	capable := newMockAgentWithKey(t, registry, "c-capable", "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+		return tcpEvents(successfulTCPEvent(0))
+	})
+	if err := registry.SetAttributes("a-ping-only", &nodereg.AttributesAnnouncementPayload{Attributes: nodereg.ConnectionAttributes{nodereg.AttributeKeySupportTCP: "false"}}); err != nil {
+		t.Fatal(err)
+	}
+	for key, subject := range map[string]string{"b-other-owner": "other", "c-capable": "test"} {
+		if err := registry.Register(key, nodereg.RegisterPayload{NodeName: "agent-a", Ephemeral: true}, &jwt.RegisteredClaims{Subject: subject}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const runs = 8
+	for run := 0; run < runs; run++ {
+		store := task.NewMemoryStore()
+		executor := &Executor{Store: store, ConnRegistry: registry}
+		created := createExecutorTask(t, store, task.KindPing, task.Spec{
+			Sources: []task.SourceSpec{{NodeName: "agent-a"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "example.com:443"}}, L4PacketType: "tcp",
+		})
+		if err := executor.Execute(context.Background(), created); err != nil {
+			t.Fatal(err)
+		}
+		events := readExecutorEvents(t, store, created.TaskID)
+		if events[1].Outcome.Status != "ok" {
+			t.Fatalf("run %d did not select the fully capable owner-visible Agent: status=%s error=%+v requests=%d/%d/%d", run, events[1].Outcome.Status, events[1].Error, pingOnly.requests.Load(), otherOwner.requests.Load(), capable.requests.Load())
+		}
+	}
+	store := task.NewMemoryStore()
+	executor := &Executor{Store: store, ConnRegistry: registry}
+	otherTask, err := task.NewTask("other-owner-task", task.Owner{OwnerID: "subject:other", Subject: "other"}, task.KindPing, task.Spec{
+		Sources: []task.SourceSpec{{NodeName: "agent-a"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "example.com:443"}}, L4PacketType: "tcp",
+	}, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherResult, err := store.CreateTask(context.Background(), otherTask, "other-owner-key", "hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.Execute(context.Background(), otherResult.Task); err != nil {
+		t.Fatal(err)
+	}
+	if pingOnly.requests.Load() != 0 || capable.requests.Load() != runs || otherOwner.requests.Load() != 1 {
+		t.Fatalf("atomic/owner selection requests: ping-only=%d capable=%d other-owner=%d", pingOnly.requests.Load(), capable.requests.Load(), otherOwner.requests.Load())
+	}
+}
+
+func TestExecutorTCPFiniteCompletenessAndDuplicate(t *testing.T) {
+	t.Run("incomplete", func(t *testing.T) {
+		registry := newRegistry()
+		newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+			return tcpEvents(successfulTCPEvent(0))
+		})
+		store := task.NewMemoryStore()
+		executor := &Executor{Store: store, ConnRegistry: registry}
+		created := createExecutorTask(t, store, task.KindPing, task.Spec{
+			Sources: []task.SourceSpec{{NodeName: "agent-a"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "example.com:443"}}, L4PacketType: "tcp", Count: 2,
+		})
+		if err := executor.Execute(context.Background(), created); err != nil {
+			t.Fatal(err)
+		}
+		events := readExecutorEvents(t, store, created.TaskID)
+		if events[len(events)-2].Error.Code != "agent_stream_incomplete" {
+			t.Fatalf("incomplete TCP stream = %+v", events)
+		}
+	})
+	t.Run("duplicate", func(t *testing.T) {
+		registry := newRegistry()
+		newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+			return tcpEvents(successfulTCPEvent(0), successfulTCPEvent(0))
+		})
+		store := task.NewMemoryStore()
+		executor := &Executor{Store: store, ConnRegistry: registry}
+		created := createExecutorTask(t, store, task.KindPing, task.Spec{
+			Sources: []task.SourceSpec{{NodeName: "agent-a"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "example.com:443"}}, L4PacketType: "tcp", Count: 1,
+		})
+		if err := executor.Execute(context.Background(), created); err != nil {
+			t.Fatal(err)
+		}
+		events := readExecutorEvents(t, store, created.TaskID)
+		if len(events) != 4 || events[1].Cell.SampleSeq != 1 || events[2].Cell.SampleSeq != 1 || !events[1].Operation.Final || events[2].Operation.Final || events[2].Operation.ObservationSeq != 1 {
+			t.Fatalf("duplicate TCP events = %+v", events)
+		}
+		var payload task.ProbePayload
+		if err := json.Unmarshal(events[2].Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if !payload.Duplicate {
+			t.Fatalf("duplicate TCP payload = %+v", payload)
+		}
+	})
+}
+
+func TestExecutorContinuousTCPCancellation(t *testing.T) {
+	registry := newRegistry()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	newMockAgent(t, registry, "agent-a", func(request *pinger.SimplePingRequest) []pinger.PingEvent {
+		if request.TotalPkts != nil {
+			t.Errorf("continuous TCP count = %d, want nil", *request.TotalPkts)
+		}
+		cancel()
+		return tcpEvents(successfulTCPEvent(0))
+	})
+	store := task.NewMemoryStore()
+	executor := &Executor{Store: store, ConnRegistry: registry}
+	created := createExecutorTask(t, store, task.KindPing, task.Spec{
+		Sources: []task.SourceSpec{{NodeName: "agent-a"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "example.com:443"}}, L4PacketType: "tcp", Count: -1,
+	})
+	if err := executor.Execute(ctx, created); !errors.Is(err, context.Canceled) {
+		t.Fatalf("continuous TCP exit error = %v, want context cancellation", err)
 	}
 }
 
@@ -415,5 +612,21 @@ func TestNormalizeSpecAppliesHubClampAndAgentLimit(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "64") {
 		t.Fatalf("max hops normalization = %v", err)
+	}
+}
+
+func TestNormalizeSpecUnifiedTCPContract(t *testing.T) {
+	executor := &Executor{}
+	spec, err := executor.NormalizeSpec(context.Background(), task.KindPing, task.Spec{
+		Sources: []task.SourceSpec{{NodeName: "agent-a"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "example.com:443"}}, L4PacketType: "tcp",
+	})
+	if err != nil || spec.L4PacketType != "tcp" {
+		t.Fatalf("normalized TCP spec = %+v, %v", spec, err)
+	}
+	_, err = executor.NormalizeSpec(context.Background(), task.KindTraceroute, task.Spec{
+		Sources: []task.SourceSpec{{NodeName: "agent-a"}}, Targets: []task.TargetSpec{{Kind: "host", Input: "example.com:443"}}, L4PacketType: "tcp",
+	})
+	if err == nil || !strings.Contains(err.Error(), "not support TCP") {
+		t.Fatalf("TCP traceroute normalization = %v", err)
 	}
 }

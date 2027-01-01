@@ -22,13 +22,23 @@ const (
 // GetConnWithCapabilityForSubject finds a connected Agent backhaul visible to
 // the Task owner. It is shared by the persistent Task executor and tests.
 func GetConnWithCapabilityForSubject(connRegistry *pkgnodereg.ConnRegistry, from string, capability string, subject string) *pkgnodereg.ConnRegistryData {
+	return GetConnWithCapabilitiesForSubject(connRegistry, from, subject, capability)
+}
+
+// GetConnWithCapabilitiesForSubject atomically matches every required
+// capability before selecting a connected Agent visible to the Task owner.
+func GetConnWithCapabilitiesForSubject(connRegistry *pkgnodereg.ConnRegistry, from string, subject string, capabilities ...string) *pkgnodereg.ConnRegistryData {
 	if connRegistry == nil {
 		return nil
 	}
-	regData, err := connRegistry.SearchByAttributesForSubject(pkgnodereg.ConnectionAttributes{
-		capability: "true", pkgnodereg.AttributeKeyNodeName: from,
+	expected := pkgnodereg.ConnectionAttributes{
+		pkgnodereg.AttributeKeyNodeName:         from,
 		pkgnodereg.AttributeKeyBackhaulProtocol: backhaul.ProtocolVersion,
-	}, subject)
+	}
+	for _, capability := range capabilities {
+		expected[capability] = "true"
+	}
+	regData, err := connRegistry.SearchConnectedByAttributesForSubject(expected, subject)
 	if err != nil {
 		log.Printf("Failed to search by attributes: %v", err)
 		return nil

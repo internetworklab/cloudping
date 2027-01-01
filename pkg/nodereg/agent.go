@@ -666,12 +666,23 @@ func (data *ConnRegistryData) TestAgainstAttributes(expected ConnectionAttribute
 }
 
 func (registry *ConnRegistry) SearchByAttributesForSubject(expected ConnectionAttributes, subject string) (data *ConnRegistryData, err error) {
+	return registry.searchByAttributesForSubject(expected, subject, false)
+}
+
+func (registry *ConnRegistry) SearchConnectedByAttributesForSubject(expected ConnectionAttributes, subject string) (data *ConnRegistryData, err error) {
+	return registry.searchByAttributesForSubject(expected, subject, true)
+}
+
+func (registry *ConnRegistry) searchByAttributesForSubject(expected ConnectionAttributes, subject string, connectedOnly bool) (data *ConnRegistryData, err error) {
 	err = registry.datastore.Walk(func(key string, value interface{}) (bool, error) {
 		entry, ok := value.(*ConnRegistryData)
 		if !ok {
 			return false, fmt.Errorf("failed to convert registry value")
 		}
 		matches := entry.VisibleTo(subject) && entry.TestAgainstAttributes(expected)
+		if matches && connectedOnly {
+			matches = entry.Backhaul != nil && entry.Backhaul.Connected()
+		}
 		if matches {
 			data = entry.Clone()
 		}

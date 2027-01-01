@@ -124,8 +124,12 @@ func newPingRenderer(out io.Writer, created task.Task) *pingRenderer {
 
 func (r *pingRenderer) Start() {
 	r.startOnce.Do(func() {
+		title := "PING"
+		if r.created.Plan.Effective.L4PacketType == "tcp" {
+			title = "TCP PING"
+		}
 		for _, source := range r.created.Plan.Sources {
-			r.printf("PING %s from %s\n", r.created.Plan.Targets[0].Input, source.SourceID)
+			r.printf("%s %s from %s\n", title, r.created.Plan.Targets[0].Input, source.SourceID)
 		}
 	})
 }
@@ -146,9 +150,14 @@ func (r *pingRenderer) Handle(message task.StreamMessage) error {
 	if handled, err := r.handleTaskEvent(event); handled || err != nil {
 		return err
 	}
-	payload, err := decodeProbePayload(event, "probe.icmp.result.v1", "probe.udp.result.v1")
+	payload, err := decodeProbePayload(event, "probe.icmp.result.v1", "probe.udp.result.v1", "probe.tcp.result.v1")
 	if err != nil {
 		return err
+	}
+	tcp := event.Type == "probe.tcp.result.v1"
+	sequenceLabel := "icmp_seq"
+	if tcp {
+		sequenceLabel = "tcp_seq"
 	}
 	if event.Operation == nil || !event.Operation.Final || event.Source == nil || event.Outcome == nil {
 		return nil
@@ -163,14 +172,14 @@ func (r *pingRenderer) Handle(message task.StreamMessage) error {
 	stats.transmitted++
 	prefix := r.prefix(event.Source.SourceID)
 	if event.Outcome.Status == "timeout" {
-		r.printf("%sRequest timeout for icmp_seq=%d\n", prefix, payload.ProtocolSeq)
+		r.printf("%sRequest timeout for %s=%d\n", prefix, sequenceLabel, payload.ProtocolSeq)
 		return nil
 	}
 	if event.Outcome.Status != "ok" {
 		if event.Error != nil {
 			r.printf("%sProbe %s: %s\n", prefix, event.Outcome.Status, event.Error.Message)
 		} else {
-			r.printf("%sProbe %s for icmp_seq=%d\n", prefix, event.Outcome.Status, payload.ProtocolSeq)
+			r.printf("%sProbe %s for %s=%d\n", prefix, event.Outcome.Status, sequenceLabel, payload.ProtocolSeq)
 		}
 		return nil
 	}
@@ -185,6 +194,23 @@ func (r *pingRenderer) Handle(message task.StreamMessage) error {
 	}
 	stats.received++
 	stats.rtts = append(stats.rtts, rttMS)
+	if tcp {
+		if reply.PeerPort < 1 || reply.PeerPort > 65535 {
+			return fmt.Errorf("successful TCP Ping event has invalid peer_port")
+		}
+		details := []string{fmt.Sprintf("tcp_seq=%d", payload.ProtocolSeq), fmt.Sprintf("port=%d", reply.PeerPort)}
+		if reply.ReceivedTTL > 0 {
+			details = append(details, fmt.Sprintf("ttl=%d", reply.ReceivedTTL))
+		}
+		if reply.MSS != nil {
+			details = append(details, fmt.Sprintf("mss=%d", *reply.MSS))
+		}
+		if reply.TCPHeaderLen != nil {
+			details = append(details, fmt.Sprintf("tcp_header_len=%d", *reply.TCPHeaderLen))
+		}
+		r.printf("%s%d bytes from %s: %s time=%.3f ms\n", prefix, reply.Size, peer, strings.Join(details, " "), rttMS)
+		return nil
+	}
 	r.printf("%s%d bytes from %s: icmp_seq=%d ttl=%d time=%.3f ms\n", prefix, reply.Size, peer, payload.ProtocolSeq, reply.ReceivedTTL, rttMS)
 	return nil
 }

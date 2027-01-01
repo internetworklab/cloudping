@@ -214,7 +214,7 @@ hub/agent 成对升级，因此不保留旧 `/simpleping`、HTTP endpoint fallba
 - 控制面注册、能力和 echo 的基本语义；
 - QUIC JWT 与 mTLS 两种认证边界。
 
-旧公网 `/ping`、公共 `/api/ping` 和 `/conns` 已删除，不再保持其请求参数、NDJSON 响应或注册表 DTO 兼容。TUI/Email、Bot 与 Web Ping/Traceroute 已迁移到 `/api/v1` Task 路径，Hub 内 MCP 也复用同一 Task service；不得以恢复旧路由作为 TCP/DNS/HTTP 的过渡。
+旧公网 `/ping`、公共 `/api/ping` 和 `/conns` 已删除，不再保持其请求参数、NDJSON 响应或注册表 DTO 兼容。TUI/Email、Bot 与 Web Ping/Traceroute 已迁移到 `/api/v1` Task 路径，统一 Ping 支持 ICMP、UDP 和 TCP SYN，Hub 内 MCP 也复用同一 Task service；不得以恢复旧路由作为 DNS/HTTP 的过渡。
 
 这次不实现 Task lease/failover、跨 hub backhaul 迁移、DataChannel exactly-once 或 ICE restart。Trickle ICE 是唯一协商方式，不保留 non-trickle 分支。request ID 只关联一次调用，不被冒充为持久化 `agent_event_id`。
 

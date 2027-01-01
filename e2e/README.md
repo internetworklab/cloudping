@@ -56,6 +56,12 @@ Pion mock UA ── QUIC/WSS Trickle ICE ──> taskapi.Hub ── task.Store
 - `mcp_test.go` 继续以真实 Pion backhaul 验证生产 Agent 的 MCP Ping 路径。
 - `mcp_process_acceptance_test.go` 的 `TestMCPHubProcessAcceptance` 在真实 Mongo 模式下构建并启动真实 `globalping hub` 子进程，验证公共 `/api/mcp` 的 discovery、Ping、Sources 和无／错 token 401；未设置 `CLOUDPING_TEST_MONGODB_URI` 时明确 skip，运行 `./e2e/run-mongodb.sh` 时实际执行，不启动独立 MCP 进程。
 
+### 统一 Ping 的 TCP SYN 自动化验收
+
+- `tcp_ping_test.go` 使用真实 Pion backhaul、生产 `agentexec` 和 HTTP Task API，验证 `kind=ping`＋`l4_packet_type=tcp`、显式端口目标、ping＋tcp capability，以及 Agent 收到的 `L4ProtoTCP`。
+- 覆盖成功与 timeout、TCP reply 证据、连续 `stream_seq`/`sample_seq`、矩阵 Keyframe、CLI 的 WebRTC/NDJSON 渲染、MCP 返回与 Store 持久化，以及持续任务的显式取消和取消传播。
+- root 另在隔离 Linux 容器网络中完成真实 MongoDB、Hub、带 `NET_RAW` 的 Agent 和 TCP listener 验收：直接 API、CLI 双通道、TUI、官方 MCP SDK 均通过；带域名白名单的 Agent 也实际执行了合法 TCP 目标。Chrome 验证了 ICMP/UDP/TCP 对照、TCP 矩阵/详情、刷新恢复、continuous Stop，以及显式 Source 不兼容时禁止创建、明确改选后成功。所有发布端口仅绑定回环地址。
+
 ### Store 契约（内存与真实 MongoDB 共用）
 
 - 创建幂等：同 key/同请求返回原 Task，同 key/不同请求冲突，跨 owner 不可读。

@@ -18,17 +18,23 @@ import (
 
 type fakeTaskAPIClient struct {
 	created     task.Task
+	kind        task.Kind
 	spec        task.Spec
+	sources     []source.Info
 	cancelledID string
 	cancelErr   error
 	subscribe   func(context.Context, taskclient.Transport, func(task.StreamMessage) error) (taskclient.SubscribeReport, error)
 }
 
 func (c *fakeTaskAPIClient) Sources(context.Context) ([]source.Info, error) {
+	if c.sources != nil {
+		return c.sources, nil
+	}
 	return []source.Info{{NodeName: "S1", Capabilities: []string{"ping"}}}, nil
 }
 
 func (c *fakeTaskAPIClient) CreateTask(_ context.Context, kind task.Kind, spec task.Spec) (task.Task, error) {
+	c.kind = kind
 	c.spec = spec
 	created, err := task.NewTask("fake-task", task.Owner{OwnerID: "subject:test", Subject: "test"}, kind, spec, nil, time.Now())
 	c.created = created

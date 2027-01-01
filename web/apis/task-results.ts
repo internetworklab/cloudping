@@ -17,6 +17,7 @@ export interface OutcomeObservation {
   streamSeq: number;
   observationSeq: number;
   status: string;
+  rttMS?: number;
   final: boolean;
   error?: TaskError;
 }
@@ -80,6 +81,19 @@ function endpoints(event: TaskEvent): { cellKey: string; source: TaskSource; tar
   return { cellKey: event.cell.cell_key, source: event.source, target: event.target };
 }
 
+function finite(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** Per-reply RTT in milliseconds: payload.rtt_ns first, then outcome.rtt_ms. */
+function replyRTT(event: TaskEvent, payload: ProbePayload, index: number): number | undefined {
+  const nanoseconds = finite(payload.rtt_ns[index]);
+  if (nanoseconds !== undefined) return nanoseconds / 1e6;
+  // TCP results repeat the RTT on the outcome; it describes a single-reply event.
+  if (payload.replies.length === 1 && index === 0) return finite(event.outcome?.rtt_ms);
+  return undefined;
+}
+
 function observations(event: TaskEvent, payload: ProbePayload): ReplyObservation[] {
   const sampleSeq = event.cell!.sample_seq;
   const observationSeq = event.operation?.observation_seq ?? 0;
@@ -90,7 +104,7 @@ function observations(event: TaskEvent, payload: ProbePayload): ReplyObservation
     sampleSeq,
     observationSeq,
     streamSeq: event.stream_seq,
-    rttMS: typeof payload.rtt_ns[index] === "number" ? payload.rtt_ns[index] / 1e6 : undefined,
+    rttMS: replyRTT(event, payload, index),
     outcome,
     protocolSeq: payload.protocol_seq,
     resolvedIP: payload.resolved_ip,
@@ -105,6 +119,7 @@ function outcome(event: TaskEvent): OutcomeObservation {
     streamSeq: event.stream_seq,
     observationSeq: event.operation?.observation_seq ?? 0,
     status: event.outcome?.status ?? "unknown",
+    rttMS: finite(event.outcome?.rtt_ms),
     final: event.operation?.final === true,
     error: event.error,
   };

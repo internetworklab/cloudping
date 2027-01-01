@@ -1,4 +1,4 @@
-import type { ProbePayload, ProbeReply, ProbeTaskKind, Task, TaskEvent } from "../task-types";
+import type { ProbePayload, ProbeReply, ProbeTaskKind, Task, TaskError, TaskEvent } from "../task-types";
 
 export function taskFixture(kind: ProbeTaskKind = "ping"): Task {
   const sources = [
@@ -24,6 +24,29 @@ export function taskFixture(kind: ProbeTaskKind = "ping"): Task {
   };
 }
 
+/** A Ping Task planned for TCP: kind stays ping and only the transport changes. */
+export function tcpTaskFixture(): Task {
+  const task = taskFixture("ping");
+  const targets = [
+    { target_id: "T000001", kind: "host", input: "one.example:443", canonical_target_key: "host:name:one.example:443" },
+    { target_id: "T000002", kind: "host", input: "[2001:db8::2]:8443", canonical_target_key: "host:ip:[2001:db8::2]:8443" },
+  ];
+  return {
+    ...task,
+    spec: { ...task.spec, l4_packet_type: "tcp", targets: targets.map((target) => ({ kind: "host", input: target.input })) },
+    plan: { ...task.plan, targets, effective: { ...task.plan.effective, l4_packet_type: "tcp" } },
+  };
+}
+
+/** A SYN-ACK reply as emitted by probe.tcp.result.v1. */
+export function tcpReply(overrides: Partial<ProbeReply> = {}): ProbeReply {
+  return {
+    peer: "192.0.2.1", last_hop: true, received_ttl: 52, size: 60, inet_family: 4, ip_protocol: 6,
+    peer_port: 443, mss: 1460, tcp_header_len: 24, tcp_syn: true, tcp_ack: true,
+    ...overrides,
+  };
+}
+
 export function probeEvent(options: {
   task?: Task;
   seq: number;
@@ -38,12 +61,17 @@ export function probeEvent(options: {
   hop?: number;
   resolvedIP?: string;
   duplicate?: boolean;
+  type?: string;
+  protocolSeq?: number;
+  outcomeRTTMS?: number;
+  error?: TaskError;
+  matrixEligible?: boolean;
 }): TaskEvent {
   const task = options.task ?? taskFixture(options.hop ? "traceroute" : "ping");
   const source = task.plan.sources[options.sourceIndex ?? 0];
   const target = task.plan.targets[options.targetIndex ?? 0];
   const payload: ProbePayload = {
-    protocol_seq: options.sample,
+    protocol_seq: options.protocolSeq ?? options.sample,
     hop: options.hop,
     resolved_ip: options.resolvedIP,
     duplicate: options.duplicate,
@@ -53,13 +81,15 @@ export function probeEvent(options: {
   return {
     schema_version: "1.0", event_id: `${task.task_id}:${options.seq}`, task_id: task.task_id,
     stream_seq: options.seq, generation: 1, category: "probe",
-    type: options.hop ? "probe.traceroute.hop.v1" : "probe.icmp.result.v1",
+    type: options.type ?? (options.hop ? "probe.traceroute.hop.v1" : "probe.icmp.result.v1"),
     received_at: "2026-01-01T00:00:00Z", persisted_at: "2026-01-01T00:00:00Z",
     source, target,
     cell: { cell_key: `${source.source_id}/${target.target_id}`, sample_seq: options.sample },
     operation: { operation_id: `${source.source_id}/${target.target_id}/${options.sample}`, observation_seq: options.observation ?? 0, final: options.final ?? true },
-    outcome: { status: options.status ?? "ok" },
+    outcome: { status: options.status ?? "ok", rtt_ms: options.outcomeRTTMS },
+    matrix_eligible: options.matrixEligible,
     payload,
+    error: options.error,
     warnings: [],
   };
 }

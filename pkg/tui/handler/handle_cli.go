@@ -133,7 +133,7 @@ func (handler *CLIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cliArgs[0] == "help" || cliArgs[0] == "--help" || cliArgs[0] == "-h" {
-		writeFrame(w, http.StatusOK, "Usage:\n  ping [flags] TARGET\n  traceroute [flags] TARGET\n  list\n  sources ls\n  version", nil)
+		writeFrame(w, http.StatusOK, "Usage:\n  ping [flags] TARGET (use --tcp with HOST:PORT)\n  traceroute [flags] TARGET\n  list\n  sources ls\n  version", nil)
 		return
 	}
 	command, args, err := batchCommand(cliArgs)

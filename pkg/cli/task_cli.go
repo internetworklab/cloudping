@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -146,8 +148,9 @@ type probeFlags struct {
 
 type TaskPingCmd struct {
 	Probe  probeFlags `embed:""`
+	TCP    bool       `name:"tcp" help:"Use TCP SYN probes; TARGET must be host:port or [IPv6]:port"`
 	Count  int        `name:"count" short:"c" default:"0" help:"Number of probes per source; 0 means continuous"`
-	Target string     `arg:"" name:"target" help:"Hostname or IP address to ping"`
+	Target string     `arg:"" name:"target" help:"Hostname/IP to ping, or host:port/[IPv6]:port with --tcp"`
 }
 
 type TaskTraceCmd struct {
@@ -165,13 +168,42 @@ func milliseconds(name string, value time.Duration) (int, error) {
 	return int(value.Milliseconds()), nil
 }
 
-func selectSources(ctx context.Context, client TaskAPIClient, requested []string) ([]task.SourceSpec, error) {
-	if len(requested) == 0 {
-		items, err := client.Sources(ctx)
+func hasSourceCapability(item source.Info, capability string) bool {
+	for _, candidate := range item.Capabilities {
+		if candidate == capability {
+			return true
+		}
+	}
+	return false
+}
+
+func selectSources(ctx context.Context, client TaskAPIClient, requested []string, protocol string) ([]task.SourceSpec, error) {
+	var available map[string]struct{}
+	items := []source.Info(nil)
+	if len(requested) == 0 || protocol == "tcp" {
+		var err error
+		items, err = client.Sources(ctx)
 		if err != nil {
 			return nil, err
 		}
+		if protocol == "tcp" {
+			available = make(map[string]struct{}, len(items))
+			capable := make([]source.Info, 0, len(items))
+			for _, item := range items {
+				if !hasSourceCapability(item, "ping") || !hasSourceCapability(item, "tcp") {
+					continue
+				}
+				available[item.NodeName] = struct{}{}
+				capable = append(capable, item)
+			}
+			items = capable
+		}
+	}
+	if len(requested) == 0 {
 		if len(items) == 0 {
+			if protocol == "tcp" {
+				return nil, fmt.Errorf("no sources with ping and tcp capabilities are available")
+			}
 			return nil, fmt.Errorf("no sources are available")
 		}
 		if len(items) > 1 {
@@ -186,6 +218,11 @@ func selectSources(ctx context.Context, client TaskAPIClient, requested []string
 		if value == "" {
 			return nil, fmt.Errorf("source cannot be empty")
 		}
+		if available != nil {
+			if _, ok := available[value]; !ok {
+				return nil, fmt.Errorf("source %q is unavailable or lacks ping and tcp capabilities", value)
+			}
+		}
 		if _, ok := seen[value]; ok {
 			continue
 		}
@@ -195,12 +232,29 @@ func selectSources(ctx context.Context, client TaskAPIClient, requested []string
 	return result, nil
 }
 
-func (cmd *probeFlags) spec(ctx context.Context, client TaskAPIClient, target string, count int) (task.Spec, error) {
+func validateTCPTarget(target string) error {
+	host, portText, err := net.SplitHostPort(strings.TrimSpace(target))
+	if err != nil || strings.TrimSpace(host) == "" {
+		return fmt.Errorf("TCP target must be host:port or [IPv6]:port")
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("TCP target port must be an integer between 1 and 65535")
+	}
+	return nil
+}
+
+func (cmd *probeFlags) spec(ctx context.Context, client TaskAPIClient, target string, count int, useTCP bool) (task.Spec, error) {
 	if cmd.IPv4 && cmd.IPv6 {
 		return task.Spec{}, fmt.Errorf("-4 and -6 are mutually exclusive")
 	}
-	if cmd.ICMP && cmd.UDP {
-		return task.Spec{}, fmt.Errorf("--icmp and --udp are mutually exclusive")
+	if (cmd.ICMP && cmd.UDP) || (useTCP && (cmd.ICMP || cmd.UDP)) {
+		return task.Spec{}, fmt.Errorf("--icmp, --udp and --tcp are mutually exclusive")
+	}
+	if useTCP {
+		if err := validateTCPTarget(target); err != nil {
+			return task.Spec{}, err
+		}
 	}
 	interval, err := milliseconds("interval", cmd.Interval)
 	if err != nil {
@@ -213,13 +267,16 @@ func (cmd *probeFlags) spec(ctx context.Context, client TaskAPIClient, target st
 	if timeout > int((10*time.Minute)/time.Millisecond) {
 		return task.Spec{}, fmt.Errorf("timeout cannot exceed 10m")
 	}
-	sources, err := selectSources(ctx, client, cmd.Source)
-	if err != nil {
-		return task.Spec{}, err
-	}
 	protocol := "icmp"
 	if cmd.UDP {
 		protocol = "udp"
+	}
+	if useTCP {
+		protocol = "tcp"
+	}
+	sources, err := selectSources(ctx, client, cmd.Source, protocol)
+	if err != nil {
+		return task.Spec{}, err
 	}
 	transport := cmd.Transport
 	if transport == "" {
@@ -274,7 +331,7 @@ func (cmd *TaskPingCmd) runWithClientUI(ctx context.Context, client TaskAPIClien
 	if err != nil {
 		return err
 	}
-	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, count)
+	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, count, cmd.TCP)
 	if err != nil {
 		return err
 	}
@@ -309,7 +366,7 @@ func (cmd *TaskTraceCmd) runWithClientUI(ctx context.Context, client TaskAPIClie
 	if err != nil {
 		return err
 	}
-	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, count)
+	spec, err := cmd.Probe.spec(ctx, client, cmd.Target, count, false)
 	if err != nil {
 		return err
 	}

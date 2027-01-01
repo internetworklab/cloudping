@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -27,7 +28,6 @@ type Kind string
 const (
 	KindPing       Kind = "ping"
 	KindTraceroute Kind = "traceroute"
-	KindTCPPing    Kind = "tcp_ping"
 	KindDNS        Kind = "dns"
 	KindHTTP       Kind = "http"
 )
@@ -179,7 +179,7 @@ func NewTask(id string, owner Owner, kind Kind, spec Spec, client *Client, now t
 		return Task{}, invalid("owner", "stable owner_id and subject are required")
 	}
 	switch kind {
-	case KindPing, KindTraceroute, KindTCPPing, KindDNS, KindHTTP:
+	case KindPing, KindTraceroute, KindDNS, KindHTTP:
 	default:
 		return Task{}, invalid("kind", "unsupported task kind")
 	}
@@ -192,6 +192,18 @@ func NewTask(id string, owner Owner, kind Kind, spec Spec, client *Client, now t
 	if len(spec.Sources) > MaxTaskCells || len(spec.Targets) > MaxTaskCells || len(spec.Sources)*len(spec.Targets) > MaxTaskCells {
 		return Task{}, invalid("spec", fmt.Sprintf("plan exceeds %d cells", MaxTaskCells))
 	}
+	l4PacketType := spec.L4PacketType
+	if l4PacketType == "" {
+		l4PacketType = "icmp"
+	}
+	if kind == KindPing {
+		if !oneOf(l4PacketType, "icmp", "udp", "tcp") {
+			return Task{}, invalid("spec.l4_packet_type", "must be icmp, udp or tcp")
+		}
+	} else if kind == KindTraceroute && !oneOf(l4PacketType, "icmp", "udp") {
+		return Task{}, invalid("spec.l4_packet_type", "traceroute supports icmp or udp, not tcp")
+	}
+	tcpPing := kind == KindPing && l4PacketType == "tcp"
 
 	plan := Plan{Sources: make([]Source, 0, len(spec.Sources)), Targets: make([]Target, 0, len(spec.Targets))}
 	seenSources := make(map[string]struct{}, len(spec.Sources))
@@ -209,7 +221,20 @@ func NewTask(id string, owner Owner, kind Kind, spec Spec, client *Client, now t
 
 	seenTargets := make(map[string]struct{}, len(spec.Targets))
 	for i, input := range spec.Targets {
-		canonical, normalizedInput, err := CanonicalTarget(input)
+		var canonical, normalizedInput string
+		var err error
+		if tcpPing {
+			if !strings.EqualFold(strings.TrimSpace(input.Kind), "host") {
+				return Task{}, invalid(fmt.Sprintf("spec.targets[%d].kind", i), "TCP Ping targets must have kind host")
+			}
+			canonical, normalizedInput, err = canonicalTCPTarget(input)
+			input.Kind = "host"
+		} else {
+			if (kind == KindPing || kind == KindTraceroute) && strings.EqualFold(strings.TrimSpace(input.Kind), "host") && hasExplicitPort(strings.TrimSpace(input.Input)) {
+				return Task{}, invalid(fmt.Sprintf("spec.targets[%d].input", i), "port targets are only valid for Ping with l4_packet_type=tcp")
+			}
+			canonical, normalizedInput, err = CanonicalTarget(input)
+		}
 		if err != nil {
 			return Task{}, invalid(fmt.Sprintf("spec.targets[%d]", i), err.Error())
 		}
@@ -312,6 +337,63 @@ func CanonicalTarget(target TargetSpec) (canonical string, normalizedInput strin
 	default:
 		return "", "", fmt.Errorf("unsupported target kind %q", target.Kind)
 	}
+}
+
+func hasExplicitPort(input string) bool {
+	_, port, err := net.SplitHostPort(input)
+	if err != nil {
+		return false
+	}
+	if port == "" {
+		return true
+	}
+	for _, digit := range port {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalTCPTarget(target TargetSpec) (canonical string, normalizedInput string, err error) {
+	input := strings.TrimSpace(target.Input)
+	if input == "" || len(input) > 2048 {
+		return "", "", fmt.Errorf("target input must contain 1 to 2048 characters")
+	}
+	host, portText, splitErr := net.SplitHostPort(input)
+	if splitErr != nil {
+		return "", "", fmt.Errorf("TCP target must use host:port or [IPv6]:port")
+	}
+	if strings.HasPrefix(input, "[") {
+		addr, parseErr := netip.ParseAddr(host)
+		if parseErr != nil || !addr.Is6() {
+			return "", "", fmt.Errorf("brackets are only valid around a TCP target IPv6 address")
+		}
+	}
+	if portText == "" {
+		return "", "", fmt.Errorf("TCP target port is required")
+	}
+	for _, digit := range portText {
+		if digit < '0' || digit > '9' {
+			return "", "", fmt.Errorf("TCP target port must be a decimal integer between 1 and 65535")
+		}
+	}
+	port, parseErr := strconv.ParseUint(portText, 10, 16)
+	if parseErr != nil || port == 0 {
+		return "", "", fmt.Errorf("TCP target port must be between 1 and 65535")
+	}
+	normalizedPort := strconv.FormatUint(port, 10)
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		addr = addr.Unmap()
+		normalized := net.JoinHostPort(addr.String(), normalizedPort)
+		return "host:ip:" + normalized, normalized, nil
+	}
+	name := strings.ToLower(strings.TrimSuffix(host, "."))
+	if !validHostname(name) {
+		return "", "", fmt.Errorf("TCP target host is neither a valid IP address nor hostname")
+	}
+	normalized := net.JoinHostPort(name, normalizedPort)
+	return "host:name:" + normalized, normalized, nil
 }
 
 func validHostname(name string) bool {

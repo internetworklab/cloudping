@@ -1,4 +1,5 @@
 export type ProbeTaskKind = "ping" | "traceroute";
+export type ProbeTransport = "icmp" | "udp" | "tcp";
 
 export type TaskStatus =
   | "pending"
@@ -29,7 +30,7 @@ export interface TargetSpec { kind: "host"; input: string }
 export interface TaskSpec {
   sources: SourceSpec[];
   targets: TargetSpec[];
-  l4_packet_type?: "icmp" | "udp";
+  l4_packet_type?: ProbeTransport;
   count?: number;
   interval_ms?: number;
   pkt_timeout_ms?: number;
@@ -129,6 +130,13 @@ export interface ProbeReply {
   icmp_code?: number;
   ip_protocol?: number;
   set_mtu_to?: number;
+  /** TCP Ping evidence (probe.tcp.result.v1); absent for ICMP and UDP replies. */
+  peer_port?: number;
+  mss?: number;
+  tcp_header_len?: number;
+  tcp_syn?: boolean;
+  tcp_ack?: boolean;
+  tcp_rst?: boolean;
 }
 
 export interface ProbePayload {

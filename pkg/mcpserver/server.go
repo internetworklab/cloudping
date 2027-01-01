@@ -76,7 +76,7 @@ func newServer(config Config) (*mcp.Server, error) {
 		},
 	})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "ping", Description: "Run a bounded ICMP or UDP ping Task and return its terminal Task and committed v1 events."}, s.ping)
+	mcp.AddTool(srv, &mcp.Tool{Name: "ping", Description: "Run a bounded ICMP, UDP, or TCP ping Task and return its terminal Task and committed v1 events."}, s.ping)
 	mcp.AddTool(srv, &mcp.Tool{Name: "traceroute", Description: "Run a bounded traceroute Task and return its terminal Task and committed v1 events."}, s.traceroute)
 	mcp.AddTool(srv, &mcp.Tool{Name: "task-get", Description: "Read an owned Task and one bounded page of committed events using after_stream_seq and limit."}, s.taskGet)
 	mcp.AddTool(srv, &mcp.Tool{Name: "task-cancel", Description: "Explicitly cancel an owned Task and its real Hub executor."}, s.taskCancel)

@@ -48,8 +48,11 @@ func (e *Executor) NormalizeSpec(ctx context.Context, kind task.Kind, spec task.
 	if spec.L4PacketType == "" {
 		spec.L4PacketType = "icmp"
 	}
-	if spec.L4PacketType != "icmp" && spec.L4PacketType != "udp" {
-		return task.Spec{}, validation("spec.l4_packet_type", "agent executor supports icmp or udp")
+	if kind == task.KindTraceroute && spec.L4PacketType == "tcp" {
+		return task.Spec{}, validation("spec.l4_packet_type", "agent executor does not support TCP traceroute")
+	}
+	if spec.L4PacketType != "icmp" && spec.L4PacketType != "udp" && spec.L4PacketType != "tcp" {
+		return task.Spec{}, validation("spec.l4_packet_type", "agent executor supports icmp, udp or tcp")
 	}
 	if spec.PreferV4 && spec.PreferV6 {
 		return task.Spec{}, validation("spec", "prefer_v4 and prefer_v6 are mutually exclusive")
@@ -106,16 +109,28 @@ func (e *Executor) remotePinger(ctx context.Context, created task.Task, cell tas
 	if err != nil {
 		return nil, false, err
 	}
-	registration := handler.GetConnWithCapabilityForSubject(e.ConnRegistry, source.NodeName, nodereg.AttributeKeyPingCapability, created.Owner.Subject)
+	capabilities := []string{nodereg.AttributeKeyPingCapability}
+	if created.Plan.Effective.L4PacketType == "tcp" {
+		capabilities = append(capabilities, nodereg.AttributeKeySupportTCP)
+	}
+	registration := handler.GetConnWithCapabilitiesForSubject(e.ConnRegistry, source.NodeName, created.Owner.Subject, capabilities...)
 	if registration == nil {
 		return nil, false, e.appendCellError(ctx, created, cell, cellError(
-			"agent_unavailable", "the source agent is unavailable or lacks ping capability", "hub", "platform", "confirmed", "scheduling", "unknown"))
+			"agent_unavailable", "the source agent is unavailable or lacks the required ping protocol capability", "hub", "platform", "confirmed", "scheduling", "unknown"))
 	}
 	resolver := e.Resolver
 	if resolver == nil {
 		resolver = net.DefaultResolver
 	}
-	if !handler.CheckRemotePingerPolicy(ctx, registration, target.Input, resolver, e.OutOfRespondRangePolicy) {
+	policyTarget := target.Input
+	if created.Plan.Effective.L4PacketType == "tcp" {
+		host, _, splitErr := net.SplitHostPort(target.Input)
+		if splitErr != nil {
+			return nil, false, fmt.Errorf("invalid planned TCP target %q: %w", target.Input, splitErr)
+		}
+		policyTarget = host
+	}
+	if !handler.CheckRemotePingerPolicy(ctx, registration, policyTarget, resolver, e.OutOfRespondRangePolicy) {
 		return nil, false, e.appendCellError(ctx, created, cell, cellError(
 			"target_policy_denied", "the target is outside the source agent response range", "hub", "requester", "confirmed", "validation", "no"))
 	}

@@ -163,6 +163,8 @@ gopacket 负责 framing/parsing 很合适，但抓包和 raw socket 是两件不
 
 真实 raw socket 仍需要相应系统权限，单元测试不冒充公网 ICMP、UDP 或 TCP 测量验收。已在隔离 Docker 网络中完成真实传输验收：MongoDB replica set、Hub、带最小 `NET_RAW` 能力的 probe agent、CLI 和 TCP sink 运行成功，ICMP Ping、UDP Ping、ICMP Traceroute、TCP SYN Ping 全部通过；同时验证了 Source 注册、Task 创建和事件读取。该结果只覆盖本地容器，不延伸为公网 NAT 或生产部署结论。
 
+后续统一 Task 接入已复用这里的 TCP 底层：`kind=ping`＋`l4_packet_type=tcp`，结果转换为 `probe.tcp.result.v1` 并进入 Ping 矩阵。新版自动化覆盖生产 executor、CLI 双通道、MCP、Keyframe 与显式取消；真实 Linux 容器和 Chrome 验收另覆盖直接 API、TUI、官方 MCP SDK 及 Web 结果/恢复/停止。Firefox 空候选兼容问题在通用 Web 信令层修复，不属于 TCP Codec 的协议差异。
+
 ## 9. 后续演进边界
 
 - 若确需固定周期、多个在途请求，可扩展 Engine 的调度策略，Tracker 无需修改。

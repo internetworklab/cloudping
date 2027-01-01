@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NDJSONParser } from "../ndjson";
 import { TaskStreamCursor, watchTaskEvents } from "../task-stream";
-import type { MainSignalingMessage, WorkerSignalingMessage } from "../task-signaling";
+import type { MainSignalingMessage, TaskCandidateSignal, WorkerSignalingMessage } from "../task-signaling";
 import type { StreamMessage, TaskEvent } from "../task-types";
 import { probeEvent } from "./fixtures";
 
@@ -91,7 +91,7 @@ class MockDataChannel {
 class MockPeerConnection {
   static instances: MockPeerConnection[] = [];
   readonly channel = new MockDataChannel();
-  onicecandidate?: (event: { candidate: RTCIceCandidate | null }) => void;
+  onicecandidate?: (event: { candidate: RTCIceCandidate | null | undefined }) => void;
   onconnectionstatechange?: () => void;
   connectionState = "new";
   remoteDescription?: RTCSessionDescriptionInit;
@@ -121,11 +121,13 @@ const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 afterEach(() => {
   MockPeerConnection.instances = [];
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("watchTaskEvents over WebRTC", () => {
   it("reconnects from the committed cursor and sends DataChannel ACKs", async () => {
     vi.stubGlobal("RTCPeerConnection", MockPeerConnection);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const workers: MockWorker[] = [];
     const events: number[] = [];
     const states: string[] = [];
@@ -180,5 +182,119 @@ describe("watchTaskEvents over WebRTC", () => {
     expect(states).toContain("reconnecting");
     expect(states.at(-1)).toBe("ended");
     expect(transports).toEqual(["webtransport"]);
+    // The UI only shows a Reconnecting pill, so the reason is logged once, without SDP or tokens.
+    expect(warn).toHaveBeenCalledTimes(1);
+    const [line] = warn.mock.calls[0] as [string];
+    expect(line).toContain("task-1");
+    expect(line).toContain("after event 1");
+    expect(line).toContain("Task DataChannel closed before stream.end.v1");
+    expect(line).not.toMatch(/sdp|mock offer|token/i);
+  });
+});
+
+type CandidateMessage = Extract<MainSignalingMessage, { type: "candidate" }>;
+
+function localCandidate(candidate: string): RTCIceCandidate {
+  return { toJSON: () => ({ candidate, sdpMid: "0", sdpMLineIndex: 0 }) } as unknown as RTCIceCandidate;
+}
+
+async function startWatch() {
+  vi.stubGlobal("RTCPeerConnection", MockPeerConnection);
+  const workers: MockWorker[] = [];
+  const watching = watchTaskEvents("task-1", { onEvent: () => {}, onConnection: () => {} }, {
+    signal: new AbortController().signal,
+    workerFactory: () => {
+      const worker = new MockWorker(workers.length + 1);
+      workers.push(worker);
+      return worker as unknown as Worker;
+    },
+    webTransportURL: "https://hub.example/api/wt",
+    webSocketURL: "wss://hub.example/api/ws",
+    retryDelay: async () => {},
+  });
+  await vi.waitFor(() => {
+    if (workers.length !== 1 || !workers[0].posted.some((message) => message.type === "start")) throw new Error("offer not created");
+  });
+  const worker = workers[0];
+  const start = worker.posted.find((message) => message.type === "start");
+  if (!start || start.type !== "start") throw new Error("missing offer");
+  return { worker, start, peer: MockPeerConnection.instances[0], watching };
+}
+
+function answer(worker: MockWorker, sessionID: string) {
+  worker.emit({
+    type: "signal", watchID: worker.watchID, attemptID: worker.attemptID,
+    payload: { task_answer: { protocol_version: "1.0", session_id: sessionID, description: { type: "answer", sdp: "answer" } } },
+  });
+}
+
+function remoteCandidate(worker: MockWorker, sessionID: string, candidate: Record<string, unknown>, end = false) {
+  worker.emit({
+    type: "signal", watchID: worker.watchID, attemptID: worker.attemptID,
+    payload: { task_candidate: { protocol_version: "1.0", session_id: sessionID, candidate, end_of_candidates: end } },
+  });
+}
+
+function sentCandidates(worker: MockWorker): TaskCandidateSignal[] {
+  return worker.posted
+    .filter((message): message is CandidateMessage => message.type === "candidate")
+    .map((message) => message.candidate);
+}
+
+async function finish(peer: MockPeerConnection, sessionID: string, watching: Promise<void>) {
+  peer.channel.open();
+  peer.channel.emit(ready(0, 0, sessionID));
+  await flush();
+  peer.channel.emit(end(0, sessionID));
+  await watching;
+}
+
+describe("local ICE candidates", () => {
+  const host = "candidate:1 1 UDP 2122252543 192.0.2.1 54321 typ host";
+  const eoc: TaskCandidateSignal = { protocol_version: "1.0", session_id: "", candidate: null, end_of_candidates: true };
+
+  it("sends one end-of-candidates for Firefox's empty candidate followed by null", async () => {
+    const { worker, start, peer, watching } = await startWatch();
+    // Firefox order, all before the Hub answer: a real candidate, a candidate
+    // object with an empty string, then the null end-of-candidates event.
+    peer.onicecandidate?.({ candidate: localCandidate(host) });
+    peer.onicecandidate?.({ candidate: localCandidate("") });
+    peer.onicecandidate?.({ candidate: null });
+    expect(sentCandidates(worker)).toEqual([]);
+
+    answer(worker, start.sessionID);
+    await flush();
+    expect(sentCandidates(worker)).toEqual([
+      { protocol_version: "1.0", session_id: start.sessionID, candidate: { candidate: host, sdpMid: "0", sdpMLineIndex: 0 } },
+      { ...eoc, session_id: start.sessionID },
+    ]);
+    // Later empty forms are not sent again.
+    peer.onicecandidate?.({ candidate: null });
+    peer.onicecandidate?.({ candidate: localCandidate("") });
+    expect(sentCandidates(worker)).toHaveLength(2);
+
+    // Signaling closes only after the Hub's own end-of-candidates.
+    expect(worker.posted.some((message) => message.type === "close")).toBe(false);
+    remoteCandidate(worker, start.sessionID, { candidate: "candidate:2 1 UDP 2122252543 198.51.100.1 54321 typ host", sdpMid: "0", sdpMLineIndex: 0 });
+    remoteCandidate(worker, start.sessionID, {}, true);
+    await flush();
+    expect(worker.posted.filter((message) => message.type === "close")).toHaveLength(1);
+
+    await finish(peer, start.sessionID, watching);
+  });
+
+  it("treats null, undefined and blank candidates as end-of-candidates", async () => {
+    for (const empty of [null, undefined, localCandidate(""), localCandidate("   ")]) {
+      MockPeerConnection.instances = [];
+      const { worker, start, peer, watching } = await startWatch();
+      answer(worker, start.sessionID);
+      await flush();
+      peer.onicecandidate?.({ candidate: empty });
+      expect(sentCandidates(worker)).toEqual([{ ...eoc, session_id: start.sessionID }]);
+      // Whichever other empty form follows, there is still exactly one.
+      peer.onicecandidate?.({ candidate: empty === null ? undefined : null });
+      expect(sentCandidates(worker)).toHaveLength(1);
+      await finish(peer, start.sessionID, watching);
+    }
   });
 });

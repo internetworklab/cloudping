@@ -20,7 +20,7 @@ type fakeTaskClient struct {
 }
 
 func (c *fakeTaskClient) Sources(context.Context) ([]source.Info, error) {
-	return []source.Info{{NodeName: "S1", Capabilities: []string{"ping"}}}, nil
+	return []source.Info{{NodeName: "S1", Capabilities: []string{"ping", "tcp"}}}, nil
 }
 
 func (c *fakeTaskClient) CreateTask(_ context.Context, kind task.Kind, spec task.Spec) (task.Task, error) {
@@ -76,6 +76,23 @@ func TestCommandHandlerRejectsServerRootFlags(t *testing.T) {
 	}
 	if client.spec.Targets != nil {
 		t.Fatal("invalid root flag reached CreateTask")
+	}
+}
+
+func TestCommandHandlerTCPPingUsesBoundedSharedRunner(t *testing.T) {
+	client := &fakeTaskClient{}
+	handler := &CommandHandler{Runner: &pkgcli.TaskBatchRunner{Client: client}}
+	message := &models.Message{Text: "/ping --tcp --count=99 --source=S1 example.com:443"}
+	frame := handler.execute(context.Background(), message, pkgcli.BatchCommandPing)
+	if client.spec.L4PacketType != "tcp" || client.spec.Count != 5 || len(client.spec.Targets) != 1 || client.spec.Targets[0].Input != "example.com:443" {
+		t.Fatalf("Telegram TCP spec = %+v", client.spec)
+	}
+	if !strings.Contains(frame, "TCP PING example.com:443 from S1") {
+		t.Fatalf("Telegram TCP frame = %q", frame)
+	}
+	usage := handler.GetPingUsage()
+	if !strings.Contains(usage, "--tcp") || !strings.Contains(usage, "HOST:PORT") {
+		t.Fatalf("Telegram Ping usage = %q", usage)
 	}
 }
 

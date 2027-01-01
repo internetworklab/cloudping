@@ -62,25 +62,43 @@ func optionalUnixTime(seconds *uint64) *time.Time {
 	return unixTime(*seconds)
 }
 
+var capabilityChecks = []struct {
+	attribute string
+	name      string
+}{
+	{nodereg.AttributeKeyPingCapability, "ping"},
+	{nodereg.AttributeKeyDNSProbeCapability, "dns"},
+	{nodereg.AttributeKeyHTTPProbeCapability, "http"},
+	{nodereg.AttributeKeySupportUDP, "udp"},
+	{nodereg.AttributeKeySupportTCP, "tcp"},
+	{nodereg.AttributeKeySupportPMTU, "pmtu"},
+}
+
 func capabilities(attributes nodereg.ConnectionAttributes) []string {
-	checks := []struct {
-		attribute string
-		name      string
-	}{
-		{nodereg.AttributeKeyPingCapability, "ping"},
-		{nodereg.AttributeKeyDNSProbeCapability, "dns"},
-		{nodereg.AttributeKeyHTTPProbeCapability, "http"},
-		{nodereg.AttributeKeySupportUDP, "udp"},
-		{nodereg.AttributeKeySupportTCP, "tcp"},
-		{nodereg.AttributeKeySupportPMTU, "pmtu"},
-	}
-	result := make([]string, 0, len(checks))
-	for _, check := range checks {
+	result := make([]string, 0, len(capabilityChecks))
+	for _, check := range capabilityChecks {
 		if attributes[check.attribute] == "true" {
 			result = append(result, check.name)
 		}
 	}
 	return result
+}
+
+func mergeCapabilities(current, additional []string) []string {
+	present := make(map[string]bool, len(current)+len(additional))
+	for _, capability := range current {
+		present[capability] = true
+	}
+	for _, capability := range additional {
+		present[capability] = true
+	}
+	merged := make([]string, 0, len(present))
+	for _, check := range capabilityChecks {
+		if present[check.name] {
+			merged = append(merged, check.name)
+		}
+	}
+	return merged
 }
 
 func (p *RegistryProvider) List(ctx context.Context) ([]Info, error) {
@@ -103,18 +121,19 @@ func (p *RegistryProvider) List(ctx context.Context) ([]Info, error) {
 	}
 	sort.Strings(keys)
 	items := make([]Info, 0, len(nodes))
-	seen := make(map[string]struct{}, len(nodes))
+	indexes := make(map[string]int, len(nodes))
 	for _, key := range keys {
 		node := nodes[key]
 		if node == nil || !node.VisibleTo(subject) || node.NodeName == nil || *node.NodeName == "" {
 			continue
 		}
 		name := *node.NodeName
-		if _, ok := seen[name]; ok {
+		attributes := node.Attributes
+		if index, ok := indexes[name]; ok {
+			items[index].Capabilities = mergeCapabilities(items[index].Capabilities, capabilities(attributes))
 			continue
 		}
-		seen[name] = struct{}{}
-		attributes := node.Attributes
+		indexes[name] = len(items)
 		items = append(items, Info{
 			SourceID: name, NodeName: name,
 			CountryCode: attributes[nodereg.AttributeKeyCountryCode], City: attributes[nodereg.AttributeKeyCityName],

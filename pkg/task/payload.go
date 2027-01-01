@@ -2,28 +2,34 @@ package task
 
 import "time"
 
-// ProbeReply is the common reply shape used by v1 ICMP/UDP and traceroute payloads.
+// ProbeReply is the common reply shape used by v1 Ping and traceroute payloads.
 type ProbeReply struct {
-	Peer        string     `json:"peer"`
-	RDNS        string     `json:"rdns,omitempty"`
-	ReceivedTTL int        `json:"received_ttl,omitempty"`
-	Size        int        `json:"size,omitempty"`
-	LastHop     bool       `json:"last_hop"`
-	ReceivedAt  *time.Time `json:"received_at,omitempty"`
-	ASN         string     `json:"asn,omitempty"`
-	ISP         string     `json:"isp,omitempty"`
-	Location    string     `json:"location,omitempty"`
-	Region      string     `json:"region,omitempty"`
-	City        string     `json:"city,omitempty"`
-	Country     string     `json:"country,omitempty"`
-	CountryCode string     `json:"country_code,omitempty"`
-	Latitude    *float64   `json:"latitude,omitempty"`
-	Longitude   *float64   `json:"longitude,omitempty"`
-	INetFamily  int        `json:"inet_family,omitempty"`
-	ICMPType    *int       `json:"icmp_type,omitempty"`
-	ICMPCode    *int       `json:"icmp_code,omitempty"`
-	IPProto     int        `json:"ip_protocol,omitempty"`
-	SetMTUTo    *int       `json:"set_mtu_to,omitempty"`
+	Peer         string     `json:"peer"`
+	RDNS         string     `json:"rdns,omitempty"`
+	ReceivedTTL  int        `json:"received_ttl,omitempty"`
+	Size         int        `json:"size,omitempty"`
+	LastHop      bool       `json:"last_hop"`
+	ReceivedAt   *time.Time `json:"received_at,omitempty"`
+	ASN          string     `json:"asn,omitempty"`
+	ISP          string     `json:"isp,omitempty"`
+	Location     string     `json:"location,omitempty"`
+	Region       string     `json:"region,omitempty"`
+	City         string     `json:"city,omitempty"`
+	Country      string     `json:"country,omitempty"`
+	CountryCode  string     `json:"country_code,omitempty"`
+	Latitude     *float64   `json:"latitude,omitempty"`
+	Longitude    *float64   `json:"longitude,omitempty"`
+	INetFamily   int        `json:"inet_family,omitempty"`
+	ICMPType     *int       `json:"icmp_type,omitempty"`
+	ICMPCode     *int       `json:"icmp_code,omitempty"`
+	IPProto      int        `json:"ip_protocol,omitempty"`
+	SetMTUTo     *int       `json:"set_mtu_to,omitempty"`
+	PeerPort     int        `json:"peer_port,omitempty"`
+	MSS          *int       `json:"mss,omitempty"`
+	TCPHeaderLen *int       `json:"tcp_header_len,omitempty"`
+	TCPSYN       bool       `json:"tcp_syn,omitempty"`
+	TCPACK       bool       `json:"tcp_ack,omitempty"`
+	TCPRST       bool       `json:"tcp_rst,omitempty"`
 }
 
 // ProbePayload carries protocol-local sequence, RTT observations and replies.

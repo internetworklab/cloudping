@@ -168,7 +168,7 @@ func HandleUnsupportedProbe(ctx context.Context, b *telegram.Bot, update *models
 }
 
 func (handler *CommandHandler) GetPingUsage() string {
-	return "[--source NODE] [-4|-6] [-c COUNT] TARGET (count is bounded)"
+	return "[--source NODE] [-4|-6] [--icmp|--udp|--tcp] [-c COUNT] TARGET (TCP uses HOST:PORT; count is bounded)"
 }
 
 func (handler *CommandHandler) GetTracerouteUsage() string {

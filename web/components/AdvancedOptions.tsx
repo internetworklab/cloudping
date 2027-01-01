@@ -112,6 +112,7 @@ export function OptionsPanel(props: {
           options={[
             { value: "icmp", label: "ICMP" },
             { value: "udp", label: "UDP" },
+            ...(!traceroute ? [{ value: "tcp" as const, label: "TCP" }] : []),
           ]}
         />
       </Field>
@@ -174,4 +175,3 @@ export function OptionsPanel(props: {
     </Box>
   );
 }
-

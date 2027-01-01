@@ -30,6 +30,8 @@ export function SourcePicker(props: {
   selected: string[];
   loading: boolean;
   error?: string;
+  /** Shown instead of the default text when there is nothing to pick. */
+  emptyText?: string;
   onChange: (names: string[] | null) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -196,7 +198,7 @@ export function SourcePicker(props: {
             })}
             {!props.error && filtered.length === 0 && (
               <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: "center" }}>
-                {total === 0 ? "No locations are connected yet." : `No locations match “${query}”.`}
+                {total === 0 ? (props.emptyText ?? "No locations are connected yet.") : `No locations match “${query}”.`}
               </Typography>
             )}
           </Box>

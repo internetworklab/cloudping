@@ -69,6 +69,7 @@ function targetList(task: Task): string {
 // Collapsed: one row of metadata. No event stream is opened until expanded.
 function CollapsedTask(props: { task: Task; onToggle: () => void }) {
   const { task, onToggle } = props;
+  const protocol = (task.plan.effective.l4_packet_type || "icmp").toUpperCase();
   return (
     <Card component="article" sx={{ "&:hover": { borderColor: "var(--cp-border-strong)" } }}>
       <ButtonBase
@@ -89,6 +90,11 @@ function CollapsedTask(props: { task: Task; onToggle: () => void }) {
         <Box sx={{ minWidth: 0, flex: 1 }}>
           <Stack direction="row" spacing={1} alignItems="center">
             <Typography sx={{ fontWeight: 600, textTransform: "capitalize" }}>{task.kind}</Typography>
+            {protocol !== "ICMP" && (
+              <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
+                {protocol}
+              </Typography>
+            )}
             <StatusPill status={task.status} />
           </Stack>
           <Typography
@@ -200,7 +206,7 @@ function ExpandedTask(props: {
     ["Probes", effective.count === -1 ? "continuous" : String(effective.count)],
     ["Interval", formatDuration(effective.interval_ms)],
     ["Timeout", formatDuration(effective.pkt_timeout_ms)],
-    ["Protocol", (effective.l4_packet_type ?? "icmp").toUpperCase()],
+    ["Protocol", (effective.l4_packet_type || "icmp").toUpperCase()],
   ];
   if (traceroute) {
     detailRows.push(["First TTL", String(effective.first_ttl ?? 1)], ["Max hops", String(effective.max_hops ?? 30)]);
@@ -208,7 +214,7 @@ function ExpandedTask(props: {
   if (streamError) detailRows.push(["Stream", streamError]);
 
   const probes = effective.count === -1 ? "continuous" : `${effective.count} probes each`;
-  const summary = `from ${countLabel(task.plan.sources.length, "location")} · ${probes} · ${formatDuration(effective.interval_ms)} apart · ${(effective.l4_packet_type ?? "icmp").toUpperCase()}`;
+  const summary = `from ${countLabel(task.plan.sources.length, "location")} · ${probes} · ${formatDuration(effective.interval_ms)} apart · ${(effective.l4_packet_type || "icmp").toUpperCase()}`;
 
   return (
     <Card component="article" aria-label={`${task.kind} task`}>
@@ -270,11 +276,7 @@ function ExpandedTask(props: {
             Could not stop the task: {cancelError}
           </Alert>
         )}
-        {reconnecting && (
-          <Alert severity="warning" sx={{ mt: 1.5 }}>
-            Connection lost; resuming after event {cursor}. {streamError}
-          </Alert>
-        )}
+        {/* A dropped stream is shown by the StatusPill alone; details stay in the console and Task details. */}
         {connection === "error" && streamError && (
           <Alert severity="error" sx={{ mt: 1.5 }}>
             {streamError}

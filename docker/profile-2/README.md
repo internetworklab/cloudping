@@ -2,7 +2,7 @@
 
 This single-host profile runs one MongoDB single-node replica set, one hub with embedded Web, SSO/visitor login, and built-in MCP, one local agent, one independently scalable IPInfo provider, TUI, Telegram bot, and a Caddy edge. The CloudPing application image is built locally; no GHCR image is used. MongoDB is required by the Hub and is initialized through its health check before Hub startup.
 
-> Web supports Source selection and Ping/Traceroute Tasks with WebRTC DataChannel cursor recovery (per-event commit/ACK) and explicit remote cancellation; browsers do not use NDJSON as an event-data fallback. TCP Ping/DNS/HTTP creation entries are hidden until their server-side Task support is complete; IP/MRT remain independent. TUI/Email and Telegram Bot use the `/api/v1` Task service, and the Hub-hosted MCP endpoint uses the same service in process. Legacy `/ping` and `/conns` have been removed.
+> Web supports Source selection and Ping/Traceroute Tasks with ICMP, UDP, and TCP SYN Ping, WebRTC DataChannel cursor recovery (per-event commit/ACK), and explicit remote cancellation; browsers do not use NDJSON as an event-data fallback. DNS/HTTP creation entries are hidden until their server-side Task support is complete; IP/MRT remain independent. TUI/Email and Telegram Bot use the `/api/v1` Task service, and the Hub-hosted MCP endpoint uses the same service in process. Legacy `/ping` and `/conns` have been removed.
 
 ## Architecture and trust boundaries
 

@@ -14,6 +14,9 @@ type legacyOperation struct {
 }
 
 func (e *Executor) executePingCell(ctx context.Context, created task.Task, cell task.Cell) error {
+	if created.Plan.Effective.L4PacketType == "tcp" {
+		return e.executeTCPPingCell(ctx, created, cell)
+	}
 	remote, usable, err := e.remotePinger(ctx, created, cell, created.Plan.Effective.Count, &pinger.RangeTTL{TTLs: []int{64}})
 	if err != nil || !usable {
 		return err

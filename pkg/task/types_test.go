@@ -101,6 +101,87 @@ func TestNewTaskAllowsContinuousPingAndTraceroute(t *testing.T) {
 	}
 }
 
+func TestNewTaskTCPTargetContract(t *testing.T) {
+	tests := []struct {
+		name          string
+		input         string
+		wantInput     string
+		wantCanonical string
+	}{
+		{"hostname", "Example.COM.:0443", "example.com:443", "host:name:example.com:443"},
+		{"IPv4", "192.0.2.10:80", "192.0.2.10:80", "host:ip:192.0.2.10:80"},
+		{"IPv6", "[2001:0db8:0:0::1]:443", "[2001:db8::1]:443", "host:ip:[2001:db8::1]:443"},
+		{"mapped IPv4", "[::ffff:192.0.2.10]:80", "192.0.2.10:80", "host:ip:192.0.2.10:80"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			created, err := NewTask("tcp", Owner{OwnerID: "subject:1", Subject: "1"}, KindPing, Spec{
+				Sources: []SourceSpec{{NodeName: "S1"}}, Targets: []TargetSpec{{Kind: "host", Input: tt.input}}, L4PacketType: "tcp",
+			}, nil, testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := created.Plan.Targets[0]
+			if target.Input != tt.wantInput || target.CanonicalTargetKey != tt.wantCanonical || target.Kind != "host" {
+				t.Fatalf("TCP target = %+v", target)
+			}
+			if created.Plan.Effective.L4PacketType != "tcp" {
+				t.Fatalf("effective protocol = %q", created.Plan.Effective.L4PacketType)
+			}
+		})
+	}
+}
+
+func TestNewTaskRejectsInvalidTCPTargetsAndLegacyKind(t *testing.T) {
+	invalidTargets := []string{
+		"example.com", "192.0.2.1", "2001:db8::1", "[2001:db8::1]", "2001:db8::1:443",
+		"[example.com]:443", "[192.0.2.1]:443",
+		":443", "example.com:", "example.com:https", "example.com:+443", "example.com:-1",
+		"example.com:0", "example.com:65536", "example.com:99999", "bad_host!.com:443",
+	}
+	for _, input := range invalidTargets {
+		t.Run(input, func(t *testing.T) {
+			_, err := NewTask("tcp", Owner{OwnerID: "subject:1", Subject: "1"}, KindPing, Spec{
+				Sources: []SourceSpec{{NodeName: "S1"}}, Targets: []TargetSpec{{Kind: "host", Input: input}}, L4PacketType: "tcp",
+			}, nil, testNow)
+			if err == nil {
+				t.Fatalf("invalid TCP target %q was accepted", input)
+			}
+		})
+	}
+	base := Spec{Sources: []SourceSpec{{NodeName: "S1"}}, Targets: []TargetSpec{{Kind: "host", Input: "example.com:443"}}, L4PacketType: "tcp"}
+	if _, err := NewTask("tcp", Owner{OwnerID: "subject:1", Subject: "1"}, KindTraceroute, base, nil, testNow); err == nil {
+		t.Fatal("TCP traceroute was accepted")
+	}
+	if _, err := NewTask("tcp", Owner{OwnerID: "subject:1", Subject: "1"}, Kind("tcp_ping"), base, nil, testNow); err == nil {
+		t.Fatal("legacy tcp_ping kind was accepted")
+	}
+	wrongKind := base
+	wrongKind.Targets = []TargetSpec{{Kind: "dns", Input: "example.com:443"}}
+	if _, err := NewTask("tcp", Owner{OwnerID: "subject:1", Subject: "1"}, KindPing, wrongKind, nil, testNow); err == nil {
+		t.Fatal("non-host TCP target was accepted")
+	}
+}
+
+func TestNewTaskRejectsPortsForNonTCPTasks(t *testing.T) {
+	for _, kind := range []Kind{KindPing, KindTraceroute} {
+		for _, protocol := range []string{"", "icmp", "udp"} {
+			_, err := NewTask("port", Owner{OwnerID: "subject:1", Subject: "1"}, kind, Spec{
+				Sources: []SourceSpec{{NodeName: "S1"}}, Targets: []TargetSpec{{Kind: "host", Input: "example.com:443"}}, L4PacketType: protocol,
+			}, nil, testNow)
+			if err == nil || !strings.Contains(err.Error(), "only valid") {
+				t.Fatalf("%s/%s accepted port target: %v", kind, protocol, err)
+			}
+		}
+	}
+	_, err := NewTask("protocol", Owner{OwnerID: "subject:1", Subject: "1"}, KindPing, Spec{
+		Sources: []SourceSpec{{NodeName: "S1"}}, Targets: []TargetSpec{{Kind: "host", Input: "example.com"}}, L4PacketType: "sctp",
+	}, nil, testNow)
+	if err == nil {
+		t.Fatal("unsupported Ping protocol was accepted")
+	}
+}
+
 func TestNewTaskRejectsInvalidPlans(t *testing.T) {
 	valid := Spec{Sources: []SourceSpec{{NodeName: "S1"}}, Targets: []TargetSpec{{Kind: "host", Input: "example.com"}}}
 	tests := []struct {

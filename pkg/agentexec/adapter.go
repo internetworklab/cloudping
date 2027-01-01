@@ -141,6 +141,9 @@ func eventType(created task.Task) string {
 	if created.Plan.Effective.L4PacketType == "udp" {
 		return "probe.udp.result.v1"
 	}
+	if created.Plan.Effective.L4PacketType == "tcp" {
+		return "probe.tcp.result.v1"
+	}
 	return "probe.icmp.result.v1"
 }
 

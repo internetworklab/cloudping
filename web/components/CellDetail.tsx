@@ -5,6 +5,7 @@ import CloseRounded from "@mui/icons-material/CloseRounded";
 import type { PingSampleResult } from "@/apis/task-results";
 import { formatLoss, formatRTT } from "@/lib/format";
 import type { MatrixCell } from "@/lib/ping";
+import { formatEndpoint, isTCPReply, tcpFacts } from "@/lib/tcp";
 
 function Stat(props: { label: string; value: string }) {
   return (
@@ -23,6 +24,11 @@ function SampleRow({ sample }: { sample: PingSampleResult }) {
   const reply = sample.replies[0];
   const error = sample.outcomes.find((outcome) => outcome.error)?.error;
   const network = reply ? [reply.asn, reply.isp].filter(Boolean).join(" · ") : "";
+  const tcp = reply ? isTCPReply(reply) : false;
+  const tcpDetails = tcp ? tcpFacts(reply) : [];
+  // Without a reply the outcome says what happened: timeout, error, unreachable.
+  const status = sample.outcomes[sample.outcomes.length - 1]?.status ?? "timeout";
+  const latency = reply ? (reply.rttMS === undefined ? "no RTT" : `${formatRTT(reply.rttMS)} ms`) : status;
   return (
     <Box
       sx={{
@@ -39,7 +45,7 @@ function SampleRow({ sample }: { sample: PingSampleResult }) {
       </Typography>
       <Box sx={{ minWidth: 0 }}>
         <Typography className="cp-mono" sx={{ fontSize: 13, overflowWrap: "anywhere" }}>
-          {reply ? reply.peer : "No reply"}
+          {reply ? formatEndpoint(reply.peer, tcp ? reply.peer_port : undefined) : "No reply"}
         </Typography>
         {reply?.rdns && (
           <Typography variant="caption" color="text.secondary" sx={{ display: "block", overflowWrap: "anywhere" }}>
@@ -56,6 +62,11 @@ function SampleRow({ sample }: { sample: PingSampleResult }) {
             {reply.location}
           </Typography>
         )}
+        {tcpDetails.length > 0 && (
+          <Typography variant="caption" color="text.secondary" className="cp-tabular" sx={{ display: "block" }}>
+            {tcpDetails.join(" · ")}
+          </Typography>
+        )}
         {!reply && error && (
           <Typography variant="caption" sx={{ display: "block", color: "var(--cp-danger)" }}>
             {error.message}
@@ -67,7 +78,7 @@ function SampleRow({ sample }: { sample: PingSampleResult }) {
           className="cp-tabular"
           sx={{ fontSize: 13, fontWeight: 600, color: reply ? "var(--cp-text)" : "var(--cp-text-3)" }}
         >
-          {reply ? `${formatRTT(reply.rttMS)} ms` : "timeout"}
+          {latency}
         </Typography>
         {reply && (
           <Typography variant="caption" color="text.secondary" className="cp-tabular">
@@ -147,4 +158,3 @@ export function CellDetail(props: { cell: MatrixCell | null; onClose: () => void
     </Drawer>
   );
 }
-

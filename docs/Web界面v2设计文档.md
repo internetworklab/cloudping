@@ -203,21 +203,23 @@ web/
 ```
 
 - 数据层不变：`createTask` / `listRecentTasks` / `cancelTask` / `useTaskEvents` / `aggregatePingEvents` / `aggregateTracerouteEvents` 继续使用。
+- Ping 的 Protocol 支持 ICMP、UDP 和 TCP SYN；TCP 仍创建 `kind=ping`，以 `l4_packet_type=tcp` 和显式 `host:port`／`[IPv6]:port` 目标表达。`probe.tcp.result.v1` 与其它 Ping 结果共用实时矩阵、详情、文本复制、恢复和取消链路。
 - `lib/ping.ts` 把聚合结果整理成矩阵模型（行、列、单元格、排序、转置），是纯函数并带单元测试。
 - 用 `@mui/material-nextjs` 的 `AppRouterCacheProvider` 收集 Emotion 样式，修复 v1 的水合错误。
 - Tailwind 已移除：v2 只用 MUI/Emotion 加少量全局 CSS（`app/globals.css`）。
 
 ## 9. 验证
 
-- 单元测试：矩阵模型、转置与排序、跳点聚合、格式化；Vitest 共 41 个用例，全部通过。
+- 单元测试：矩阵模型、转置与排序、跳点聚合、格式化、统一 Ping 的 TCP 请求/结果、草稿清洗、ICE 结束事件、重连提示和 Source 选择收窄；Vitest 共 85 个用例，全部通过。
 - 静态检查：TypeScript、ESLint（0 error，4 个既有 warning）、Next 静态构建均通过。
 - 真实浏览器：本地 mongod + hub（mock 执行器）+ IPInfo provider + 同源代理；桌面 1440×900 / 1440×1200、平板 820×1180、手机 390×844 实测，无横向溢出；任务流经 WebSocket 信令 + WebRTC DataChannel。
 - 实测覆盖：创建、实时矩阵、转置、按列排序、单元格详情、traceroute、IP 查询、停止任务、草稿持久化、明暗主题、窄屏布局、登录页渲染。
+- 本次 Chrome 真实验收另覆盖 ICMP/UDP/TCP 对照、TCP 的 SYN-ACK/端口/MSS/TCP 头详情、刷新后 Task 与事件恢复、continuous `Live` 和 Stop 后 `Cancelled`。Firefox 的空字符串候选与后续 null 去重已有专门回归测试；不将该结果扩大解释为所有浏览器均已完成同等部署验收。
 
 ## 10. 取舍与后续
 
 - 不做世界地图（v0 有）：数据密度不如矩阵，且移动端成本高。
 - 不做分享链接：Task API 按 owner 隔离，没有公开只读路由。
 - 文本复制先做；PNG 导出作为后续项。
-- TCP Ping / DNS / HTTP 入口继续隐藏，等服务端 Task 能力完成后再接入同一套 Composer。
+- DNS / HTTP 入口继续隐藏，等服务端 Task 能力完成后再接入同一套 Composer。
 - MRT 路由查询的入口和结果页已按同一套设计系统重做，但本地没有 MRT 服务，未用真实数据验证；入口仍由 `NEXT_PUBLIC_ENABLE_ROUTE_QUERY` 控制。

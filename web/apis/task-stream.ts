@@ -265,12 +265,20 @@ class RTCAttempt {
     this.done.resolve();
   }
 
-  private handleLocalCandidate(candidate: RTCIceCandidate | null) {
-    const signal: TaskCandidateSignal = {
-      protocol_version: "1.0", session_id: this.sessionID,
-      candidate: candidate?.toJSON() ?? null, end_of_candidates: candidate === null || undefined,
-    };
-    if (candidate === null) this.localEOC = true;
+  private handleLocalCandidate(candidate: RTCIceCandidate | null | undefined) {
+    const described = candidate?.toJSON() ?? null;
+    // Firefox ends gathering with a candidate object whose candidate string is
+    // empty and only then fires the null event; an undefined candidate is the
+    // same thing. The Hub rejects an empty candidate, so every empty form means
+    // end-of-candidates, and only the first one is sent.
+    const end = described === null || !described.candidate?.trim();
+    if (end) {
+      if (this.localEOC) return;
+      this.localEOC = true;
+    }
+    const signal: TaskCandidateSignal = end
+      ? { protocol_version: "1.0", session_id: this.sessionID, candidate: null, end_of_candidates: true }
+      : { protocol_version: "1.0", session_id: this.sessionID, candidate: described };
     if (!this.answerSet) { this.localCandidates.push(signal); return; }
     this.worker?.postMessage({ type: "candidate", watchID: this.watchID, attemptID: this.attemptID, candidate: signal } satisfies MainSignalingMessage);
     this.maybeCloseSignaling();
@@ -380,6 +388,8 @@ export async function watchTaskEvents(taskID: string, callbacks: TaskStreamCallb
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
+      // The UI only shows a Reconnecting pill; the reason belongs in the console.
+      console.warn(`[task-stream] task ${taskID} reconnecting after event ${cursor.resumeAfter} (attempt ${attempt}): ${message}`);
       callbacks.onConnection("reconnecting", cursor.resumeAfter, message);
       await retryDelay(attempt - 1);
     } finally { rtc.close(); }

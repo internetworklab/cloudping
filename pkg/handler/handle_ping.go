@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -75,16 +76,9 @@ func (handler *PingHandler) probe(ctx context.Context, pingRequest *pkgpinger.Si
 		counterStore.ServedDurationMs.With(commonLabels).Add(float64(time.Since(startedAt).Milliseconds()))
 	}()
 
-	if len(handler.DomainRespondRange) > 0 {
-		for _, destination := range pingRequest.Targets {
-			if net.ParseIP(destination) != nil {
-				continue
-			}
-			if !slices.ContainsFunc(handler.DomainRespondRange, func(pattern regexp.Regexp) bool { return pattern.MatchString(destination) }) {
-				emitError(fmt.Errorf("domain %s does not match any pattern in the domain respond range", destination))
-				return
-			}
-		}
+	if err := handler.checkDomainRespondRange(pingRequest); err != nil {
+		emitError(err)
+		return
 	}
 
 	ipPreference := "ip"
@@ -239,4 +233,49 @@ func (handler *PingHandler) probe(ctx context.Context, pingRequest *pkgpinger.Si
 			return
 		}
 	}
+}
+
+func tcpRespondRangeHost(destination string) (string, error) {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(destination))
+	if err != nil || host == "" {
+		return "", fmt.Errorf("invalid TCP destination %q: host:port is required", destination)
+	}
+	if port == "" {
+		return "", fmt.Errorf("invalid TCP destination %q: port is required", destination)
+	}
+	for _, digit := range port {
+		if digit < '0' || digit > '9' {
+			return "", fmt.Errorf("invalid TCP destination %q: port must be numeric", destination)
+		}
+	}
+	value, err := strconv.Atoi(port)
+	if err != nil || value < 1 || value > 65535 {
+		return "", fmt.Errorf("invalid TCP destination %q: port must be between 1 and 65535", destination)
+	}
+	return host, nil
+}
+
+func (handler *PingHandler) checkDomainRespondRange(pingRequest *pkgpinger.SimplePingRequest) error {
+	destinations := pingRequest.Targets
+	if pingRequest.L4PacketType != nil && *pingRequest.L4PacketType == pkgpinger.L4ProtoTCP {
+		destinations = make([]string, len(pingRequest.Targets))
+		for index, destination := range pingRequest.Targets {
+			host, err := tcpRespondRangeHost(destination)
+			if err != nil {
+				return err
+			}
+			destinations[index] = host
+		}
+	}
+	if len(handler.DomainRespondRange) > 0 {
+		for _, destination := range destinations {
+			if net.ParseIP(destination) != nil {
+				continue
+			}
+			if !slices.ContainsFunc(handler.DomainRespondRange, func(pattern regexp.Regexp) bool { return pattern.MatchString(destination) }) {
+				return fmt.Errorf("domain %s does not match any pattern in the domain respond range", destination)
+			}
+		}
+	}
+	return nil
 }
