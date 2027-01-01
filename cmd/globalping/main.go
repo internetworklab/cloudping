@@ -36,6 +36,7 @@ var CLI struct {
 	Bot    pkgbotcommand.BotCmd `cmd:"bot" help:"Serve as a Telegram bot to respond user's requests"`
 	Jwt    pkgcli.JWTCommand    `cmd:"jwt" help:"Manage JWT tokens"`
 	Tui    pkgtuicommand.TUICmd `cmd:"tui" help:"Text-based UI HTTP Handler"`
+	SSO    pkgcli.SSOCmd        `cmd:"sso" help:"Manage dynamically reloaded SSO providers"`
 }
 
 func main() {

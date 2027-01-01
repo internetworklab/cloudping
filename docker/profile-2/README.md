@@ -20,12 +20,12 @@ hub         → required MongoDB rs0 → tasks / events / change streams
 - `cloudping-profile-2:local` is built from the repository root only by the `hub` Compose service. Agent, IPInfo provider, TUI, and bot reuse that image. The Hub serves Web and MCP directly; there is no standalone Web/gateway or `mcp` container and no `:8090` listener.
 - The edge uses upstream `caddy:2`; no `cloudping-web` application image is built. Caddy forwards `/api` without stripping it and sends the Web catch-all to Hub.
 - Hub serves its embedded frontend and handles SSO/visitor directly; there is no internal static listener or proxy loop. `/login` is static, while login/profile/logout actions use `/api/login/*`.
-- The root frontend build enables GitHub as the only third-party OAuth button and retains the visitor fallback at `/api/login/as/visitor`; Route Query remains disabled.
-- `JWT_SECRET` and GitHub OAuth credentials belong only to Hub. The Hub-hosted MCP endpoint uses Hub JWT authentication, and setup signs `MCP_CLIENT_JWT_TOKEN` with the same Hub key. Agent and IPInfo provider receive only `AGENT_JWT_TOKEN`, never a signing key or server private key; both explicitly use `--insecure` for this local test and receive no CA. MMDB files are mounted read-only only into Hub and the IPInfo provider, never the agent.
+- The `sso-import` one-shot service imports GitHub and visitor into MongoDB; the Hub applies changes dynamically. The browser reads the current provider list from `/api/login/providers`; Route Query remains disabled.
+- `JWT_SECRET` belongs only to Hub. GitHub OAuth credentials go only to `sso-import`, while `SSO_PROVIDER_CONFIG_KEY` is shared by Hub and the importer for encrypted-at-rest provider secrets. The Hub-hosted MCP endpoint uses Hub JWT authentication, and setup signs `MCP_CLIENT_JWT_TOKEN` with the same Hub key. Agent and IPInfo provider receive only `AGENT_JWT_TOKEN`, never a signing key or server private key; both explicitly use `--insecure` for this local test and receive no CA. MMDB files are mounted read-only only into Hub and the IPInfo provider, never the agent.
 - Bot `/token` alone uses the independent `MCP_JWT_SECRET`; it is not the Hub MCP signing key. Bot never receives `JWT_SECRET`.
 - TUI and bot use separate upstream tokens signed by the hub key. `API_JWT_TOKEN` is reserved for smoke tests and `MCP_CLIENT_JWT_TOKEN` for an MCP client; there is no MCP upstream token.
 
-The Compose file uses the repository's root Dockerfile, which applies all six login URL ARGs inline, including explicit empty values for the disabled third-party providers.
+The Compose file uses the repository's root Dockerfile. No SSO login URL build ARGs remain; `sso-providers.json` is the import-time provider definition.
 
 ## 1. Prepare DNS and credentials
 

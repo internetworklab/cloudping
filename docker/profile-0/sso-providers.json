@@ -1,0 +1,11 @@
+{
+  "providers": [
+    {
+      "id": "visitor",
+      "type": "visitor",
+      "display_name": "Visitor",
+      "enabled": true,
+      "config": {}
+    }
+  ]
+}

@@ -129,7 +129,7 @@ Compiling with only `web/out/.gitkeep` is possible, but does not produce a usabl
 
 ## Debugging: one hub, one agent, one IPInfo provider, and curl
 
-This walkthrough uses **JWT-over-QUIC**: the agent verifies the hub's server TLS certificate and presents a JWT registration token. It does not use mutual TLS. The hub rejects unauthenticated requests but accepts valid visitor JWTs issued by its own `/api/login/as/visitor` handler.
+This walkthrough uses **JWT-over-QUIC**: the agent verifies the hub's server TLS certificate and presents a JWT registration token. It does not use mutual TLS. The hub rejects unauthenticated requests but accepts valid visitor JWTs when the dynamic visitor provider is enabled.
 
 The agent needs raw-socket privileges for ICMP/TCP probing. On platforms that return `EPERM`, run the agent with an appropriate, deliberately scoped privilege; do not expose its plaintext debug HTTP listener.
 
@@ -409,11 +409,8 @@ The Web UI is built with Next.js and supports the following build-time environme
 | `NEXT_PUBLIC_DEFAULT_RESOLVER`   | Resolver to specify in every probe request send to backend   | `127.0.0.11:53`                                                           |
 | `NEXT_PUBLIC_ENABLE_ROUTE_QUERY` | Show the Route Query task entry only when set to `true`      | `false`                                                                   |
 | `NEXT_PUBLIC_WEBTRANSPORT_CERTIFICATE_HASHES` | Optional JSON certificate hashes for short-lived local test certificates only | Empty: use the browser/system trust store                               |
-| `NEXT_PUBLIC_<NAME>_LOGIN_URL`   | URL of <NAME> OAuth login action                             | `/api/login/as/<name>/start`                                              |
 
-These variables are evaluated at build time and embedded into the frontend bundle. Each nonempty `NEXT_PUBLIC_<NAME>_LOGIN_URL` enables the corresponding login button; an explicitly empty value hides it. Available variables include `NEXT_PUBLIC_GITHUB_LOGIN_URL`, `NEXT_PUBLIC_GOOGLE_LOGIN_URL`, `NEXT_PUBLIC_ENTRA_LOGIN_URL`, `NEXT_PUBLIC_IEDON_LOGIN_URL`, `NEXT_PUBLIC_KIOUBIT_LOGIN_URL`, and `NEXT_PUBLIC_VISITOR_LOGIN_URL`.
-
-Profiles 1 and 2 enable GitHub as the only public third-party OAuth provider and set `NEXT_PUBLIC_VISITOR_LOGIN_URL=/api/login/as/visitor` to retain the visitor fallback. This does not allow unauthenticated requests: Hub Web/API and MCP still require a valid session/token outside the explicit login/static whitelist. The root Dockerfile exposes these values as build ARGs; when an ARG is not supplied, the existing `.env.prod` value is preserved.
+SSO providers are runtime data, not frontend build configuration. The login page fetches `GET /api/login/providers`; Hub reloads MongoDB-backed provider changes without restarting. Use `globalping sso import` and see [the SSO design guide](docs/单点登录SSO专题设计.md) for the data model, encrypted secret handling, and import examples. Profiles 1 and 2 run a one-shot `sso-import` service for GitHub and visitor. This does not allow unauthenticated requests: Hub Web/API and MCP still require a valid session/token outside the explicit login/static whitelist.
 
 ### Docker Compose deployment profiles
 

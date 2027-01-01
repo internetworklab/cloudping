@@ -28,10 +28,10 @@ The Compose file retains the profile-2 local-build model:
 - all Go services reuse the profile-3 local root image;
 - the public edge uses upstream `caddy:2` and forwards `/api` unchanged and unbuffered;
 - Hub serves embedded Web and SSO/visitor directly, with no gateway or static backend;
-- GitHub is the only third-party OAuth login URL build ARG, while `/api/login/as/visitor` remains the visitor fallback;
+- the `sso-import` draft service imports GitHub and visitor into MongoDB for dynamic Hub reload;
 - `NEXT_PUBLIC_ENABLE_ROUTE_QUERY=false` remains the default even in this draft.
 
-The Compose draft uses the repository's root Dockerfile, which applies all six login URL build ARGs inline. Unauthenticated requests remain disabled outside the login/static whitelist, while visitor JWT subjects are accepted. MCP uses Hub JWT authentication: `MCP_CLIENT_JWT_TOKEN` denotes a Hub-signed client credential, while `MCP_JWT_SECRET` remains solely the Bot `/token` signing key. The bot never receives `JWT_SECRET`, and no MCP upstream credential is used.
+The Compose draft uses the repository's root Dockerfile without SSO login URL build ARGs. Unauthenticated requests remain disabled outside the login/static whitelist, while visitor JWT subjects are accepted. MCP uses Hub JWT authentication: `MCP_CLIENT_JWT_TOKEN` denotes a Hub-signed client credential, while `MCP_JWT_SECRET` remains solely the Bot `/token` signing key. The bot never receives `JWT_SECRET`, and no MCP upstream credential is used.
 
 ## 1. External MRT integration point
 

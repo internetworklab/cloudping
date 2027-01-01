@@ -8,7 +8,11 @@ import (
 )
 
 func GetGithubProfileByToken(ctx context.Context, token string) (*GithubProfileResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/user", nil)
+	return GetGithubProfileByTokenAtURL(ctx, token, "https://api.github.com/user")
+}
+
+func GetGithubProfileByTokenAtURL(ctx context.Context, token string, userInfoURL string) (*GithubProfileResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, userInfoURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to create HTTP request to obtain profile of current Github user: %+v", err)
 	}

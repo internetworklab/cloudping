@@ -39,6 +39,11 @@ type GoogleOAuthLoginHandler struct {
 	// If this is empty, we would use default value (https://oauth2.googleapis.com/token) for it.
 	GoogleOAuthTokenEndpoint string
 
+	// Optional UserInfo and revocation endpoints. Empty values preserve the public Google defaults.
+	GoogleOAuthUserInfoEndpoint   string
+	GoogleOAuthRevocationEndpoint string
+	AdditionalSubjectPrefix       string
+
 	LoginSuccessRedirectURL string
 
 	TokenIssuer pkgauth.JWTIssuer
@@ -236,10 +241,19 @@ func (h *GoogleOAuthLoginHandler) handleAuthorizationCode(w http.ResponseWriter,
 		return
 	}
 
-	defer revokeGoogleToken(tokenResp.AccessToken)
+	if h.GoogleOAuthRevocationEndpoint == "" {
+		defer revokeGoogleToken(tokenResp.AccessToken)
+	} else {
+		defer revokeGoogleTokenAtURL(tokenResp.AccessToken, h.GoogleOAuthRevocationEndpoint)
+	}
 
 	// Fetch user profile using the access token
-	profile, err := pkggoogle.GetGoogleProfileByToken(ctx, tokenResp.AccessToken)
+	var profile *pkggoogle.GoogleUserInfoResponse
+	if h.GoogleOAuthUserInfoEndpoint == "" {
+		profile, err = pkggoogle.GetGoogleProfileByToken(ctx, tokenResp.AccessToken)
+	} else {
+		profile, err = pkggoogle.GetGoogleProfileByTokenAtURL(ctx, tokenResp.AccessToken, h.GoogleOAuthUserInfoEndpoint)
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: fmt.Sprintf("Failed to get Google user profile: %v", err)})
@@ -257,6 +271,9 @@ func (h *GoogleOAuthLoginHandler) handleAuthorizationCode(w http.ResponseWriter,
 	}
 
 	subjectId := fmt.Sprintf("google:%s", googleId)
+	if h.AdditionalSubjectPrefix != "" {
+		subjectId = fmt.Sprintf("%s:%s", h.AdditionalSubjectPrefix, googleId)
+	}
 	username := profile.Email
 	if username == "" {
 		username = profile.Name
@@ -317,9 +334,16 @@ func (h *GoogleOAuthLoginHandler) GetMapClaims(r *http.Request, subjectId string
 // revokeGoogleToken revokes the Google OAuth access token.
 // See: https://developers.google.com/identity/protocols/oauth2/web-server#tokenrevoke
 func revokeGoogleToken(token string) error {
+	return revokeGoogleTokenAtURL(token, "")
+}
+
+func revokeGoogleTokenAtURL(token string, revocationEndpoint string) error {
+	if revocationEndpoint == "" {
+		revocationEndpoint = "https://oauth2.googleapis.com/revoke"
+	}
 	body := url.Values{}
 	body.Set("token", token)
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://oauth2.googleapis.com/revoke", strings.NewReader(body.Encode()))
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, revocationEndpoint, strings.NewReader(body.Encode()))
 	if err != nil {
 		return err
 	}

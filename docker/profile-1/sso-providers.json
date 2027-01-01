@@ -1,0 +1,22 @@
+{
+  "providers": [
+    {
+      "id": "github",
+      "type": "github",
+      "display_name": "GitHub",
+      "enabled": true,
+      "config": {
+        "client_id": "${GITHUB_OAUTH_CLIENT_ID}",
+        "client_secret": "${GITHUB_OAUTH_APP_SECRET}",
+        "redirect_url": "https://${DOMAIN}/api/login/as/github/auth"
+      }
+    },
+    {
+      "id": "visitor",
+      "type": "visitor",
+      "display_name": "Visitor",
+      "enabled": true,
+      "config": {}
+    }
+  ]
+}

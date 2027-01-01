@@ -173,6 +173,13 @@ check_headers() { # <name> <url> <want-status> <header-needle> [curl args...]
 # -------------------------------------------------------------------- tests
 log "running Hub Web/API tests against $HUB_URL ..."
 
+# Providers are data-driven now. Import the visitor used by this suite and
+# wait for the running Hub to publish it through its change-stream watcher.
+VISITOR_CONFIG="$WORKDIR/visitor-provider.json"
+printf '%s\n' '{"providers":[{"id":"visitor","type":"visitor","display_name":"Visitor","enabled":true,"config":{}}]}' > "$VISITOR_CONFIG"
+"$BIN" sso import --file="$VISITOR_CONFIG" --mongodb-database=cloudping
+wait_for "$API_URL/login/as/visitor" 307
+
 # Static login assets are public; protected Web still redirects to /login.
 check_headers "auth: GET / without creds -> static /login" "$HUB_URL/" 307 '^location: .*/login'
 check_status  "static: GET /login is public"             "$HUB_URL/login" 200

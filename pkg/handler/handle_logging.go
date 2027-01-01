@@ -10,7 +10,8 @@ import (
 func WithLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		realIp := pkgutils.GetRemoteAddr(r)
-		uri := r.RequestURI
+		// Request queries may contain OAuth authorization codes, state, or other credentials.
+		uri := r.URL.Path
 
 		ctx := r.Context()
 

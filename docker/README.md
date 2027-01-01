@@ -9,7 +9,7 @@ Each profile is self-contained and builds its CloudPing application images from 
 | [`profile-2`](profile-2/) | Available | profile-1 + TUI + Hub-hosted MCP + Telegram bot | Web/bot/MCP domains, GitHub OAuth App, Telegram bot token |
 | [`profile-3`](profile-3/) | **Unavailable draft** | profile-2 + external MRT + Cloudflare Email Routing/Worker integration points | Not supported yet |
 
-GitHub is the only public third-party OAuth provider in profiles 1–3. The visitor login action at `/api/login/as/visitor` remains available as a fallback, but unauthenticated API/Web requests outside the login/static whitelist are still rejected.
+Profiles 1–3 run a one-shot `sso-import` service that loads GitHub and visitor into MongoDB; profile-0 imports visitor. The Hub watches the collection and applies changes without restarting. The login page reads the current list from `/api/login/providers`. Unauthenticated API/Web requests outside the login/static whitelist are still rejected.
 
 All profiles use JWT-over-QUIC for the local agent, not mTLS. Each `setup.sh` creates only server-auth TLS material and separates hub signing keys, agent registration tokens, and adapter credentials. Profile-3 is the exception: its setup intentionally exits non-zero because the external MRT and Cloudflare email dependencies are not ready.
 

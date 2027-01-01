@@ -59,7 +59,7 @@ func TestPublicWebTransportAndHTTP3ShareSocket(t *testing.T) {
 	mux.Handle("/wt", pkghandler.WithJWTAuth(wtHandler, validator, wtHandler))
 	assemblyCtx, assemblyCancel := context.WithCancel(context.Background())
 	defer assemblyCancel()
-	publicHandler, err := hubTestCommand().assembleHubPublicHandler(assemblyCtx, mux, http.NotFoundHandler(), validator, pkgauth.NewStaticSecretProvider(secret))
+	publicHandler, _, err := hubTestCommand().assembleHubPublicHandler(assemblyCtx, mux, http.NotFoundHandler(), validator, pkgauth.NewStaticSecretProvider(secret), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

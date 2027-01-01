@@ -14,6 +14,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	pkgauth "github.com/internetworklab/cloudping/pkg/auth"
+	"github.com/internetworklab/cloudping/pkg/sso"
 )
 
 type hubTestBlacklist map[string]bool
@@ -69,7 +70,17 @@ func newHubTestHandler(t *testing.T, command *HubCmd, blacklist pkgauth.BlackLis
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	handler, err := command.assembleHubPublicHandler(ctx, api, web, validator, pkgauth.NewStaticSecretProvider(secret))
+	icon := "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4="
+	providers := []sso.Provider{
+		{ID: "visitor", Type: sso.ProviderTypeVisitor, DisplayName: "Visitor", Enabled: true, IconDataURL: icon, Config: map[string]any{}},
+		{ID: "github", Type: sso.ProviderTypeGitHub, DisplayName: "GitHub", Enabled: true, IconDataURL: icon, Config: map[string]any{
+			"client_id": "test-client", "client_secret": "test-secret", "redirect_url": "https://hub.example/api/login/as/github/auth",
+		}},
+		{ID: "google", Type: sso.ProviderTypeGoogle, DisplayName: "Google", Enabled: true, IconDataURL: icon, Config: map[string]any{
+			"client_id": "test-client", "client_secret": "test-secret", "redirect_url": "https://hub.example/api/login/as/google/auth",
+		}},
+	}
+	handler, _, err := command.assembleHubPublicHandler(ctx, api, web, validator, pkgauth.NewStaticSecretProvider(secret), providers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,6 +174,18 @@ func TestHubPublicRoutingAndLoginAuthentication(t *testing.T) {
 	claims, _, err := validator.ParseToken(context.Background(), ticket.Token)
 	if err != nil || claims == nil || claims.Subject != "named:owner" {
 		t.Fatalf("Task signaling ticket subject = %q, err=%v", claims.Subject, err)
+	}
+	response, body = doHubTestRequest(t, client, server.URL, http.MethodGet, "/api/login/providers", "")
+	if response.StatusCode != http.StatusOK || response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("public providers = %d cache=%q", response.StatusCode, response.Header.Get("Cache-Control"))
+	}
+	for _, expected := range []string{"github", "google", "visitor", "start_url", "icon_data_url"} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("public providers response missing %q: %s", expected, body)
+		}
+	}
+	if strings.Contains(body, "test-secret") || strings.Contains(body, "client_secret") || strings.Contains(body, "config") {
+		t.Fatalf("public providers leaked private config: %s", body)
 	}
 	response, _ = doHubTestRequest(t, client, server.URL, http.MethodGet, "/api/login/as/visitor", "")
 	if response.StatusCode != http.StatusTemporaryRedirect || response.Header.Get("Location") != "/" || len(response.Cookies()) == 0 {

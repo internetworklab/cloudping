@@ -79,20 +79,7 @@ The application image is a profile-local tag with `pull_policy: never`:
 
 The edge uses upstream `caddy:2`. No CloudPing image is pulled from GHCR or another prebuilt application registry, and no separate Web image is built.
 
-The root build explicitly sets:
-
-```text
-NEXT_PUBLIC_GITHUB_LOGIN_URL=/api/login/as/github/start
-NEXT_PUBLIC_GOOGLE_LOGIN_URL=
-NEXT_PUBLIC_ENTRA_LOGIN_URL=
-NEXT_PUBLIC_IEDON_LOGIN_URL=
-NEXT_PUBLIC_KIOUBIT_LOGIN_URL=
-NEXT_PUBLIC_VISITOR_LOGIN_URL=/api/login/as/visitor
-NEXT_PUBLIC_ENABLE_ROUTE_QUERY=false
-NEXT_PUBLIC_DEFAULT_RESOLVER=127.0.0.11:53
-```
-
-The root Dockerfile declares these build ARGs and applies their login overrides inline. Explicit empty values hide the other third-party OAuth buttons, while the nonempty visitor URL retains the fallback login. If an ARG is not supplied by other build consumers, the original `.env.prod` behavior is preserved after migrating its historical login-action prefix to `/api/login`.
+SSO providers are no longer frontend build variables. The `sso-import` one-shot service reads `sso-providers.json`, expands `${GITHUB_OAUTH_CLIENT_ID}`, `${GITHUB_OAUTH_APP_SECRET}`, and `${DOMAIN}` in memory, encrypts the client secret with `SSO_PROVIDER_CONFIG_KEY`, and imports GitHub plus visitor into MongoDB. The running Hub applies the change through its watcher; later imports do not require a Hub restart. The root frontend build retains only the unrelated public defaults.
 
 Hub serves its embedded frontend and all dynamic public handlers. Caddy routes are:
 
@@ -170,7 +157,7 @@ The agent and provider must be recreated to read their new token. Use the new `A
 
 ## Public security boundaries
 
-- Hub sets `--allow-anonymous=false --reject-visitor=false` and handles both Web and API authentication. Unauthenticated requests are rejected outside the login/static whitelist, while `/api/login/as/visitor` remains available as a fallback. GitHub is the only third-party OAuth provider offered by the built frontend, and other OAuth credentials are not injected.
+- Hub sets `--allow-anonymous=false --reject-visitor=false` and handles both Web and API authentication. Unauthenticated requests are rejected outside the login/static whitelist, while the dynamically imported visitor remains available as a fallback. GitHub is the only third-party OAuth provider imported by this profile; GitHub credentials go only to `sso-import`, not to the Hub.
 - This is **not a GitHub-user allowlist**. Any GitHub account that can complete OAuth may obtain a session unless deployment-level authorization is added elsewhere. Review this before exposing the service to untrusted users.
 - Authenticated users can ask the agent to probe arbitrary destinations. The agent has `NET_RAW` and no default CIDR/domain target restrictions, so internal, private, link-local, and cloud-metadata addresses may be reachable. Add deliberate `--respond-range` and `--domain-respond-range` restrictions and appropriate authorization before public use.
 - `API_JWT_TOKEN` is for host curl and is not injected into any service. `AGENT_JWT_TOKEN` goes only to agent. GitHub OAuth credentials and `JWT_SECRET` go only to Hub.

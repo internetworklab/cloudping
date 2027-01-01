@@ -1,0 +1,40 @@
+{
+  "providers": [
+    {
+      "id": "github", "type": "github", "display_name": "GitHub", "enabled": true,
+      "config": {
+        "client_id": "mock-client", "client_secret": "${MOCK_CLIENT_SECRET}",
+        "redirect_url": "${HUB_ORIGIN}/api/login/as/github/auth",
+        "authorize_url": "http://127.0.0.1:19081/authorize", "token_url": "http://127.0.0.1:19081/token",
+        "userinfo_url": "http://127.0.0.1:19081/userinfo", "revocation_url": "http://127.0.0.1:19081/revoke",
+        "allow_insecure_http": true
+      }
+    },
+    {
+      "id": "google", "type": "google", "display_name": "Google", "enabled": true,
+      "config": {
+        "client_id": "mock-client", "client_secret": "${MOCK_CLIENT_SECRET}",
+        "redirect_url": "${HUB_ORIGIN}/api/login/as/google/auth",
+        "authorize_url": "http://127.0.0.1:19082/authorize", "token_url": "http://127.0.0.1:19082/token",
+        "userinfo_url": "http://127.0.0.1:19082/userinfo", "revocation_url": "http://127.0.0.1:19082/revoke",
+        "allow_insecure_http": true
+      }
+    },
+    {
+      "id": "acme", "type": "generic_oidc", "display_name": "Acme OIDC", "enabled": true,
+      "config": {
+        "issuer_url": "http://127.0.0.1:19083", "client_id": "mock-client", "client_secret": "${MOCK_CLIENT_SECRET}",
+        "redirect_url": "${HUB_ORIGIN}/api/login/as/acme/auth", "allow_insecure_http": true
+      }
+    },
+    {
+      "id": "other-realm", "type": "generic_oidc", "display_name": "Other Realm OIDC", "enabled": true,
+      "config": {
+        "issuer_url": "http://127.0.0.1:19084", "client_id": "mock-client", "client_secret": "${MOCK_CLIENT_SECRET}",
+        "redirect_url": "${HUB_ORIGIN}/api/login/as/other-realm/auth", "allow_insecure_http": true
+      }
+    },
+    {"id":"entra","type":"entra_id","display_name":"Entra ID","enabled":false,"config":{}},
+    {"id":"visitor","type":"visitor","display_name":"Visitor","enabled":true,"config":{}}
+  ]
+}

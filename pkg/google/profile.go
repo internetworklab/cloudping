@@ -21,7 +21,11 @@ type GoogleUserInfoResponse struct {
 }
 
 func GetGoogleProfileByToken(ctx context.Context, token string) (*GoogleUserInfoResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://openidconnect.googleapis.com/v1/userinfo", nil)
+	return GetGoogleProfileByTokenAtURL(ctx, token, "https://openidconnect.googleapis.com/v1/userinfo")
+}
+
+func GetGoogleProfileByTokenAtURL(ctx context.Context, token string, userInfoURL string) (*GoogleUserInfoResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, userInfoURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("Failed to create HTTP request to obtain profile of current Google user: %+v", err)
 	}

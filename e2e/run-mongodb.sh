@@ -104,4 +104,4 @@ BOOTSTRAP_URI="mongodb://127.0.0.1:${PORT}/?directConnection=true"
 go run ./e2e/internal/mongobootstrap -uri "$BOOTSTRAP_URI" -timeout "${MONGODB_BOOTSTRAP_TIMEOUT:-60s}"
 export CLOUDPING_TEST_MONGODB_URI="$URI"
 printf 'Running real MongoDB E2E with an isolated temporary replica set...\n'
-go test -count=1 ./pkg/taskmongo ./e2e
+go test -count=1 ./pkg/taskmongo ./pkg/sso ./e2e

@@ -52,6 +52,24 @@ services:
       - --upstream-ip2loc-api-endpoint=
       - --upstream-ipregistry-apiendpoint=
 
+  sso-import:
+    image: cloudping-profile-0-root:local
+    pull_policy: never
+    restart: "no"
+    environment:
+      CLOUDPING_MONGODB_URI: "mongodb://mongodb:27017/cloudping?replicaSet=rs0&directConnection=true"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    volumes:
+      - "./sso-providers.json:/config/sso-providers.json:ro"
+    command:
+      - /usr/local/bin/globalping
+      - sso
+      - import
+      - --file=/config/sso-providers.json
+      - --replace
+
   agent:
     image: cloudping-profile-0-root:local
     pull_policy: never

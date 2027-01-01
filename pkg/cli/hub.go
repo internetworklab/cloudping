@@ -26,6 +26,7 @@ import (
 	pkgproxy "github.com/internetworklab/cloudping/pkg/proxy"
 	pkgsafemap "github.com/internetworklab/cloudping/pkg/safemap"
 	"github.com/internetworklab/cloudping/pkg/source"
+	"github.com/internetworklab/cloudping/pkg/sso"
 	"github.com/internetworklab/cloudping/pkg/task"
 	"github.com/internetworklab/cloudping/pkg/taskapi"
 	"github.com/internetworklab/cloudping/pkg/taskmock"
@@ -74,26 +75,8 @@ type HubCmd struct {
 	LoginSessionValidity        time.Duration `name:"named-session-validity" help:"Validity of named SSO login sessions" default:"168h"`
 	NonceValidity               time.Duration `name:"nonce-validity" help:"Validity of temporary signed nonces" default:"5m"`
 
-	GithubOAuthClientIdFromEnv  string `name:"github-oauth-client-id-from-env" help:"Name of the environment variable that contains the Github OAuth client ID" default:"GITHUB_OAUTH_CLIENT_ID"`
-	GithubOAuthAppSecretFromEnv string `name:"github-oauth-app-secret-from-env" help:"Name of the environment variable that contains the Github OAuth app secret" default:"GITHUB_OAUTH_APP_SECRET"`
-	GithubOAuthRedirURL         string `name:"github-oauth-redir-url" help:"The GitHub OAuth redirect URL"`
-
-	GoogleOAuthClientIdFromEnv     string `name:"google-oauth-client-id-from-env" help:"Name of the environment variable that contains the Google OAuth client ID" default:"GOOGLE_OAUTH_CLIENT_ID"`
-	GoogleOAuthClientSecretFromEnv string `name:"google-oauth-client-secret-from-env" help:"Name of the environment variable that contains the Google OAuth client secret" default:"GOOGLE_OAUTH_CLIENT_SECRET"`
-	GoogleOAuthRedirURL            string `name:"google-oauth-redir-url" help:"The Google OAuth redirect URL"`
-
-	IEdonOAuthClientIdFromEnv     string `name:"iedon-oauth-client-id-from-env" help:"Name of the environment variable that contains the iEdon OAuth client ID" default:"IEDON_OAUTH_CLIENT_ID"`
-	IEdonOAuthClientSecretFromEnv string `name:"iedon-oauth-client-secret-from-env" help:"Name of the environment variable that contains the iEdon OAuth client secret" default:"IEDON_OAUTH_CLIENT_SECRET"`
-	IEdonOAuthRedirURL            string `name:"iedon-oauth-redir-url" help:"The iEdon OAuth redirect URL"`
-
-	KioubitOAuthClientIdFromEnv     string `name:"kioubit-oauth-client-id-from-env" help:"Name of the environment variable that contains the Kioubit OAuth client ID" default:"KIOUBIT_OAUTH_CLIENT_ID"`
-	KioubitOAuthClientSecretFromEnv string `name:"kioubit-oauth-client-secret-from-env" help:"Name of the environment variable that contains the Kioubit OAuth client secret" default:"KIOUBIT_OAUTH_CLIENT_SECRET"`
-	KioubitOAuthRedirURL            string `name:"kioubit-oauth-redir-url" help:"The Kioubit OAuth redirect URL"`
-
-	EntraIDTenantIdFromEnv     string `name:"entra-id-tenant-id-from-env" help:"Name of the environment variable that contains the Microsoft Entra ID tenant ID" default:"ENTRA_ID_TENANT_ID"`
-	EntraIDClientIdFromEnv     string `name:"entra-id-client-id-from-env" help:"Name of the environment variable that contains the Microsoft Entra ID client ID" default:"ENTRA_ID_CLIENT_ID"`
-	EntraIDClientSecretFromEnv string `name:"entra-id-client-secret-from-env" help:"Name of the environment variable that contains the Microsoft Entra ID client secret" default:"ENTRA_ID_CLIENT_SECRET"`
-	EntraIDRedirURL            string `name:"entra-id-redir-url" help:"The Microsoft Entra ID OAuth redirect URL"`
+	SSOProviderConfigKeyFromEnv  string `name:"sso-provider-config-key-from-env" help:"Name of the environment variable containing the 32-byte base64/hex SSO provider config encryption key" default:"SSO_PROVIDER_CONFIG_KEY"`
+	SSOProviderConfigKeyFromFile string `name:"sso-provider-config-key-from-file" help:"Path to a file containing the SSO provider config encryption key" type:"path"`
 
 	UpstreamIP2LocationAPIEndpoint string `name:"upstream-ip2loc-api-endpoint" help:"The upstream IP2Location API endpoint" default:"https://api.ip2location.io/v2/"`
 	UpstreamIP2LocationAPIKeyEnv   string `name:"upstream-ip2loc-apikey-env" help:"Name of the environment variable that contains the IP2Location API key" default:"IP2LOCATION_API_KEY"`
@@ -367,6 +350,24 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 		_ = store.Close(context.Background())
 		return fmt.Errorf("ensure persistent Task indexes: %w", err)
 	}
+	ssoCipher, err := hubCmd.getSSOConfigCipher()
+	if err != nil {
+		cancelMongo()
+		_ = store.Close(context.Background())
+		return err
+	}
+	ssoStore := sso.NewStore(store.Client(), hubCmd.MongoDBDatabase, ssoCipher)
+	if err := ssoStore.EnsureIndexes(mongoCtx); err != nil {
+		cancelMongo()
+		_ = store.Close(context.Background())
+		return fmt.Errorf("ensure SSO provider indexes: %w", err)
+	}
+	initialProviders, err := ssoStore.List(mongoCtx)
+	if err != nil {
+		cancelMongo()
+		_ = store.Close(context.Background())
+		return fmt.Errorf("load initial SSO providers: %w", err)
+	}
 	cancelMongo()
 	var sourceProvider source.Provider = &source.RegistryProvider{Registry: cr, RequireLivenessCheck: hubCmd.RequireLivenessCheck}
 	var executor task.Executor
@@ -456,10 +457,29 @@ func (hubCmd HubCmd) Run(sharedCtx *pkgutils.GlobalSharedContext) error {
 	// short-lived ticket inside task_offer before any Task is answered.
 	muxerPublic.Handle("/wt", pkghandler.WithJWTAuth(publicWT, jwtValidator, publicWT))
 
-	publicHandler, err = hubCmd.newHubPublicHandler(ctx, sharedCtx, publicHandler, jwtValidator, keyProvider)
+	handlerWithWeb, loginRegistry, err := hubCmd.newHubPublicHandler(ctx, sharedCtx, publicHandler, jwtValidator, keyProvider, initialProviders)
 	if err != nil {
 		return fmt.Errorf("assemble Hub public Web and API handler: %w", err)
 	}
+	publicHandler = handlerWithWeb
+	watchCtx, stopSSOWatch := context.WithCancel(ctx)
+	ssoWatchDone := make(chan error, 1)
+	go func() {
+		ssoWatchDone <- ssoStore.Run(watchCtx, func(providers []sso.Provider) error {
+			return loginRegistry.Apply(providers)
+		})
+	}()
+	defer func() {
+		stopSSOWatch()
+		select {
+		case watchErr := <-ssoWatchDone:
+			if watchErr != nil && watchCtx.Err() == nil {
+				log.Printf("SSO provider watcher stopped: %v", watchErr)
+			}
+		case <-time.After(10 * time.Second):
+			log.Printf("WARNING: timed out stopping SSO provider watcher")
+		}
+	}()
 
 	if listenAddress := hubCmd.WebSocketListenAddress; listenAddress != "" {
 		privateListener, err := tls.Listen("tcp", listenAddress, privateServerSideTLSCfg)

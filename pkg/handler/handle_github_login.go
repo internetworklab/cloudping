@@ -45,6 +45,11 @@ type GithubOAuthLoginHandler struct {
 	// If this is empty, we would use default value (see github docs) for it.
 	GithubOAuthTokenEndpoint string
 
+	// Optional profile and revocation endpoints. Empty values preserve the public GitHub defaults.
+	GithubOAuthUserInfoURL   string
+	GithubOAuthRevocationURL string
+	AdditionalSubjectPrefix  string
+
 	LoginSuccessRedirectURL string
 
 	TokenIssuer pkgauth.JWTIssuer
@@ -200,9 +205,18 @@ func (h *GithubOAuthLoginHandler) handleAuthorizationCode(w http.ResponseWriter,
 		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: "Failed to decode github token api response"})
 		return
 	}
-	defer revokeGithubToken(h.GithubOAuthClientId, h.GithubOAuthAppSecret, tokenResp.AccessToken)
+	if h.GithubOAuthRevocationURL == "" {
+		defer revokeGithubToken(h.GithubOAuthClientId, h.GithubOAuthAppSecret, tokenResp.AccessToken)
+	} else {
+		defer revokeGithubTokenAtURL(h.GithubOAuthClientId, h.GithubOAuthAppSecret, tokenResp.AccessToken, h.GithubOAuthRevocationURL)
+	}
 
-	profile, err := pkggithub.GetGithubProfileByToken(ctx, tokenResp.AccessToken)
+	var profile *pkggithub.GithubProfileResponse
+	if h.GithubOAuthUserInfoURL == "" {
+		profile, err = pkggithub.GetGithubProfileByToken(ctx, tokenResp.AccessToken)
+	} else {
+		profile, err = pkggithub.GetGithubProfileByTokenAtURL(ctx, tokenResp.AccessToken, h.GithubOAuthUserInfoURL)
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(&pkgutils.ErrorResponse{Error: fmt.Sprintf("Failed to get Github user profile: %v", err)})
@@ -217,6 +231,9 @@ func (h *GithubOAuthLoginHandler) handleAuthorizationCode(w http.ResponseWriter,
 	}
 
 	subjectId := fmt.Sprintf("github:%d", *githubId)
+	if h.AdditionalSubjectPrefix != "" {
+		subjectId = fmt.Sprintf("%s:%d", h.AdditionalSubjectPrefix, *githubId)
+	}
 	username := profile.Login
 
 	claims, err := h.GetMapClaims(r, subjectId, username)
@@ -273,7 +290,14 @@ func (h *GithubOAuthLoginHandler) GetMapClaims(r *http.Request, subjectId string
 }
 
 func revokeGithubToken(cliId, cliSec, token string) error {
-	u := fmt.Sprintf("https://api.github.com/applications/%s/token", cliId)
+	return revokeGithubTokenAtURL(cliId, cliSec, token, "")
+}
+
+func revokeGithubTokenAtURL(cliId, cliSec, token string, revocationURL string) error {
+	u := revocationURL
+	if u == "" {
+		u = fmt.Sprintf("https://api.github.com/applications/%s/token", cliId)
+	}
 	var reqBody bytes.Buffer
 	if err := json.NewEncoder(&reqBody).Encode(map[string]string{"access_token": token}); err != nil {
 		return err

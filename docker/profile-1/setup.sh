@@ -87,6 +87,12 @@ fi
 export JWT_SECRET
 upsert_env JWT_SECRET "$JWT_SECRET"
 
+if [[ -z "${SSO_PROVIDER_CONFIG_KEY:-}" ]]; then
+  SSO_PROVIDER_CONFIG_KEY="$(openssl rand -hex 32)"
+fi
+export SSO_PROVIDER_CONFIG_KEY
+upsert_env SSO_PROVIDER_CONFIG_KEY "$SSO_PROVIDER_CONFIG_KEY"
+
 mkdir -p certs
 chmod 700 certs
 

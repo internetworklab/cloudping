@@ -6,12 +6,12 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 
-	"github.com/AzureAD/microsoft-authentication-library-for-go/apps/confidential"
 	pkgauth "github.com/internetworklab/cloudping/pkg/auth"
 	pkghandler "github.com/internetworklab/cloudping/pkg/handler"
+	"github.com/internetworklab/cloudping/pkg/sso"
+	"github.com/internetworklab/cloudping/pkg/ssoweb"
 	pkgutils "github.com/internetworklab/cloudping/pkg/utils"
 	"github.com/internetworklab/cloudping/pkg/webstatic"
 	webassets "github.com/internetworklab/cloudping/web"
@@ -50,9 +50,10 @@ func (hubCmd *HubCmd) assembleHubPublicHandler(
 	staticHandler http.Handler,
 	jwtValidator pkgauth.JWTValidator,
 	keyProvider pkgauth.SecretProvider,
-) (http.Handler, error) {
+	initialProviders []sso.Provider,
+) (http.Handler, *ssoweb.Registry, error) {
 	if hubCmd.VisitorSessionTicketGenIntv <= 0 {
-		return nil, fmt.Errorf("visitor ticket generation interval must be positive")
+		return nil, nil, fmt.Errorf("visitor ticket generation interval must be positive")
 	}
 
 	tokenIssuer := pkgauth.NewStaticKeyJWTIssuer(keyProvider, hubCmd.JWTIssuerId)
@@ -64,63 +65,20 @@ func (hubCmd *HubCmd) assembleHubPublicHandler(
 		TicketGenerator: tickIssuer,
 	}
 	nonceIssuer := &pkgauth.StaticKeyNonceIssuer{NonceLifespan: hubCmd.NonceValidity, SecretProvider: keyProvider}
-	githubLoginHandler := &pkghandler.GithubOAuthLoginHandler{
-		NonceIssuer: nonceIssuer, TokenIssuer: tokenIssuer, SessionLifespan: hubCmd.LoginSessionValidity,
-		GithubOAuthClientId: os.Getenv(hubCmd.GithubOAuthClientIdFromEnv), GithubOAuthAppSecret: os.Getenv(hubCmd.GithubOAuthAppSecretFromEnv),
-		GithubOAuthRedirURL: hubCmd.GithubOAuthRedirURL, LoginSuccessRedirectURL: "/",
-	}
-	googleLoginHandler := &pkghandler.GoogleOAuthLoginHandler{
-		NonceIssuer: nonceIssuer, TokenIssuer: tokenIssuer, SessionLifespan: hubCmd.LoginSessionValidity,
-		GoogleOAuthClientId: os.Getenv(hubCmd.GoogleOAuthClientIdFromEnv), GoogleOAuthClientSecret: os.Getenv(hubCmd.GoogleOAuthClientSecretFromEnv),
-		GoogleOAuthRedirURL: hubCmd.GoogleOAuthRedirURL, LoginSuccessRedirectURL: "/",
+	loginRegistry := ssoweb.NewRegistry(ssoweb.Config{
+		SessionLifespan: hubCmd.LoginSessionValidity, TokenIssuer: tokenIssuer, NonceIssuer: nonceIssuer,
+		VisitorHandler: visitorLoginHandler,
+	})
+	if err := loginRegistry.Apply(initialProviders); err != nil {
+		return nil, nil, fmt.Errorf("load initial SSO providers: %w", err)
 	}
 
 	loginMux := http.NewServeMux()
-	loginMux.Handle("/login/as/visitor", visitorLoginHandler)
-	loginMux.Handle("/login/as/github/", githubLoginHandler)
-	loginMux.Handle("/login/as/google/", googleLoginHandler)
+	loginMux.Handle("/login/as/", loginRegistry)
+	loginMux.Handle("/login/providers", http.HandlerFunc(loginRegistry.ServeProvidersHTTP))
 	loginMux.Handle("/login/exit", &pkghandler.LogoutHandler{})
 	loginMux.Handle("/login/profile", &pkghandler.BasicProfileHandler{TokenValidator: jwtValidator})
 	loginMux.Handle("/login/wt-ticket", &pkghandler.TaskSignalingTicketHandler{JWTIssuer: tokenIssuer, Validator: jwtValidator})
-
-	if clientID := os.Getenv(hubCmd.IEdonOAuthClientIdFromEnv); clientID != "" {
-		if clientSecret := os.Getenv(hubCmd.IEdonOAuthClientSecretFromEnv); clientSecret != "" {
-			loginMux.Handle("/login/as/iedon/", &pkghandler.GenericOIDCLoginHandler{
-				NonceIssuer: nonceIssuer, TokenIssuer: tokenIssuer, SessionLifespan: hubCmd.LoginSessionValidity,
-				LoginSuccessRedirectURL: "/", ProviderName: "iedon", IssuerURL: "https://auth.iedon.net",
-				ClientId: clientID, ClientSecret: clientSecret, RedirectURL: hubCmd.IEdonOAuthRedirURL,
-			})
-		}
-	}
-	if clientID := os.Getenv(hubCmd.KioubitOAuthClientIdFromEnv); clientID != "" {
-		if clientSecret := os.Getenv(hubCmd.KioubitOAuthClientSecretFromEnv); clientSecret != "" {
-			loginMux.Handle("/login/as/kioubit/", &pkghandler.GenericOIDCLoginHandler{
-				NonceIssuer: nonceIssuer, TokenIssuer: tokenIssuer, SessionLifespan: hubCmd.LoginSessionValidity,
-				LoginSuccessRedirectURL: "/", ProviderName: "kioubit", IssuerURL: "https://dn42.g-load.eu",
-				ClientId: clientID, ClientSecret: clientSecret, RedirectURL: hubCmd.KioubitOAuthRedirURL,
-			})
-		}
-	}
-	if tenantID := os.Getenv(hubCmd.EntraIDTenantIdFromEnv); tenantID != "" {
-		if clientID := os.Getenv(hubCmd.EntraIDClientIdFromEnv); clientID != "" {
-			if clientSecret := os.Getenv(hubCmd.EntraIDClientSecretFromEnv); clientSecret != "" {
-				credential, err := confidential.NewCredFromSecret(clientSecret)
-				if err != nil {
-					return nil, fmt.Errorf("create Entra ID credential: %w", err)
-				}
-				authority := fmt.Sprintf("https://login.microsoftonline.com/%s", tenantID)
-				msalClient, err := confidential.New(authority, clientID, credential)
-				if err != nil {
-					return nil, fmt.Errorf("create Entra ID MSAL client: %w", err)
-				}
-				loginMux.Handle("/login/as/entra/", &pkghandler.EntraIDLoginHandler{
-					NonceIssuer: nonceIssuer, TokenIssuer: tokenIssuer, SessionLifespan: hubCmd.LoginSessionValidity,
-					LoginSuccessRedirectURL: "/", EntraIDTenantID: tenantID, EntraIDClientID: clientID,
-					EntraIDClientSecret: clientSecret, EntraIDRedirURL: hubCmd.EntraIDRedirURL, MSALClient: msalClient,
-				})
-			}
-		}
-	}
 
 	var anonymousAPI http.Handler
 	if hubCmd.AllowAnonymous {
@@ -153,10 +111,10 @@ func (hubCmd *HubCmd) assembleHubPublicHandler(
 	if hubCmd.RedirectIfNoAuth != "" {
 		redirectURL, err := url.Parse(hubCmd.RedirectIfNoAuth)
 		if err != nil {
-			return nil, fmt.Errorf("invalid redirect-if-no-auth URL: %w", err)
+			return nil, nil, fmt.Errorf("invalid redirect-if-no-auth URL: %w", err)
 		}
 		redirect := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			log.Printf("request intercepted: uri: %s, remote: %s", r.RequestURI, pkgutils.GetRemoteAddr(r))
+			log.Printf("request intercepted: uri: %s, remote: %s", r.URL.Path, pkgutils.GetRemoteAddr(r))
 			http.Redirect(w, r, redirectURL.String(), http.StatusTemporaryRedirect)
 		})
 		webHandler = pkghandler.WithJWTAuth(staticHandler, jwtValidator, redirect)
@@ -179,7 +137,7 @@ func (hubCmd *HubCmd) assembleHubPublicHandler(
 	publicHandler = pkghandler.WithLog(publicHandler)
 	publicHandler = pkghandler.WithSlidingWindowRatelimit(publicHandler, hubCmd.PublicSlidingWindowRateLimitWindowLength, hubCmd.PublicSlidingWindowRateLimitNumRequests, pkgutils.GetRemoteAddr)
 	log.Printf("Web whitelist: %s", strings.Join(hubCmd.WhiteListPaths, ", "))
-	return publicHandler, nil
+	return publicHandler, loginRegistry, nil
 }
 
 func (hubCmd *HubCmd) newHubPublicHandler(
@@ -188,10 +146,11 @@ func (hubCmd *HubCmd) newHubPublicHandler(
 	muxerPublic http.Handler,
 	jwtValidator pkgauth.JWTValidator,
 	keyProvider pkgauth.SecretProvider,
-) (http.Handler, error) {
+	initialProviders []sso.Provider,
+) (http.Handler, *ssoweb.Registry, error) {
 	distFS, err := webassets.DistFS()
 	if err != nil {
-		return nil, fmt.Errorf("access embedded web assets: %w", err)
+		return nil, nil, fmt.Errorf("access embedded web assets: %w", err)
 	}
 	if !webassets.HasDistAssets() {
 		log.Printf("WARNING: no web assets embedded into this binary; build the frontend first (cd web && npm ci && npm run build) before go build")
@@ -202,7 +161,7 @@ func (hubCmd *HubCmd) newHubPublicHandler(
 	}
 	staticHandler, err := webstatic.NewHandler(distFS, webstatic.WithVersionTextFallback(versionFallback))
 	if err != nil {
-		return nil, fmt.Errorf("create static web assets handler: %w", err)
+		return nil, nil, fmt.Errorf("create static web assets handler: %w", err)
 	}
-	return hubCmd.assembleHubPublicHandler(ctx, muxerPublic, staticHandler, jwtValidator, keyProvider)
+	return hubCmd.assembleHubPublicHandler(ctx, muxerPublic, staticHandler, jwtValidator, keyProvider, initialProviders)
 }

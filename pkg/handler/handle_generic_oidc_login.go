@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -56,6 +57,7 @@ type GenericOIDCLoginHandler struct {
 
 	discoveryCache *pkgoidc.DiscoveryCache
 	providerCache  *pkgoidc.ProviderCache
+	cacheMu        sync.Mutex
 }
 
 const defaultScope = "openid profile email"
@@ -75,13 +77,18 @@ func (h *GenericOIDCLoginHandler) getProviderName() string {
 }
 
 func (h *GenericOIDCLoginHandler) getDiscovery(ctx context.Context) (*pkgoidc.DiscoveryDocument, error) {
+	h.cacheMu.Lock()
 	if h.discoveryCache == nil {
 		h.discoveryCache = pkgoidc.NewDiscoveryCache(h.IssuerURL, 1*time.Hour)
 	}
-	return h.discoveryCache.Get(ctx)
+	cache := h.discoveryCache
+	h.cacheMu.Unlock()
+	return cache.Get(ctx)
 }
 
 func (h *GenericOIDCLoginHandler) getProviderCache() *pkgoidc.ProviderCache {
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
 	if h.providerCache == nil {
 		h.providerCache = pkgoidc.NewProviderCache(h.IssuerURL)
 	}
